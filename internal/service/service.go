@@ -18,6 +18,11 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 )
 
+// MaxOTPDeliverer sends an OTP through the max-bot internal API.
+type MaxOTPDeliverer interface {
+	Deliver(ctx context.Context, phone, code string, ttlSeconds int) error
+}
+
 type Services struct {
 	MSSQL      *sql.DB
 	MSSQLWrite *sql.DB
@@ -29,6 +34,7 @@ type Services struct {
 	Config          config.Config
 	WriteGuard      medialogwrite.Guard
 	WriteLog        *medialogwrite.LogRepo
+	MaxOTP          MaxOTPDeliverer
 	book            *bookingState
 	eng             *BookingEngine
 	engOnce         sync.Once

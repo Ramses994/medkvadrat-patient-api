@@ -14,7 +14,7 @@ type fakeAuth struct {
 
 var fixedTokens = Tokens{Access: "acc", Refresh: "ref", AccessExpiresIn: 900, RefreshExpiresIn: 2592000}
 
-func (f *fakeAuth) OTPRequest(context.Context, string, string) (OTPRequestResult, error) {
+func (f *fakeAuth) OTPRequest(context.Context, string, string, string) (OTPRequestResult, error) {
 	return OTPRequestResult{}, nil
 }
 func (f *fakeAuth) OTPVerify(context.Context, string, string) (OTPVerifyResult, error) {

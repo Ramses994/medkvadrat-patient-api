@@ -47,6 +47,10 @@ type Config struct {
 	SMTP      SMTPConfig
 	SQLite    SQLiteConfig
 	Dashboard DashboardConfig
+
+	// Max bot internal OTP delivery (channel=max). Empty URL/token disables MAX OTP.
+	MaxBotInternalURL string
+	BotInternalToken  string
 }
 
 // BookingPair is one pilot line and exam (LK_BOOKING_PAIRS).
@@ -202,6 +206,8 @@ func Load() (Config, error) {
 			FromEmail: strings.TrimSpace(getEnv("SMTP_FROM_EMAIL", "")),
 			TLSMode:   strings.ToLower(strings.TrimSpace(getEnv("SMTP_TLS", "starttls"))),
 		},
+		MaxBotInternalURL: strings.TrimSpace(os.Getenv("MAX_BOT_INTERNAL_URL")),
+		BotInternalToken:  strings.TrimSpace(os.Getenv("BOT_INTERNAL_TOKEN")),
 		Dashboard: DashboardConfig{
 			Password:     os.Getenv("DASHBOARD_PASSWORD"),
 			AdminLogin:   strings.TrimSpace(getEnv("DASHBOARD_ADMIN_LOGIN", "admin")),

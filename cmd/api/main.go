@@ -14,6 +14,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/config"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/db"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/logging"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/maxbot"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/poll"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/service"
@@ -80,6 +81,9 @@ func main() {
 	repos := repo.New(mssql)
 	defaultModelsID := service.ParseDefaultModelsID(os.Getenv("DEFAULT_MODELS_ID"))
 	services := service.New(mssql, mssqlWrite, sqlite, repos, logger, defaultModelsID, cfg)
+	if cfg.MaxBotInternalURL != "" && cfg.BotInternalToken != "" {
+		services.MaxOTP = &maxbot.Client{BaseURL: cfg.MaxBotInternalURL, Token: cfg.BotInternalToken}
+	}
 	services.RefreshBookingPairs(ctxBackground())
 	services.RefreshRWLanguage(ctxBackground())
 
