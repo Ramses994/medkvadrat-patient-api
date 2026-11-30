@@ -1,0 +1,331 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/ratelimit"
+)
+
+func assertLogNoPII(t *testing.T, log string) {
+	t.Helper()
+	for _, bad := range []string{"@", "example.com", "79990000000", "Profile", "123456", "111111", "222222", "PilotCode"} {
+		if strings.Contains(log, bad) {
+			t.Fatalf("PII/secret in log (%q):\n%s", bad, log)
+		}
+	}
+}
+
+func TestOTPMail_QueueRejectCleansReservation(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RatePhoneLimit = 5
+	s.Config.OTP.RateWindowSeconds = 900
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+
+	release := make(chan struct{})
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		<-release
+		return nil
+	}
+	// Saturate workers + buffer so the next enqueue fails.
+	_ = s.otpMail()
+	time.Sleep(20 * time.Millisecond)
+	padded := 0
+	for {
+		err := s.enqueueOTPMail(otpMailJob{
+			requestID:  "pad",
+			recipients: []otpMailRecipient{{email: "pad@example.com", code: "000000"}},
+			expiresAt:  time.Now().Add(time.Hour),
+		})
+		if err != nil {
+			break
+		}
+		padded++
+		if padded > otpMailQueueSize+otpMailWorkers+10 {
+			t.Fatal("queue never filled")
+		}
+	}
+	if padded < otpMailQueueSize {
+		t.Fatalf("padded=%d, queue not saturated", padded)
+	}
+
+	for i := 0; i < 5; i++ {
+		expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	}
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}}) // success after drain
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}}) // optional max later
+
+	for i := 0; i < 5; i++ {
+		_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.8", "email")
+		if !isCode(err, http.StatusServiceUnavailable, "INTERNAL") {
+			t.Fatalf("queue reject #%d: %v", i, err)
+		}
+	}
+	if n := otpRowCount(t, lite); n != 0 {
+		t.Fatalf("otp rows after queue rejects=%d", n)
+	}
+	var reserved int
+	if err := lite.QueryRow(`SELECT COUNT(*) FROM rate_limit_reservations WHERE scope='otp_phone' AND rl_key='79990000000'`).Scan(&reserved); err != nil || reserved != 0 {
+		t.Fatalf("reservations left=%d err=%v", reserved, err)
+	}
+	assertLogNoPII(t, out.String())
+
+	close(release)
+	waitOTPMail(s)
+
+	sendOTPMail = func(context.Context, *Services, string, string) error { return nil }
+	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.8", "email")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitOTPMail(s)
+	if res.Delivery != "email" {
+		t.Fatalf("res=%+v", res)
+	}
+}
+
+func TestOTPMail_ExpiredBeforeSendCleans(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RatePhoneLimit = 5
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+
+	release := make(chan struct{})
+	var sent atomic.Int32
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		<-release
+		sent.Add(1)
+		return nil
+	}
+	// Block both workers with pad jobs.
+	start := time.Now()
+	var offset atomic.Int64
+	otpMailNow = func() time.Time { return start.Add(time.Duration(offset.Load())) }
+	t.Cleanup(func() { otpMailNow = time.Now })
+	_ = s.enqueueOTPMail(otpMailJob{requestID: "pad1", recipients: []otpMailRecipient{{email: "p@example.com", code: "1"}}, expiresAt: start.Add(time.Hour)})
+	_ = s.enqueueOTPMail(otpMailJob{requestID: "pad2", recipients: []otpMailRecipient{{email: "p@example.com", code: "2"}}, expiresAt: start.Add(time.Hour)})
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.9", "email")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expire the real job while it waits behind pads (OTP TTL is 300s by default).
+	offset.Store(int64(10 * time.Minute))
+	close(release)
+	waitOTPMail(s)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var n int
+		_ = lite.QueryRow(`SELECT COUNT(*) FROM otp_requests WHERE request_id=?`, res.RequestID).Scan(&n)
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("otp %s still present", res.RequestID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var reserved int
+	_ = lite.QueryRow(`SELECT COUNT(*) FROM rate_limit_reservations WHERE scope='otp_phone'`).Scan(&reserved)
+	if reserved != 0 {
+		t.Fatalf("reservations=%d", reserved)
+	}
+	log := out.String()
+	if !strings.Contains(log, "reason=expired") || !strings.Contains(log, res.RequestID) {
+		t.Fatalf("log:\n%s", log)
+	}
+	assertLogNoPII(t, log)
+}
+
+func TestOTPMail_SMTPFailCleansAndFreesQuota(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RatePhoneLimit = 5
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		return errors.New("smtp down")
+	}
+
+	for i := 0; i < 6; i++ {
+		expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.10", "email"); err != nil {
+			t.Fatalf("req #%d: %v", i, err)
+		}
+		waitOTPMail(s)
+	}
+	if n := otpRowCount(t, lite); n != 0 {
+		t.Fatalf("otp rows=%d", n)
+	}
+	var reserved int
+	_ = lite.QueryRow(`SELECT COUNT(*) FROM rate_limit_reservations WHERE scope='otp_phone'`).Scan(&reserved)
+	if reserved != 0 {
+		t.Fatalf("reservations=%d", reserved)
+	}
+
+	sendOTPMail = func(context.Context, *Services, string, string) error { return nil }
+	if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.10", "email"); err != nil {
+		t.Fatalf("6th after SMTP fails: %v", err)
+	}
+	waitOTPMail(s)
+	assertLogNoPII(t, out.String())
+}
+
+func TestOTPMail_AllRecipientsFailCleans(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{
+		{id: 11, email: "a@example.com"},
+		{id: 22, email: "b@example.com"},
+	})
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+	var calls atomic.Int32
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		calls.Add(1)
+		return errors.New("smtp down")
+	}
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.11", "email")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitOTPMail(s)
+	if calls.Load() != 2 {
+		t.Fatalf("smtp calls=%d", calls.Load())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for otpRowCount(t, lite) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("otp not cleaned")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = res
+	assertLogNoPII(t, out.String())
+}
+
+func TestOTPMail_PartialSuccessKeepsOTPAndReservation(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{
+		{id: 11, email: "a@example.com"},
+		{id: 22, email: "b@example.com"},
+	})
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+	var mu sync.Mutex
+	var n int
+	sendOTPMail = func(_ context.Context, _ *Services, email, _ string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+		if n == 1 {
+			return nil
+		}
+		return errors.New("smtp down")
+	}
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.12", "email")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitOTPMail(s)
+
+	var rows int
+	if err := lite.QueryRow(`SELECT COUNT(*) FROM otp_requests WHERE request_id=?`, res.RequestID).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("otp kept rows=%d err=%v", rows, err)
+	}
+	var reserved int
+	if err := lite.QueryRow(`SELECT COUNT(*) FROM rate_limit_reservations WHERE scope='otp_phone'`).Scan(&reserved); err != nil || reserved != 1 {
+		t.Fatalf("reservation kept=%d err=%v", reserved, err)
+	}
+	log := out.String()
+	if !strings.Contains(log, "smtp_send") {
+		t.Fatalf("expected smtp failure log:\n%s", log)
+	}
+	assertLogNoPII(t, log)
+}
+
+func TestOTPMail_ClosedQueueCleans(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+	_ = s.otpMail()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.StopOTPMail(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.13", "email")
+	if !isCode(err, http.StatusServiceUnavailable, "INTERNAL") {
+		t.Fatalf("err=%v", err)
+	}
+	if n := otpRowCount(t, lite); n != 0 {
+		t.Fatalf("otp rows=%d", n)
+	}
+	assertLogNoPII(t, out.String())
+}
+
+func TestOTPMail_SMTPFailThenMaxUsesFreedSlot(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	s.Config.Auth.Mode = "prod"
+	s.Config.OTP.RatePhoneLimit = 5
+	s.Config.OTP.RateIPLimit = 100
+	lite.SetMaxOpenConns(1)
+
+	rl := ratelimit.NewStore(lite)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		if _, ok, err := rl.Reserve(context.Background(), "otp_phone", "79990000000", 15*time.Minute, 5, now); !ok || err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+
+	sendOTPMail = func(context.Context, *Services, string, string) error { return errors.New("smtp down") }
+	if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.14", "email"); err != nil {
+		t.Fatal(err)
+	}
+	waitOTPMail(s)
+
+	s.MaxOTP = &mockMaxOTP{}
+	if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.14", "max"); err != nil {
+		t.Fatalf("max after email SMTP fail: %v", err)
+	}
+}

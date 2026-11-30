@@ -195,11 +195,24 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 		return handler.OTPRequestResult{}, err
 	}
 	if !pilot {
+		recipients := make([]otpMailRecipient, 0, len(groups))
 		for i, g := range groups {
 			if g.email == "" {
 				continue
 			}
-			s.enqueueOTPMail(otpMailJob{requestID: reqID, email: g.email, code: codes[i], expiresAt: expiresAt})
+			recipients = append(recipients, otpMailRecipient{email: g.email, code: codes[i]})
+		}
+		if len(recipients) > 0 {
+			if err := s.enqueueOTPMail(otpMailJob{
+				requestID:     reqID,
+				reservationID: reservationID,
+				recipients:    recipients,
+				expiresAt:     expiresAt,
+			}); err != nil {
+				s.cleanupEmailDelivery(ctx, reqID, reservationID)
+				s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "queue_failed", "request_id", reqID)
+				return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "INTERNAL", "Не получилось отправить код, попробуйте позже")
+			}
 		}
 	}
 
