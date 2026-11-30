@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );`,
 		`CREATE INDEX IF NOT EXISTS idx_rate_expires ON rate_limits(expires_at);`,
 		`
+CREATE TABLE IF NOT EXISTS rate_limit_reservations (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope      TEXT NOT NULL,
+  rl_key     TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);`,
+		`CREATE INDEX IF NOT EXISTS idx_rate_reservations_key ON rate_limit_reservations(scope, rl_key, expires_at);`,
+		`
 CREATE TABLE IF NOT EXISTS appointment_confirmations (
   planning_id INTEGER PRIMARY KEY,
   status      TEXT NOT NULL,

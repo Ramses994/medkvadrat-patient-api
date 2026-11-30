@@ -45,7 +45,7 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 	}
 
 	ip := normalizeIP(ipRaw)
-	rl := ratelimit.NewStore(s.SQLite)
+	rl := s.rateGate()
 	window := time.Duration(s.Config.OTP.RateWindowSeconds) * time.Second
 	if window <= 0 {
 		window = 15 * time.Minute
@@ -64,9 +64,15 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 	}
 
 	if s.Config.Auth.Mode != "dev" {
-		ok, err := rl.Allow(ctx, "otp_ip", ip, window, ipLimit, now)
+		// Separate IP budgets so failed MAX attempts do not starve email fallback.
+		ipKey := "email:" + ip
+		if channel == otpChannelMax {
+			ipKey = "max:" + ip
+		}
+		ok, err := rl.Allow(ctx, "otp_ip", ipKey, window, ipLimit, now)
 		if err != nil {
-			s.Logger.Error("rate limit ip failed", "err", err)
+			s.Logger.Error("rate limit ip failed", "channel", channel, "err", err.Error())
+			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !ok {
 			s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
@@ -75,24 +81,8 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		if channel == otpChannelMax {
 			ok, err = rl.Allow(ctx, "otp_max_attempt", phone, window, maxAttemptLimit, now)
 			if err != nil {
-				s.Logger.Error("rate limit max attempt failed", "err", err)
-			}
-			if !ok {
-				s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
-				return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
-			}
-			ok, err = rl.Peek(ctx, "otp_phone", phone, window, phoneLimit, now)
-			if err != nil {
-				s.Logger.Error("rate peek phone failed", "err", err)
-			}
-			if !ok {
-				s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
-				return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
-			}
-		} else {
-			ok, err = rl.Allow(ctx, "otp_phone", phone, window, phoneLimit, now)
-			if err != nil {
-				s.Logger.Error("rate limit phone failed", "err", err)
+				s.Logger.Error("rate limit max attempt failed", "channel", channel, "err", err.Error())
+				return handler.OTPRequestResult{}, errRateLimitStore()
 			}
 			if !ok {
 				s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
@@ -104,7 +94,14 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 	if channel == otpChannelMax {
 		return s.otpRequestMax(ctx, phone, now, window, phoneLimit, rl)
 	}
-	return s.otpRequestEmail(ctx, phone, now, pilot)
+	return s.otpRequestEmail(ctx, phone, now, pilot, window, phoneLimit, rl)
+}
+
+func (s *Services) rateGate() OTPRateGate {
+	if s.RateGate != nil {
+		return s.RateGate
+	}
+	return ratelimit.NewStore(s.SQLite)
 }
 
 const (
@@ -123,7 +120,7 @@ func normalizeOTPChannel(raw string) (string, error) {
 	return "", apperr.New(http.StatusBadRequest, "VALIDATION", "channel: укажите email или max")
 }
 
-func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.Time, pilot bool) (handler.OTPRequestResult, error) {
+func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.Time, pilot bool, window time.Duration, phoneLimit int, rl OTPRateGate) (handler.OTPRequestResult, error) {
 	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
 	if err != nil {
 		s.Logger.Error("otp patients query failed", "err", err)
@@ -176,10 +173,25 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 		})
 	}
 
+	var reservationID int64
+	if s.Config.Auth.Mode != "dev" && rl != nil {
+		id, allowed, rerr := rl.Reserve(ctx, "otp_phone", phone, window, phoneLimit, now)
+		if rerr != nil {
+			s.Logger.Error("rate reserve phone failed", "channel", otpChannelEmail, "err", rerr.Error())
+			return handler.OTPRequestResult{}, errRateLimitStore()
+		}
+		if !allowed {
+			s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "rate_limited")
+			return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
+		}
+		reservationID = id
+	}
+
 	ttl := s.otpTTL()
 	expiresAt := now.Add(time.Duration(ttl) * time.Second)
 	reqID, err := s.createOTPRequest(ctx, phone, addresses, expiresAt, pilot)
 	if err != nil {
+		s.releaseReservationBestEffort(ctx, reservationID, otpChannelEmail, "")
 		return handler.OTPRequestResult{}, err
 	}
 	if !pilot {
@@ -206,7 +218,7 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 	return res, nil
 }
 
-func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Time, window time.Duration, phoneLimit int, rl *ratelimit.Store) (handler.OTPRequestResult, error) {
+func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Time, window time.Duration, phoneLimit int, rl OTPRateGate) (handler.OTPRequestResult, error) {
 	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
 	if err != nil {
 		s.Logger.Error("otp patients query failed", "err", err)
@@ -220,7 +232,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		byID[p.PatientID] = p
 	}
 	if len(allowed) == 0 {
-		// Opaque success without calling bot (no adult card).
+		// Opaque success without calling bot (no adult card) — issued quota not reserved.
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "skipped_no_card")
 		ttl := s.otpTTL()
 		reqID, err := s.createOTPRequest(ctx, phone, nil, now.Add(time.Duration(ttl)*time.Second), s.Config.Auth.Mode == "pilot")
@@ -242,17 +254,32 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	ttl := s.otpTTL()
 	expiresAt := now.Add(time.Duration(ttl) * time.Second)
 
+	var reservationID int64
+	if s.Config.Auth.Mode != "dev" && rl != nil {
+		id, ok, rerr := rl.Reserve(ctx, "otp_phone", phone, window, phoneLimit, now)
+		if rerr != nil {
+			s.Logger.Error("rate reserve phone failed", "channel", otpChannelMax, "err", rerr.Error())
+			return handler.OTPRequestResult{}, errRateLimitStore()
+		}
+		if !ok {
+			s.Logger.Info("otp.send.audit", "channel", otpChannelMax, "outcome", "rate_limited")
+			return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
+		}
+		reservationID = id
+	}
+
 	// Create a row before deliver so a cancelled HTTP request still has something to clean up.
 	reqID, err := s.createOTPRequest(ctx, phone, []otp.AddressGroup{{
 		CodeHash: otp.HashCodeHMAC(code, s.otpHMACSecret()),
 	}}, expiresAt, s.Config.Auth.Mode == "pilot")
 	if err != nil {
+		s.releaseReservationBestEffort(ctx, reservationID, otpChannelMax, "")
 		return handler.OTPRequestResult{}, err
 	}
 
 	delivered, deliverErr := s.deliverMaxOTP(ctx, phone, code, ttl, allowed)
 	if deliverErr != nil {
-		s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
+		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		if errors.Is(deliverErr, maxbot.ErrNotLinked) {
 			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
 			return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
@@ -262,7 +289,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	}
 	p, ok := byID[delivered.PatientID]
 	if !ok {
-		s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
+		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "reason", "patient_mismatch")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
@@ -279,17 +306,8 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	}}
 	reqID, err = s.createOTPRequest(ctx, phone, final, expiresAt, s.Config.Auth.Mode == "pilot")
 	if err != nil {
+		s.releaseReservationBestEffort(ctx, reservationID, otpChannelMax, reqID)
 		return handler.OTPRequestResult{}, err
-	}
-
-	if s.Config.Auth.Mode != "dev" && rl != nil {
-		if ok, err := rl.Allow(ctx, "otp_phone", phone, window, phoneLimit, now); err != nil {
-			s.Logger.Error("rate limit phone failed", "err", err)
-		} else if !ok {
-			s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
-			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "rate_limited")
-			return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
-		}
 	}
 	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
 
@@ -313,11 +331,34 @@ func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl in
 }
 
 func (s *Services) deleteOTPRequestBestEffort(parent context.Context, requestID, channel string) {
+	if requestID == "" {
+		return
+	}
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	if err := otp.NewRepo(s.SQLite).Delete(cleanCtx, requestID); err != nil {
 		s.Logger.Error("otp request cleanup failed", "request_id", requestID, "channel", channel, "err", err.Error())
 	}
+}
+
+func (s *Services) releaseReservationBestEffort(parent context.Context, reservationID int64, channel, requestID string) {
+	if reservationID <= 0 {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	if err := s.rateGate().Release(cleanCtx, reservationID); err != nil {
+		s.Logger.Error("otp reservation release failed", "request_id", requestID, "channel", channel, "err", err.Error())
+	}
+}
+
+func (s *Services) cleanupMaxOTPFailure(parent context.Context, requestID string, reservationID int64) {
+	s.deleteOTPRequestBestEffort(parent, requestID, otpChannelMax)
+	s.releaseReservationBestEffort(parent, reservationID, otpChannelMax, requestID)
+}
+
+func errRateLimitStore() error {
+	return apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 }
 
 func (s *Services) createOTPRequest(ctx context.Context, phone string, addresses []otp.AddressGroup, expiresAt time.Time, whitelisted bool) (string, error) {

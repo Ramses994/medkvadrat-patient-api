@@ -24,6 +24,13 @@ type MaxOTPDeliverer interface {
 	Deliver(ctx context.Context, phone, code string, ttlSeconds int, allowedPatientIDs []int64) (maxbot.DeliverResult, error)
 }
 
+// OTPRateGate is IP / issued-code / max-attempt rate limiting for OTPRequest.
+type OTPRateGate interface {
+	Allow(ctx context.Context, scope string, key string, window time.Duration, limit int, now time.Time) (bool, error)
+	Reserve(ctx context.Context, scope, key string, window time.Duration, limit int, now time.Time) (reservationID int64, allowed bool, err error)
+	Release(ctx context.Context, reservationID int64) error
+}
+
 type Services struct {
 	MSSQL      *sql.DB
 	MSSQLWrite *sql.DB
@@ -36,13 +43,15 @@ type Services struct {
 	WriteGuard      medialogwrite.Guard
 	WriteLog        *medialogwrite.LogRepo
 	MaxOTP          MaxOTPDeliverer
-	book            *bookingState
-	eng             *BookingEngine
-	engOnce         sync.Once
-	engAtomic       atomic.Pointer[BookingEngine]
-	rwLang          atomic.Bool
-	mailOnce        sync.Once
-	mailQ           *otpMailQueue
+	// RateGate overrides SQLite-backed limits in tests; nil → ratelimit.NewStore(SQLite).
+	RateGate  OTPRateGate
+	book      *bookingState
+	eng       *BookingEngine
+	engOnce   sync.Once
+	engAtomic atomic.Pointer[BookingEngine]
+	rwLang    atomic.Bool
+	mailOnce  sync.Once
+	mailQ     *otpMailQueue
 }
 
 func New(mssql, mssqlWrite, sqlite *sql.DB, repos repo.Repos, logger *slog.Logger, defaultModelsID int, cfg config.Config) *Services {

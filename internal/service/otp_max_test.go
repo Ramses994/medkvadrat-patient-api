@@ -281,8 +281,8 @@ func TestOTP_Max_SharedRateLimitFive(t *testing.T) {
 	s.Config.OTP.RateIPLimit = 100
 	lite.SetMaxOpenConns(1)
 
-	// 3 email + 2 max issued codes = 5 PATIENTS lookups; 6th request is rate-limited before Medialog.
-	for i := 0; i < 5; i++ {
+	// 3 email + 2 max issued + 6th email (hits Medialog then Reserve → 429).
+	for i := 0; i < 6; i++ {
 		expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
 	}
 	for i := 0; i < 3; i++ {
