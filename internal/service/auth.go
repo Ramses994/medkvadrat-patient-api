@@ -33,32 +33,38 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		return handler.OTPRequestResult{}, err
 	}
 
-	ip := normalizeIP(ipRaw)
-	// Rate-limit (disabled in dev). Shared across email and max.
-	if s.Config.Auth.Mode != "dev" {
-		rl := ratelimit.NewStore(s.SQLite)
-		window := time.Duration(s.Config.OTP.RateWindowSeconds) * time.Second
-		if window <= 0 {
-			window = 15 * time.Minute
+	pilot := s.Config.Auth.Mode == "pilot"
+	if s.Config.Auth.WhitelistRequired() {
+		if len(s.Config.Auth.PilotWhitelist) == 0 || !inList(s.Config.Auth.PilotWhitelist, phone) {
+			return handler.OTPRequestResult{}, apperr.New(http.StatusForbidden, "PILOT_ONLY", "Личный кабинет пока недоступен")
 		}
-		phoneLimit := s.Config.OTP.RatePhoneLimit
-		if phoneLimit <= 0 {
-			phoneLimit = 3
-		}
-		ipLimit := s.Config.OTP.RateIPLimit
-		if ipLimit <= 0 {
-			ipLimit = 10
-		}
+	}
+	if pilot && !config.ValidPilotCode(s.Config.Auth.PilotCode) {
+		s.Logger.Error("otp pilot code is not configured", "hint", "set AUTH_PILOT_CODE")
+		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
 
-		ok, err := rl.Allow(ctx, "otp_phone", phone, window, phoneLimit, now)
-		if err != nil {
-			s.Logger.Error("rate limit phone failed", "err", err)
-		}
-		if !ok {
-			s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
-			return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
-		}
-		ok, err = rl.Allow(ctx, "otp_ip", ip, window, ipLimit, now)
+	ip := normalizeIP(ipRaw)
+	rl := ratelimit.NewStore(s.SQLite)
+	window := time.Duration(s.Config.OTP.RateWindowSeconds) * time.Second
+	if window <= 0 {
+		window = 15 * time.Minute
+	}
+	phoneLimit := s.Config.OTP.RatePhoneLimit
+	if phoneLimit <= 0 {
+		phoneLimit = 5
+	}
+	ipLimit := s.Config.OTP.RateIPLimit
+	if ipLimit <= 0 {
+		ipLimit = 10
+	}
+	maxAttemptLimit := s.Config.OTP.RateMaxAttemptLimit
+	if maxAttemptLimit <= 0 {
+		maxAttemptLimit = 20
+	}
+
+	if s.Config.Auth.Mode != "dev" {
+		ok, err := rl.Allow(ctx, "otp_ip", ip, window, ipLimit, now)
 		if err != nil {
 			s.Logger.Error("rate limit ip failed", "err", err)
 		}
@@ -66,155 +72,39 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 			s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
 			return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
 		}
-	}
-
-	pilot := s.Config.Auth.Mode == "pilot"
-	if pilot && !inList(s.Config.Auth.PilotWhitelist, phone) {
-		return handler.OTPRequestResult{}, apperr.New(http.StatusForbidden, "PILOT_ONLY", "Личный кабинет пока недоступен")
-	}
-	if pilot && !config.ValidPilotCode(s.Config.Auth.PilotCode) {
-		s.Logger.Error("otp pilot code is not configured", "hint", "set AUTH_PILOT_CODE")
-		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
-	}
-
-	// Fetch candidates from MSSQL (once) and store in otp_requests row.
-	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
-	if err != nil {
-		s.Logger.Error("otp patients query failed", "err", err)
-		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
-	}
-	pats = repo.FilterAdultOTPPatients(pats, now)
-	var groups []*otpProfileGroup
-	if channel == otpChannelMax {
-		groups = groupOTPProfilesMax(pats)
-	} else {
-		groups = groupOTPProfiles(pats, pilot)
-		for _, p := range pats {
-			if strings.TrimSpace(p.Email) == "" {
-				continue
-			}
-			s.Logger.Info("otp.send.audit",
-				"patient_id", p.PatientID,
-				"channel", "email",
-				"not_send_mailing", p.NotSendMailingSMS,
-				"send_auto_email", p.SendAutoEmail,
-			)
-		}
-	}
-	if len(groups) == 0 && s.Config.Auth.Mode == "dev" {
-		s.Logger.Warn(
-			"otp request has no address: patient not found or email missing",
-			"hint", "set PATIENTS.EMAIL on dev MSSQL",
-		)
-	}
-	if pilot && channel != otpChannelMax && len(groups) != 1 {
-		reason := "several_addresses"
-		if len(pats) == 0 {
-			reason = "no_card"
-		}
-		s.Logger.Warn("otp pilot request has no address", "reason", reason)
-		groups = nil
-	}
-	if pilot && channel == otpChannelMax && len(groups) == 0 {
-		s.Logger.Warn("otp pilot max request has no adult card", "reason", "no_card")
-	}
-
-	secret := s.Config.OTP.HMACSecret
-	if secret == "" {
-		secret = "dev"
-	}
-	addresses := make([]otp.AddressGroup, 0, len(groups))
-	codes := make([]string, 0, len(groups))
-	for _, g := range groups {
-		code := s.Config.Auth.PilotCode
-		if !pilot {
-			c, err := uniqueOTPCode(codes)
+		if channel == otpChannelMax {
+			ok, err = rl.Allow(ctx, "otp_max_attempt", phone, window, maxAttemptLimit, now)
 			if err != nil {
-				return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+				s.Logger.Error("rate limit max attempt failed", "err", err)
 			}
-			code = c
-		}
-		codes = append(codes, code)
-		addresses = append(addresses, otp.AddressGroup{
-			CodeHash:   otp.HashCodeHMAC(code, secret),
-			Candidates: g.candidates,
-		})
-	}
-
-	reqID, err := auth.NewJTI()
-	if err != nil {
-		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
-	}
-	ttl := s.Config.OTP.TTLSeconds
-	if ttl <= 0 {
-		ttl = 300
-	}
-	expiresAt := now.Add(time.Duration(ttl) * time.Second)
-
-	candJSON, err := json.Marshal(addresses)
-	if err != nil {
-		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
-	}
-	hashJSON, err := json.Marshal(codeHashes(addresses))
-	if err != nil {
-		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
-	}
-	otpRepo := otp.NewRepo(s.SQLite)
-	row := otp.RequestRow{
-		RequestID:      reqID,
-		Phone:          phone,
-		CodeHash:       string(hashJSON),
-		CandidatesJSON: string(candJSON),
-		Attempts:       0,
-		ExpiresAt:      expiresAt,
-		Whitelisted:    pilot,
-		Format:         otp.FormatAddresses,
-		IssuedMode:     s.Config.Auth.Mode,
-	}
-	if err := otpRepo.Create(ctx, row); err != nil {
-		s.Logger.Error("otp request insert failed", "err", err)
-		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
-	}
-
-	if channel == otpChannelMax {
-		if len(codes) == 0 {
-			// Opaque success without delivery (no adult card), same shape as email.
-			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "skipped_no_card")
-		} else if err := s.deliverMaxOTP(ctx, phone, codes[0], ttl); err != nil {
-			_ = otpRepo.Delete(ctx, reqID)
-			if errors.Is(err, maxbot.ErrNotLinked) {
-				s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
-				return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
+			if !ok {
+				s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
+				return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
 			}
-			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
-			return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
+			ok, err = rl.Peek(ctx, "otp_phone", phone, window, phoneLimit, now)
+			if err != nil {
+				s.Logger.Error("rate peek phone failed", "err", err)
+			}
+			if !ok {
+				s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
+				return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
+			}
 		} else {
-			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent")
-		}
-	} else if !pilot {
-		for i, g := range groups {
-			if g.email == "" {
-				continue
+			ok, err = rl.Allow(ctx, "otp_phone", phone, window, phoneLimit, now)
+			if err != nil {
+				s.Logger.Error("rate limit phone failed", "err", err)
 			}
-			s.enqueueOTPMail(otpMailJob{requestID: reqID, email: g.email, code: codes[i], expiresAt: expiresAt})
+			if !ok {
+				s.Logger.Info("otp.send.audit", "channel", channel, "outcome", "rate_limited")
+				return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
+			}
 		}
 	}
 
-	res := handler.OTPRequestResult{
-		RequestID: reqID,
-		TTL:       ttl,
-		Message:   otpSentMessage,
-		Delivery:  otpDelivery(s.Config.Auth.Mode, channel),
-	}
 	if channel == otpChannelMax {
-		res.Message = otpMaxSentMessage
-	} else if pilot {
-		res.Message = otpPilotMessage
+		return s.otpRequestMax(ctx, phone, now, window, phoneLimit, rl)
 	}
-	if s.Config.Auth.Mode == "dev" && len(codes) == 1 {
-		res.DevCode = codes[0]
-	}
-	return res, nil
+	return s.otpRequestEmail(ctx, phone, now, pilot)
 }
 
 const (
@@ -233,27 +123,251 @@ func normalizeOTPChannel(raw string) (string, error) {
 	return "", apperr.New(http.StatusBadRequest, "VALIDATION", "channel: укажите email или max")
 }
 
-func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int) error {
-	if s.MaxOTP == nil {
-		return maxbot.ErrUnavailable
+func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.Time, pilot bool) (handler.OTPRequestResult, error) {
+	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
+	if err != nil {
+		s.Logger.Error("otp patients query failed", "err", err)
+		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
 	}
-	return s.MaxOTP.Deliver(ctx, phone, code, ttl)
+	pats = repo.FilterAdultOTPPatients(pats, now)
+	groups := groupOTPProfiles(pats, pilot)
+	for _, p := range pats {
+		if strings.TrimSpace(p.Email) == "" {
+			continue
+		}
+		s.Logger.Info("otp.send.audit",
+			"patient_id", p.PatientID,
+			"channel", "email",
+			"not_send_mailing", p.NotSendMailingSMS,
+			"send_auto_email", p.SendAutoEmail,
+		)
+	}
+	if len(groups) == 0 && s.Config.Auth.Mode == "dev" {
+		s.Logger.Warn(
+			"otp request has no address: patient not found or email missing",
+			"hint", "set PATIENTS.EMAIL on dev MSSQL",
+		)
+	}
+	if pilot && len(groups) != 1 {
+		reason := "several_addresses"
+		if len(pats) == 0 {
+			reason = "no_card"
+		}
+		s.Logger.Warn("otp pilot request has no address", "reason", reason)
+		groups = nil
+	}
+
+	secret := s.otpHMACSecret()
+	addresses := make([]otp.AddressGroup, 0, len(groups))
+	codes := make([]string, 0, len(groups))
+	for _, g := range groups {
+		code := s.Config.Auth.PilotCode
+		if !pilot {
+			c, err := uniqueOTPCode(codes)
+			if err != nil {
+				return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+			}
+			code = c
+		}
+		codes = append(codes, code)
+		addresses = append(addresses, otp.AddressGroup{
+			CodeHash:   otp.HashCodeHMAC(code, secret),
+			Candidates: g.candidates,
+		})
+	}
+
+	ttl := s.otpTTL()
+	expiresAt := now.Add(time.Duration(ttl) * time.Second)
+	reqID, err := s.createOTPRequest(ctx, phone, addresses, expiresAt, pilot)
+	if err != nil {
+		return handler.OTPRequestResult{}, err
+	}
+	if !pilot {
+		for i, g := range groups {
+			if g.email == "" {
+				continue
+			}
+			s.enqueueOTPMail(otpMailJob{requestID: reqID, email: g.email, code: codes[i], expiresAt: expiresAt})
+		}
+	}
+
+	res := handler.OTPRequestResult{
+		RequestID: reqID,
+		TTL:       ttl,
+		Message:   otpSentMessage,
+		Delivery:  otpDelivery(s.Config.Auth.Mode, otpChannelEmail),
+	}
+	if pilot {
+		res.Message = otpPilotMessage
+	}
+	if s.Config.Auth.Mode == "dev" && len(codes) == 1 {
+		res.DevCode = codes[0]
+	}
+	return res, nil
 }
 
-// groupOTPProfilesMax puts every adult profile into one address group (email optional).
-func groupOTPProfilesMax(pats []repo.OTPPatient) []*otpProfileGroup {
-	if len(pats) == 0 {
-		return nil
+func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Time, window time.Duration, phoneLimit int, rl *ratelimit.Store) (handler.OTPRequestResult, error) {
+	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
+	if err != nil {
+		s.Logger.Error("otp patients query failed", "err", err)
+		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
 	}
-	g := &otpProfileGroup{}
+	pats = repo.FilterAdultOTPPatients(pats, now)
+	allowed := make([]int64, 0, len(pats))
+	byID := map[int64]repo.OTPPatient{}
 	for _, p := range pats {
-		item := otp.CandidatesItem{PatientID: p.PatientID, FullName: p.FullName}
-		if email := strings.TrimSpace(p.Email); email != "" {
-			item.MaskedEmail = otp.MaskEmail(email)
-		}
-		g.candidates = append(g.candidates, item)
+		allowed = append(allowed, p.PatientID)
+		byID[p.PatientID] = p
 	}
-	return []*otpProfileGroup{g}
+	if len(allowed) == 0 {
+		// Opaque success without calling bot (no adult card).
+		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "skipped_no_card")
+		ttl := s.otpTTL()
+		reqID, err := s.createOTPRequest(ctx, phone, nil, now.Add(time.Duration(ttl)*time.Second), s.Config.Auth.Mode == "pilot")
+		if err != nil {
+			return handler.OTPRequestResult{}, err
+		}
+		return handler.OTPRequestResult{
+			RequestID: reqID,
+			TTL:       ttl,
+			Message:   otpMaxSentMessage,
+			Delivery:  "max",
+		}, nil
+	}
+
+	code, err := uniqueOTPCode(nil)
+	if err != nil {
+		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	ttl := s.otpTTL()
+	expiresAt := now.Add(time.Duration(ttl) * time.Second)
+
+	// Create a row before deliver so a cancelled HTTP request still has something to clean up.
+	reqID, err := s.createOTPRequest(ctx, phone, []otp.AddressGroup{{
+		CodeHash: otp.HashCodeHMAC(code, s.otpHMACSecret()),
+	}}, expiresAt, s.Config.Auth.Mode == "pilot")
+	if err != nil {
+		return handler.OTPRequestResult{}, err
+	}
+
+	delivered, deliverErr := s.deliverMaxOTP(ctx, phone, code, ttl, allowed)
+	if deliverErr != nil {
+		s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
+		if errors.Is(deliverErr, maxbot.ErrNotLinked) {
+			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
+			return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
+		}
+		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
+		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
+	}
+	p, ok := byID[delivered.PatientID]
+	if !ok {
+		s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
+		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "reason", "patient_mismatch")
+		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
+	}
+
+	item := otp.CandidatesItem{PatientID: p.PatientID, FullName: p.FullName}
+	if email := strings.TrimSpace(p.Email); email != "" {
+		item.MaskedEmail = otp.MaskEmail(email)
+	}
+	// Replace placeholder row with a single-patient session bound to the delivered link.
+	s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
+	final := []otp.AddressGroup{{
+		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
+		Candidates: []otp.CandidatesItem{item},
+	}}
+	reqID, err = s.createOTPRequest(ctx, phone, final, expiresAt, s.Config.Auth.Mode == "pilot")
+	if err != nil {
+		return handler.OTPRequestResult{}, err
+	}
+
+	if s.Config.Auth.Mode != "dev" && rl != nil {
+		if ok, err := rl.Allow(ctx, "otp_phone", phone, window, phoneLimit, now); err != nil {
+			s.Logger.Error("rate limit phone failed", "err", err)
+		} else if !ok {
+			s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
+			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "rate_limited")
+			return handler.OTPRequestResult{}, apperr.New(http.StatusTooManyRequests, "RATE_LIMITED", "Слишком много запросов, попробуйте позже")
+		}
+	}
+	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
+
+	res := handler.OTPRequestResult{
+		RequestID: reqID,
+		TTL:       ttl,
+		Message:   otpMaxSentMessage,
+		Delivery:  "max",
+	}
+	if s.Config.Auth.Mode == "dev" {
+		res.DevCode = code
+	}
+	return res, nil
+}
+
+func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, allowed []int64) (maxbot.DeliverResult, error) {
+	if s.MaxOTP == nil {
+		return maxbot.DeliverResult{}, maxbot.ErrUnavailable
+	}
+	return s.MaxOTP.Deliver(ctx, phone, code, ttl, allowed)
+}
+
+func (s *Services) deleteOTPRequestBestEffort(parent context.Context, requestID, channel string) {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	if err := otp.NewRepo(s.SQLite).Delete(cleanCtx, requestID); err != nil {
+		s.Logger.Error("otp request cleanup failed", "request_id", requestID, "channel", channel, "err", err.Error())
+	}
+}
+
+func (s *Services) createOTPRequest(ctx context.Context, phone string, addresses []otp.AddressGroup, expiresAt time.Time, whitelisted bool) (string, error) {
+	reqID, err := auth.NewJTI()
+	if err != nil {
+		return "", apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	if addresses == nil {
+		addresses = []otp.AddressGroup{}
+	}
+	candJSON, err := json.Marshal(addresses)
+	if err != nil {
+		return "", apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	hashJSON, err := json.Marshal(codeHashes(addresses))
+	if err != nil {
+		return "", apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	row := otp.RequestRow{
+		RequestID:      reqID,
+		Phone:          phone,
+		CodeHash:       string(hashJSON),
+		CandidatesJSON: string(candJSON),
+		Attempts:       0,
+		ExpiresAt:      expiresAt,
+		Whitelisted:    whitelisted,
+		Format:         otp.FormatAddresses,
+		IssuedMode:     s.Config.Auth.Mode,
+	}
+	if err := otp.NewRepo(s.SQLite).Create(ctx, row); err != nil {
+		s.Logger.Error("otp request insert failed", "err", err)
+		return "", apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	return reqID, nil
+}
+
+func (s *Services) otpHMACSecret() string {
+	secret := s.Config.OTP.HMACSecret
+	if secret == "" {
+		return "dev"
+	}
+	return secret
+}
+
+func (s *Services) otpTTL() int {
+	ttl := s.Config.OTP.TTLSeconds
+	if ttl <= 0 {
+		return 300
+	}
+	return ttl
 }
 
 func (s *Services) OTPVerify(ctx context.Context, requestID, code string) (handler.OTPVerifyResult, error) {
@@ -834,6 +948,7 @@ func codeHashes(groups []otp.AddressGroup) []string {
 }
 
 var sendOTPMail = func(ctx context.Context, s *Services, email, code string) error {
+	// DevChannel logs the OTP — never attach it in pilot/prod.
 	if s.Config.Auth.Mode == "dev" {
 		return otp.DevChannel{Logger: s.Logger}.Send(ctx, otp.Patient{MaskedEmail: otp.MaskEmail(email)}, code)
 	}

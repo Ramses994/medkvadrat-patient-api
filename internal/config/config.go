@@ -94,6 +94,8 @@ type AuthConfig struct {
 	Mode           string // dev | pilot | prod
 	PilotWhitelist []string
 	PilotCode      string
+	// EnforceWhitelist: nil = auto (pilot mode or non-empty whitelist), true/false = explicit.
+	EnforceWhitelist *bool
 	// Web cabinet session (X-LK-Client: web): refresh token in the lk_refresh cookie.
 	CookieSecure  bool
 	WebRefreshTTL time.Duration
@@ -108,6 +110,8 @@ type OTPConfig struct {
 	RateWindowSeconds int
 	RatePhoneLimit    int
 	RateIPLimit       int
+	// RateMaxAttemptLimit caps channel=max tries (including failures) per phone/window.
+	RateMaxAttemptLimit int
 }
 
 type JWTConfig struct {
@@ -178,18 +182,20 @@ func Load() (Config, error) {
 			TrustServerCertificate: mustBool(getEnv("DB_TRUST_SERVER_CERT", "false")),
 		},
 		Auth: AuthConfig{
-			Mode:          strings.ToLower(strings.TrimSpace(getEnv("AUTH_MODE", "dev"))),
-			PilotCode:     strings.TrimSpace(os.Getenv("AUTH_PILOT_CODE")),
-			CookieSecure:  boolOr(os.Getenv("LK_COOKIE_SECURE"), true),
-			WebRefreshTTL: time.Duration(positiveOr(mustInt(getEnv("LK_WEB_REFRESH_TTL_HOURS", "12"), 12), 12)) * time.Hour,
-			WebIdleMin:    time.Duration(positiveOr(mustInt(getEnv("LK_WEB_IDLE_MIN", "20"), 20), 20)) * time.Minute,
+			Mode:              strings.ToLower(strings.TrimSpace(getEnv("AUTH_MODE", "dev"))),
+			PilotCode:         strings.TrimSpace(os.Getenv("AUTH_PILOT_CODE")),
+			EnforceWhitelist:  parseOptionalBool(os.Getenv("AUTH_ENFORCE_WHITELIST")),
+			CookieSecure:      boolOr(os.Getenv("LK_COOKIE_SECURE"), true),
+			WebRefreshTTL:     time.Duration(positiveOr(mustInt(getEnv("LK_WEB_REFRESH_TTL_HOURS", "12"), 12), 12)) * time.Hour,
+			WebIdleMin:        time.Duration(positiveOr(mustInt(getEnv("LK_WEB_IDLE_MIN", "20"), 20), 20)) * time.Minute,
 		},
 		OTP: OTPConfig{
-			TTLSeconds:        mustInt(getEnv("OTP_TTL_SECONDS", "300"), 300),
-			HMACSecret:        strings.TrimSpace(os.Getenv("OTP_HMAC_SECRET")),
-			RateWindowSeconds: mustInt(getEnv("OTP_RATE_WINDOW_SECONDS", "900"), 900),
-			RatePhoneLimit:    mustInt(getEnv("OTP_RATE_PHONE_LIMIT", "3"), 3),
-			RateIPLimit:       mustInt(getEnv("OTP_RATE_IP_LIMIT", "10"), 10),
+			TTLSeconds:          mustInt(getEnv("OTP_TTL_SECONDS", "300"), 300),
+			HMACSecret:          strings.TrimSpace(os.Getenv("OTP_HMAC_SECRET")),
+			RateWindowSeconds:   mustInt(getEnv("OTP_RATE_WINDOW_SECONDS", "900"), 900),
+			RatePhoneLimit:      mustInt(getEnv("OTP_RATE_PHONE_LIMIT", "5"), 5),
+			RateIPLimit:         mustInt(getEnv("OTP_RATE_IP_LIMIT", "10"), 10),
+			RateMaxAttemptLimit: mustInt(getEnv("OTP_RATE_MAX_ATTEMPT_LIMIT", "20"), 20),
 		},
 		JWT: JWTConfig{
 			Secret:         strings.TrimSpace(os.Getenv("JWT_SECRET")),
@@ -442,6 +448,31 @@ func boolOr(s string, def bool) bool {
 		return def
 	}
 	return v
+}
+
+// parseOptionalBool returns nil when unset/unreadable.
+func parseOptionalBool(s string) *bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+// WhitelistRequired reports whether AUTH_PILOT_WHITELIST must be enforced.
+// pilot mode always; AUTH_ENFORCE_WHITELIST=true always; unset + non-empty list → yes.
+func (a AuthConfig) WhitelistRequired() bool {
+	if a.Mode == "pilot" {
+		return true
+	}
+	if a.EnforceWhitelist != nil {
+		return *a.EnforceWhitelist
+	}
+	return len(a.PilotWhitelist) > 0
 }
 
 func mustBool(s string) bool {

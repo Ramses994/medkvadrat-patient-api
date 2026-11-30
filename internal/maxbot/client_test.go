@@ -3,6 +3,7 @@ package maxbot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,13 +14,16 @@ func TestDeliver_OK(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			t.Fatalf("auth=%q", r.Header.Get("Authorization"))
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"data":    map[string]any{"delivered": true, "patient_id": 11, "user_id": 42},
+		})
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, Token: "tok", HTTP: srv.Client()}
-	if err := c.Deliver(context.Background(), "79990000000", "123456", 300); err != nil {
-		t.Fatal(err)
+	res, err := c.Deliver(context.Background(), "79990000000", "123456", 300, []int64{11})
+	if err != nil || res.PatientID != 11 || res.UserID != 42 {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
 
@@ -27,20 +31,38 @@ func TestDeliver_NotLinked(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"success": false,
+			"success":       false,
+			"error":         "MAX_NOT_LINKED",
 			"error_details": map[string]string{"code": "MAX_NOT_LINKED", "message": "no"},
 		})
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, Token: "tok", HTTP: srv.Client()}
-	if err := c.Deliver(context.Background(), "7999", "1", 60); err != ErrNotLinked {
+	if _, err := c.Deliver(context.Background(), "7999", "1", 60, []int64{1}); err != ErrNotLinked {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestDeliver_Unknown404IsUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Token: "tok", HTTP: srv.Client()}
+	_, err := c.Deliver(context.Background(), "7999", "1", 60, []int64{1})
+	if err == nil || !errorsIsUnavailable(err) {
 		t.Fatalf("err=%v", err)
 	}
 }
 
 func TestDeliver_EmptyConfig(t *testing.T) {
 	c := &Client{}
-	if err := c.Deliver(context.Background(), "7999", "1", 60); err != ErrUnavailable {
+	if _, err := c.Deliver(context.Background(), "7999", "1", 60, []int64{1}); err != ErrUnavailable {
 		t.Fatalf("err=%v", err)
 	}
+}
+
+func errorsIsUnavailable(err error) bool {
+	return errors.Is(err, ErrUnavailable)
 }

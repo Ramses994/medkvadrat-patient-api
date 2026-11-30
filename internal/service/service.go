@@ -14,13 +14,14 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/config"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/confirmations"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/health"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/maxbot"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/medialogwrite"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 )
 
 // MaxOTPDeliverer sends an OTP through the max-bot internal API.
 type MaxOTPDeliverer interface {
-	Deliver(ctx context.Context, phone, code string, ttlSeconds int) error
+	Deliver(ctx context.Context, phone, code string, ttlSeconds int, allowedPatientIDs []int64) (maxbot.DeliverResult, error)
 }
 
 type Services struct {

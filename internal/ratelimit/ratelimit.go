@@ -13,6 +13,36 @@ type Store struct {
 
 func NewStore(db *sql.DB) *Store { return &Store{db: db} }
 
+// Peek reports whether Allow would succeed without incrementing the counter.
+func (s *Store) Peek(ctx context.Context, scope string, key string, window time.Duration, limit int, now time.Time) (bool, error) {
+	windowSec := int(window.Seconds())
+	if windowSec <= 0 {
+		windowSec = 1
+	}
+	var count int
+	var windowStartUnix int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT count, window_start
+FROM rate_limits
+WHERE scope=@scope AND rl_key=@key AND window_sec=@ws AND limit_count=@lim`,
+		sql.Named("scope", scope),
+		sql.Named("key", key),
+		sql.Named("ws", windowSec),
+		sql.Named("lim", limit),
+	).Scan(&count, &windowStartUnix)
+	if err == sql.ErrNoRows {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("rate peek: %w", err)
+	}
+	nowUnix := now.UTC().Unix()
+	if (nowUnix - windowStartUnix) >= int64(windowSec) {
+		return true, nil
+	}
+	return count < limit, nil
+}
+
 // Allow increments counters for the given (scope,key) within a rolling fixed window.
 // Returns allowed=false when limit exceeded.
 func (s *Store) Allow(ctx context.Context, scope string, key string, window time.Duration, limit int, now time.Time) (bool, error) {
