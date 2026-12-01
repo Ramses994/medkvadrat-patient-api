@@ -76,7 +76,16 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 		return fmt.Errorf("smtp dial: %w", err)
 	}
 	defer conn.Close()
-	// net/smtp has no context: the deadline bounds the whole SMTP exchange.
+	// net/smtp has no context: close the socket when ctx ends so a stuck exchange cannot outlive shutdown.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stopWatch:
+		}
+	}()
 	if dl, ok := ctx.Deadline(); ok {
 		if err := conn.SetDeadline(dl); err != nil {
 			return fmt.Errorf("smtp deadline: %w", err)
@@ -133,7 +142,7 @@ var errSMTPAuth = errors.New("smtp auth")
 // SMTPErrorCode names a send failure without the server's text, which may repeat the recipient address.
 func SMTPErrorCode(err error) string {
 	var ne net.Error
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
 		return "timeout"
 	}
 	if errors.Is(err, errSMTPAuth) {

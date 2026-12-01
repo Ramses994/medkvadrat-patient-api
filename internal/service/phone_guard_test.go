@@ -11,7 +11,7 @@ import (
 func TestOTPRequest_InvalidPhoneDoesNotQuery(t *testing.T) {
 	s := &Services{}
 	for _, phone := range []string{"", "abc"} {
-		_, err := s.OTPRequest(context.Background(), phone, "127.0.0.1")
+		_, err := s.OTPRequest(context.Background(), phone, "127.0.0.1", "")
 		var ae *apperr.AppError
 		if !errors.As(err, &ae) || ae.Status != 400 || ae.Code != "VALIDATION" {
 			t.Fatalf("phone %q: %v", phone, err)

@@ -282,7 +282,7 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 // requestOTP asks for a code and waits until the queued letters are handed to sendOTPMail.
 func requestOTP(s *Services) (handler.OTPRequestResult, error) {
 	ctx := context.Background()
-	res, err := s.OTPRequest(ctx, "79990000000", "127.0.0.1")
+	res, err := s.OTPRequest(ctx, "79990000000", "127.0.0.1", "")
 	waitOTPMail(s)
 	return res, err
 }

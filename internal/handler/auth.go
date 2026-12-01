@@ -13,7 +13,7 @@ import (
 )
 
 type AuthService interface {
-	OTPRequest(ctx context.Context, phone string, ip string) (OTPRequestResult, error)
+	OTPRequest(ctx context.Context, phone string, ip string, channel string) (OTPRequestResult, error)
 	OTPVerify(ctx context.Context, requestID, code string) (OTPVerifyResult, error)
 	OTPSelectPatient(ctx context.Context, requestID string, patientID int64) (Tokens, error)
 	Refresh(ctx context.Context, refresh string) (Tokens, error)
@@ -89,7 +89,8 @@ type OTPVerifyResult struct {
 
 func (h AuthHandler) OTPRequest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Phone string `json:"phone"`
+		Phone   string `json:"phone"`
+		Channel string `json:"channel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		response.Error(w, http.StatusBadRequest, "VALIDATION", "Невалидный JSON")
@@ -105,7 +106,7 @@ func (h AuthHandler) OTPRequest(w http.ResponseWriter, r *http.Request) {
 		ip = fwd
 	}
 
-	res, err := h.Svc.OTPRequest(r.Context(), body.Phone, ip)
+	res, err := h.Svc.OTPRequest(r.Context(), body.Phone, ip, body.Channel)
 	if err != nil {
 		var ae *apperr.AppError
 		if errors.As(err, &ae) {

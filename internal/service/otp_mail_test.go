@@ -26,11 +26,22 @@ func TestOTPMail_QueueFullOnlyLogs(t *testing.T) {
 		<-release
 		return nil
 	}
+	var failed int
 	for i := 0; i < otpMailQueueSize+otpMailWorkers+1; i++ {
-		s.enqueueOTPMail(otpMailJob{requestID: "req", email: "a@example.com", code: "123456", expiresAt: time.Now().Add(time.Hour)})
+		err := s.enqueueOTPMail(otpMailJob{
+			requestID:  "req",
+			recipients: []otpMailRecipient{{email: "a@example.com", code: "123456"}},
+			expiresAt:  time.Now().Add(time.Hour),
+		})
+		if err != nil {
+			failed++
+		}
 	}
 	close(release)
 	waitOTPMail(s)
+	if failed == 0 {
+		t.Fatal("expected queue_full errors")
+	}
 	log := out.String()
 	if !strings.Contains(log, "code=queue_full") || !strings.Contains(log, "request_id=req") || strings.Contains(log, "@") {
 		t.Fatalf("log:\n%s", log)
@@ -46,7 +57,13 @@ func TestOTPMail_StopDrainsQueue(t *testing.T) {
 		return nil
 	}
 	for i := 0; i < 6; i++ {
-		s.enqueueOTPMail(otpMailJob{requestID: "req", email: "a@example.com", code: "123456", expiresAt: time.Now().Add(time.Hour)})
+		if err := s.enqueueOTPMail(otpMailJob{
+			requestID:  "req",
+			recipients: []otpMailRecipient{{email: "a@example.com", code: "123456"}},
+			expiresAt:  time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -62,7 +79,13 @@ func TestOTPMail_StopGivesUpAtShutdownTimeout(t *testing.T) {
 		<-release
 		return nil
 	}
-	s.enqueueOTPMail(otpMailJob{requestID: "req", email: "a@example.com", code: "123456", expiresAt: time.Now().Add(time.Hour)})
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID:  "req",
+		recipients: []otpMailRecipient{{email: "a@example.com", code: "123456"}},
+		expiresAt:  time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if err := s.StopOTPMail(ctx); !errors.Is(err, context.DeadlineExceeded) {
@@ -91,9 +114,9 @@ func TestOTPMail_ExpiredRequestIsNotSent(t *testing.T) {
 	t.Cleanup(func() { otpMailNow = time.Now })
 
 	// Both workers wait on the first two letters; the third waits in the queue past its expiry.
-	s.enqueueOTPMail(otpMailJob{requestID: "busy-1", email: "a@example.com", code: "111111", expiresAt: start.Add(time.Minute)})
-	s.enqueueOTPMail(otpMailJob{requestID: "busy-2", email: "b@example.com", code: "222222", expiresAt: start.Add(time.Minute)})
-	s.enqueueOTPMail(otpMailJob{requestID: "late", email: "c@example.com", code: "333333", expiresAt: start.Add(time.Second)})
+	_ = s.enqueueOTPMail(otpMailJob{requestID: "busy-1", recipients: []otpMailRecipient{{email: "a@example.com", code: "111111"}}, expiresAt: start.Add(time.Minute)})
+	_ = s.enqueueOTPMail(otpMailJob{requestID: "busy-2", recipients: []otpMailRecipient{{email: "b@example.com", code: "222222"}}, expiresAt: start.Add(time.Minute)})
+	_ = s.enqueueOTPMail(otpMailJob{requestID: "late", recipients: []otpMailRecipient{{email: "c@example.com", code: "333333"}}, expiresAt: start.Add(time.Second)})
 	offset.Store(int64(2 * time.Second))
 	close(release)
 	waitOTPMail(s)

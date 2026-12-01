@@ -1,11 +1,17 @@
 package otp
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/textproto"
 	"os"
+	"strconv"
 	"testing"
+	"time"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/config"
 )
 
 func TestSMTPErrorCode(t *testing.T) {
@@ -22,5 +28,45 @@ func TestSMTPErrorCode(t *testing.T) {
 	}
 	if got := SMTPErrorCode(&textproto.Error{Code: 535, Msg: "bad credentials"}); got != "auth" {
 		t.Fatalf("535: got %s", got)
+	}
+}
+
+func TestEmailChannel_SendStopsOnCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		close(accepted)
+		defer c.Close()
+		time.Sleep(30 * time.Second)
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	ch := NewEmailChannel(config.SMTPConfig{Host: host, Port: port, FromEmail: "from@example.test", TLSMode: "none"})
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ch.Send(ctx, Patient{Email: "user@example.test"}, "123456")
+	}()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("smtp accept")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected cancel error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Send did not return after cancel")
 	}
 }
