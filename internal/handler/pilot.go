@@ -25,6 +25,8 @@ type PilotHandler struct {
 	Logger *slog.Logger
 	// AfterAuthz runs after the HTTP admin check and before the store transaction (tests).
 	AfterAuthz func()
+	// searchFn overrides Medialog search in tests.
+	searchFn func(ctx context.Context, q string) ([]pilotCardDTO, error)
 }
 
 type pilotCardDTO struct {
@@ -94,7 +96,7 @@ func (h PilotHandler) List(w http.ResponseWriter, r *http.Request) {
 		hits, err := h.search(r.Context(), q)
 		if err != nil {
 			if h.Logger != nil {
-				h.Logger.Error("pilot search failed", "err", err.Error())
+				h.Logger.Error("pilot search failed", "class", "pilot_medialog_lookup_failed")
 			}
 			response.Error(w, http.StatusBadGateway, "INTERNAL", "Не удалось найти карточку")
 			return
@@ -232,6 +234,9 @@ func (h PilotHandler) BotPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h PilotHandler) search(ctx context.Context, q string) ([]pilotCardDTO, error) {
+	if h.searchFn != nil {
+		return h.searchFn(ctx, q)
+	}
 	if h.Patient == nil {
 		return nil, nil
 	}

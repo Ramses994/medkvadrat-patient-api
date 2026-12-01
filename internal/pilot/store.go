@@ -281,7 +281,7 @@ func (s *Store) Delete(ctx context.Context, patientID int64, env EnvAllowlists, 
 		// "*" means everyone is env-sourced for linking; still allow deleting explicit dashboard-only rows
 		// that are not numeric env entries. LinkAll alone does not block delete of sqlite-only IDs.
 	}
-	now := s.now().UTC().Format(time.RFC3339)
+	now := s.now().UTC().Format(time.RFC3339Nano)
 	return s.withImmediate(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		if err := staff.CheckActorAdmin(ctx, conn, actorID, actorSessionVersion); err != nil {
 			return err
@@ -404,17 +404,35 @@ SELECT patient_id, created_at FROM pilot_unlink_events ORDER BY id`)
 		if err := rs.Scan(&patientID, &created); err != nil {
 			return nil, err
 		}
-		t, err := time.Parse(time.RFC3339, created)
-		if err != nil {
-			t, _ = time.Parse("2006-01-02 15:04:05", created)
-		}
+		t := parsePilotTime(created)
 		out = append(out, Revoked{
 			PatientID:        patientID,
 			RevokedAt:        t,
-			RevokedAtRFC3339: t.UTC().Format(time.RFC3339),
+			RevokedAtRFC3339: t.UTC().Format(time.RFC3339Nano),
 		})
 	}
 	return out, rs.Err()
+}
+
+// parsePilotTime accepts RFC3339Nano, RFC3339, and legacy SQLite datetime.
+func parsePilotTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05.999999999", raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05", raw); err == nil {
+		return t
+	}
+	return time.Time{}
 }
 
 func containsID(ids []int64, id int64) bool {

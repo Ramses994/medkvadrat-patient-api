@@ -111,3 +111,34 @@ func TestRevokedPatientsOnDelete(t *testing.T) {
 		}
 	}
 }
+
+func TestRevokedAtUsesRFC3339Nano(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	fixed := time.Date(2026, 12, 1, 12, 0, 0, 123456789, time.UTC)
+	s.SetClock(func() time.Time { return fixed })
+	if _, err := s.Add(ctx, 88, "admin", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, 88, EnvAllowlists{}, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := s.BotPolicy(ctx, EnvAllowlists{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := pol.RevokedPatients[0].RevokedAtRFC3339
+	want := fixed.Format(time.RFC3339Nano)
+	if got != want {
+		t.Fatalf("revoked_at=%q want=%q", got, want)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, got)
+	if err != nil || !parsed.Equal(fixed) {
+		t.Fatalf("parse nano: %v got=%v", err, parsed)
+	}
+	// Legacy second-precision rows still parse.
+	legacy := parsePilotTime("2026-12-01T12:00:00Z")
+	if legacy.IsZero() {
+		t.Fatal("legacy RFC3339 must parse")
+	}
+}
