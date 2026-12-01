@@ -11,6 +11,94 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/ratelimit"
 )
 
+func TestStopOTPMail_WaitsInFlightCleanupBeforeReturn(t *testing.T) {
+	s, lite, _ := otpService(t, nil)
+	lite.SetMaxOpenConns(1)
+	_, _ = lite.Exec(`PRAGMA busy_timeout=5000`)
+
+	prevWait := otpMailStopWorkerWait
+	otpMailStopWorkerWait = 30 * time.Millisecond
+	t.Cleanup(func() {
+		otpMailStopWorkerWait = prevWait
+		otpCleanupBeforeDelete = nil
+		otpCleanupBeforeRelease = nil
+	})
+
+	id, resID := seedMailJob(t, s, "79990000006")
+	deleteGate := make(chan struct{})
+	releaseGate := make(chan struct{})
+	otpCleanupBeforeDelete = deleteGate
+	otpCleanupBeforeRelease = releaseGate
+
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		return errors.New("smtp down")
+	}
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID: id, reservationID: resID,
+		recipients: []otpMailRecipient{{email: "a@example.com", code: "111111"}},
+		expiresAt:  time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until the worker has claimed cleanup and is blocked before Delete.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		claimed := false
+		for _, job := range s.otpMail().snapshotActive() {
+			if job.isSettled() {
+				claimed = true
+				break
+			}
+		}
+		if claimed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not claim cleanup")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		stopDone <- s.StopOTPMail(ctx)
+	}()
+
+	// Worker-wait window expires while Delete/Release are still gated — Stop must not return.
+	select {
+	case err := <-stopDone:
+		t.Fatalf("StopOTPMail returned too early (cleanup still gated): %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(deleteGate)
+	select {
+	case err := <-stopDone:
+		t.Fatalf("StopOTPMail returned before Release finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(releaseGate)
+
+	select {
+	case err := <-stopDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StopOTPMail did not return after cleanup finished")
+	}
+
+	if countOTP(t, s, id) != 0 || countRes(t, s, resID) != 0 {
+		t.Fatalf("cleanup incomplete before Stop return: otp=%d res=%d", countOTP(t, s, id), countRes(t, s, resID))
+	}
+	if err := lite.Close(); err != nil {
+		t.Fatalf("sqlite close after Stop: %v", err)
+	}
+}
+
 func seedMailJob(t *testing.T, s *Services, phone string) (string, int64) {
 	t.Helper()
 	reqID, err := s.createOTPRequest(context.Background(), phone, []otp.AddressGroup{{

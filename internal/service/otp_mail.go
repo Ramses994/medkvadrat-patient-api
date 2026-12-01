@@ -10,13 +10,22 @@ import (
 )
 
 const (
-	otpMailQueueSize   = 100
-	otpMailWorkers     = 2
-	otpMailTimeout     = 30 * time.Second
-	otpMailStopCleanup = 6 * time.Second
+	otpMailQueueSize = 100
+	otpMailWorkers   = 2
+	otpMailTimeout   = 30 * time.Second
 )
 
+// otpMailStopWorkerWait is how long StopOTPMail waits for workers after canceling SMTP.
+// Tests may shorten it to exercise cleanup-vs-return ordering without multi-second sleeps.
+var otpMailStopWorkerWait = 6 * time.Second
+
 var errOTPMailNotQueued = errors.New("otp mail not queued")
+
+// Test hooks: when set, cleanupEmailDelivery blocks until the channel is closed/receives.
+var (
+	otpCleanupBeforeDelete  <-chan struct{}
+	otpCleanupBeforeRelease <-chan struct{}
+)
 
 type otpMailRecipient struct {
 	email string
@@ -33,9 +42,11 @@ type otpMailJob struct {
 }
 
 type mailDeliveryState struct {
-	mu        sync.Mutex
-	delivered int
-	settled   bool
+	mu          sync.Mutex
+	delivered   int
+	settled     bool // cleanup claimed or finalized (partial success)
+	cleanupDone chan struct{}
+	finishOnce  sync.Once
 }
 
 func (j *otpMailJob) noteDelivered() {
@@ -61,8 +72,8 @@ func (j *otpMailJob) isSettled() bool {
 }
 
 // claimCleanup is true only when nothing was delivered and cleanup has not started.
-// Concurrent Stop/worker callers serialize via settled; partial success marks settled without cleanup.
-func (j *otpMailJob) claimCleanup() bool {
+// On success it registers an in-flight cleanup on q.cleanupWG (done via finishCleanup).
+func (j *otpMailJob) claimCleanup(q *otpMailQueue) bool {
 	j.state.mu.Lock()
 	defer j.state.mu.Unlock()
 	if j.state.settled {
@@ -73,7 +84,16 @@ func (j *otpMailJob) claimCleanup() bool {
 		return false
 	}
 	j.state.settled = true
+	j.state.cleanupDone = make(chan struct{})
+	q.cleanupWG.Add(1)
 	return true
+}
+
+func (j *otpMailJob) finishCleanup(q *otpMailQueue) {
+	j.state.finishOnce.Do(func() {
+		close(j.state.cleanupDone)
+		q.cleanupWG.Done()
+	})
 }
 
 var otpMailNow = time.Now
@@ -86,6 +106,7 @@ type otpMailQueue struct {
 	active     map[*otpMailJob]struct{}
 	workers    sync.WaitGroup
 	pending    sync.WaitGroup
+	cleanupWG  sync.WaitGroup
 	workerCtx  context.Context
 	cancelWork context.CancelFunc
 }
@@ -104,7 +125,7 @@ func (s *Services) otpMail() *otpMailQueue {
 			go func() {
 				defer q.workers.Done()
 				for job := range q.jobs {
-					s.sendQueuedOTPMail(q.workerCtx, job)
+					s.sendQueuedOTPMail(q, q.workerCtx, job)
 					q.untrack(job)
 					q.pending.Done()
 				}
@@ -113,12 +134,6 @@ func (s *Services) otpMail() *otpMailQueue {
 		s.mailQ = q
 	})
 	return s.mailQ
-}
-
-func (q *otpMailQueue) track(job *otpMailJob) {
-	q.mu.Lock()
-	q.active[job] = struct{}{}
-	q.mu.Unlock()
 }
 
 func (q *otpMailQueue) untrack(job *otpMailJob) {
@@ -163,7 +178,7 @@ func (s *Services) enqueueOTPMail(job otpMailJob) error {
 	}
 }
 
-func (s *Services) sendQueuedOTPMail(workerCtx context.Context, job *otpMailJob) {
+func (s *Services) sendQueuedOTPMail(q *otpMailQueue, workerCtx context.Context, job *otpMailJob) {
 	if job.isSettled() {
 		return
 	}
@@ -184,28 +199,38 @@ func (s *Services) sendQueuedOTPMail(workerCtx context.Context, job *otpMailJob)
 		}
 		job.noteDelivered()
 	}
-	if job.claimCleanup() {
-		s.cleanupEmailDelivery(context.Background(), job.requestID, job.reservationID)
-	}
+	s.runJobCleanup(q, job)
 }
 
 // cleanupEmailDelivery removes the OTP row and releases its issued-code reservation (idempotent).
 func (s *Services) cleanupEmailDelivery(parent context.Context, requestID string, reservationID int64) {
+	if otpCleanupBeforeDelete != nil {
+		<-otpCleanupBeforeDelete
+	}
 	s.deleteOTPRequestBestEffort(parent, requestID, otpChannelEmail)
+	if otpCleanupBeforeRelease != nil {
+		<-otpCleanupBeforeRelease
+	}
 	s.releaseReservationBestEffort(parent, reservationID, otpChannelEmail, requestID)
 }
 
-func (s *Services) cleanupUndeliveredJobs(jobs []*otpMailJob) {
+func (s *Services) runJobCleanup(q *otpMailQueue, job *otpMailJob) {
+	if !job.claimCleanup(q) {
+		return
+	}
+	defer job.finishCleanup(q)
+	s.cleanupEmailDelivery(context.Background(), job.requestID, job.reservationID)
+}
+
+func (s *Services) cleanupUndeliveredJobs(q *otpMailQueue, jobs []*otpMailJob) {
 	for _, job := range jobs {
-		if !job.claimCleanup() {
-			continue
-		}
-		s.cleanupEmailDelivery(context.Background(), job.requestID, job.reservationID)
+		s.runJobCleanup(q, job)
 	}
 }
 
 // StopOTPMail stops intake, cancels in-flight SMTP when the deadline hits, drains undelivered
-// jobs (including queued), and finishes cleanup before returning (callers close SQLite after this).
+// jobs, and waits until every claimed Delete/Release finishes before returning
+// (callers close SQLite after this).
 func (s *Services) StopOTPMail(ctx context.Context) error {
 	q := s.otpMail()
 	q.mu.Lock()
@@ -216,9 +241,9 @@ func (s *Services) StopOTPMail(ctx context.Context) error {
 	}
 	q.mu.Unlock()
 	if !firstStop {
-		// Already stopping/stopped: still wait for workers if possible.
 		waitWorkers(q, ctx)
-		s.cleanupUndeliveredJobs(q.snapshotActive())
+		s.cleanupUndeliveredJobs(q, q.snapshotActive())
+		q.cleanupWG.Wait()
 		return ctx.Err()
 	}
 
@@ -230,7 +255,8 @@ func (s *Services) StopOTPMail(ctx context.Context) error {
 
 	select {
 	case <-done:
-		s.cleanupUndeliveredJobs(q.snapshotActive())
+		s.cleanupUndeliveredJobs(q, q.snapshotActive())
+		q.cleanupWG.Wait()
 		return nil
 	case <-ctx.Done():
 	}
@@ -239,11 +265,13 @@ func (s *Services) StopOTPMail(ctx context.Context) error {
 	q.cancelWork()
 	select {
 	case <-done:
-	case <-time.After(otpMailStopCleanup):
+	case <-time.After(otpMailStopWorkerWait):
 		s.Logger.Error("otp email workers did not finish", "channel", "email")
 	}
-	// Drain any jobs still tracked (queued or in-flight with deliveredCount==0).
-	s.cleanupUndeliveredJobs(q.snapshotActive())
+	// Claim any jobs still tracked (queued or in-flight with deliveredCount==0).
+	s.cleanupUndeliveredJobs(q, q.snapshotActive())
+	// Wait for cleanups already claimed by workers (and those started above).
+	q.cleanupWG.Wait()
 	return ctx.Err()
 }
 
@@ -259,7 +287,7 @@ func waitWorkers(q *otpMailQueue, ctx context.Context) {
 		q.cancelWork()
 		select {
 		case <-done:
-		case <-time.After(otpMailStopCleanup):
+		case <-time.After(otpMailStopWorkerWait):
 		}
 	}
 }
