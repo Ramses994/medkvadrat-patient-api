@@ -160,6 +160,7 @@ func main() {
 
 	logger.Info("http server shutting down")
 	_ = server.Shutdown(shutdownCtx)
+	// StopOTPMail finishes undelivered OTP cleanup before SQLite is closed below.
 	if err := services.StopOTPMail(shutdownCtx); err != nil {
 		logger.Warn("otp email queue not drained before shutdown")
 	}

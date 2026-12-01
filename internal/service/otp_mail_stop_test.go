@@ -1,0 +1,198 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/otp"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/ratelimit"
+)
+
+func seedMailJob(t *testing.T, s *Services, phone string) (string, int64) {
+	t.Helper()
+	reqID, err := s.createOTPRequest(context.Background(), phone, []otp.AddressGroup{{
+		CodeHash: "h",
+	}}, time.Now().Add(time.Hour), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok, err := ratelimit.NewStore(s.SQLite).Reserve(context.Background(), "otp_phone", phone, 15*time.Minute, 5, time.Now())
+	if err != nil || !ok {
+		t.Fatalf("reserve ok=%v err=%v", ok, err)
+	}
+	return reqID, id
+}
+
+func countOTP(t *testing.T, s *Services, reqID string) int {
+	t.Helper()
+	var n int
+	if err := s.SQLite.QueryRow(`SELECT COUNT(*) FROM otp_requests WHERE request_id=?`, reqID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func countRes(t *testing.T, s *Services, id int64) int {
+	t.Helper()
+	var n int
+	if err := s.SQLite.QueryRow(`SELECT COUNT(*) FROM rate_limit_reservations WHERE id=?`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestStopOTPMail_DeadlineCleansUndelivered(t *testing.T) {
+	s, lite, _ := otpService(t, nil)
+	lite.SetMaxOpenConns(1)
+	_, _ = lite.Exec(`PRAGMA busy_timeout=5000`)
+
+	id1, res1 := seedMailJob(t, s, "79990000001")
+	id2, res2 := seedMailJob(t, s, "79990000002")
+
+	entered := make(chan struct{}, 2)
+	sendOTPMail = func(ctx context.Context, _ *Services, _, _ string) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID: id1, reservationID: res1,
+		recipients: []otpMailRecipient{{email: "a@example.com", code: "111111"}},
+		expiresAt:  time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID: id2, reservationID: res2,
+		recipients: []otpMailRecipient{{email: "b@example.com", code: "222222"}},
+		expiresAt:  time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("smtp did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if err := s.StopOTPMail(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+	if countOTP(t, s, id1) != 0 || countOTP(t, s, id2) != 0 {
+		t.Fatalf("otp left %d %d", countOTP(t, s, id1), countOTP(t, s, id2))
+	}
+	if countRes(t, s, res1) != 0 || countRes(t, s, res2) != 0 {
+		t.Fatalf("reservations left")
+	}
+}
+
+func TestStopOTPMail_PartialSuccessKeepsReservation(t *testing.T) {
+	s, lite, _ := otpService(t, nil)
+	lite.SetMaxOpenConns(1)
+	id, res := seedMailJob(t, s, "79990000003")
+	second := make(chan struct{}, 1)
+	sendOTPMail = func(ctx context.Context, _ *Services, email, _ string) error {
+		if email == "second@example.com" {
+			second <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID: id, reservationID: res,
+		recipients: []otpMailRecipient{
+			{email: "first@example.com", code: "111111"},
+			{email: "second@example.com", code: "222222"},
+		},
+		expiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second recipient did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if err := s.StopOTPMail(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+	if countOTP(t, s, id) != 1 || countRes(t, s, res) != 1 {
+		t.Fatalf("partial delivery must keep otp=%d res=%d", countOTP(t, s, id), countRes(t, s, res))
+	}
+}
+
+func TestOTPMail_ExpiryBetweenRecipientsFirstFails(t *testing.T) {
+	s, lite, _ := otpService(t, nil)
+	lite.SetMaxOpenConns(1)
+	id, res := seedMailJob(t, s, "79990000004")
+	start := time.Now()
+	var off atomic.Int64
+	otpMailNow = func() time.Time { return start.Add(time.Duration(off.Load())) }
+	t.Cleanup(func() { otpMailNow = time.Now })
+	var calls int
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		calls++
+		off.Store(int64(time.Hour))
+		return errors.New("smtp down")
+	}
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID: id, reservationID: res,
+		recipients: []otpMailRecipient{
+			{email: "a@example.com", code: "111111"},
+			{email: "b@example.com", code: "222222"},
+		},
+		expiresAt: start.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitOTPMail(s)
+	if calls != 1 {
+		t.Fatalf("smtp calls=%d", calls)
+	}
+	if countOTP(t, s, id) != 0 || countRes(t, s, res) != 0 {
+		t.Fatal("expected cleanup after zero deliveries")
+	}
+}
+
+func TestOTPMail_ExpiryBetweenRecipientsFirstOK(t *testing.T) {
+	s, lite, _ := otpService(t, nil)
+	lite.SetMaxOpenConns(1)
+	id, res := seedMailJob(t, s, "79990000005")
+	start := time.Now()
+	var off atomic.Int64
+	otpMailNow = func() time.Time { return start.Add(time.Duration(off.Load())) }
+	t.Cleanup(func() { otpMailNow = time.Now })
+	var calls int
+	sendOTPMail = func(context.Context, *Services, string, string) error {
+		calls++
+		off.Store(int64(time.Hour))
+		return nil
+	}
+	if err := s.enqueueOTPMail(otpMailJob{
+		requestID: id, reservationID: res,
+		recipients: []otpMailRecipient{
+			{email: "a@example.com", code: "111111"},
+			{email: "b@example.com", code: "222222"},
+		},
+		expiresAt: start.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitOTPMail(s)
+	if calls != 1 {
+		t.Fatalf("smtp calls=%d", calls)
+	}
+	if countOTP(t, s, id) != 1 || countRes(t, s, res) != 1 {
+		t.Fatal("first success must keep otp and reservation")
+	}
+}
