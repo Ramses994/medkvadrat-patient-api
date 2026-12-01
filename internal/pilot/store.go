@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/staff"
 )
 
 var (
@@ -144,13 +146,17 @@ func (s *Store) ListMerged(ctx context.Context, env EnvAllowlists) ([]Entry, err
 	return out, nil
 }
 
-func (s *Store) Add(ctx context.Context, patientID int64, actor string) (Entry, error) {
+func (s *Store) Add(ctx context.Context, patientID int64, actor string, actorID int64, actorSessionVersion int) (Entry, error) {
 	if patientID <= 0 {
 		return Entry{}, ErrInvalidPatient
 	}
 	actor = strings.TrimSpace(actor)
 	now := s.now().UTC().Format(time.RFC3339)
-	_, err := s.db.ExecContext(ctx, `
+	err := s.withImmediate(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if err := staff.CheckActorAdmin(ctx, conn, actorID, actorSessionVersion); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `
 INSERT INTO pilot_bot_patients(
   patient_id, allow_bot_link, allow_reminders, notifications_disabled,
   comment, added_by, updated_by, created_at, updated_at
@@ -160,9 +166,14 @@ ON CONFLICT(patient_id) DO UPDATE SET
   allow_reminders = 1,
   updated_by = excluded.updated_by,
   updated_at = excluded.updated_at`,
-		patientID, actor, actor, now, now)
+			patientID, actor, actor, now, now)
+		if err != nil {
+			return fmt.Errorf("pilot add: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return Entry{}, fmt.Errorf("pilot add: %w", err)
+		return Entry{}, err
 	}
 	return Entry{
 		PatientID:      patientID,
@@ -178,51 +189,55 @@ type Patch struct {
 	Comment               *string
 }
 
-func (s *Store) Patch(ctx context.Context, patientID int64, patch Patch, actor string, env EnvAllowlists) (Entry, error) {
+func (s *Store) Patch(ctx context.Context, patientID int64, patch Patch, actor string, env EnvAllowlists, actorID int64, actorSessionVersion int) (Entry, error) {
 	if patientID <= 0 {
 		return Entry{}, ErrInvalidPatient
 	}
 	actor = strings.TrimSpace(actor)
 	now := s.now().UTC().Format(time.RFC3339)
-	row, err := s.getRow(ctx, patientID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Entry{}, err
-	}
 	fromEnv := containsID(env.BotLink, patientID) || containsID(env.Reminder, patientID) || env.LinkAll
-	if errors.Is(err, sql.ErrNoRows) {
-		if !fromEnv && patch.NotificationsDisabled == nil && patch.Comment == nil {
-			return Entry{}, ErrNotFound
+	err := s.withImmediate(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if err := staff.CheckActorAdmin(ctx, conn, actorID, actorSessionVersion); err != nil {
+			return err
 		}
-		// Create overlay row for env cards (notifications_disabled / comment).
-		disabled := 0
-		comment := ""
-		if patch.NotificationsDisabled != nil && *patch.NotificationsDisabled {
-			disabled = 1
+		row, err := getRowConn(ctx, conn, patientID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-		if patch.Comment != nil {
-			comment = strings.TrimSpace(*patch.Comment)
-		}
-		allowLink, allowRem := 0, 0
-		if fromEnv {
-			if containsID(env.BotLink, patientID) || env.LinkAll {
-				allowLink = 1
+		if errors.Is(err, sql.ErrNoRows) {
+			if !fromEnv && patch.NotificationsDisabled == nil && patch.Comment == nil {
+				return ErrNotFound
 			}
-			if containsID(env.Reminder, patientID) {
-				allowRem = 1
+			disabled := 0
+			comment := ""
+			if patch.NotificationsDisabled != nil && *patch.NotificationsDisabled {
+				disabled = 1
 			}
-		} else {
-			return Entry{}, ErrNotFound
-		}
-		_, err = s.db.ExecContext(ctx, `
+			if patch.Comment != nil {
+				comment = strings.TrimSpace(*patch.Comment)
+			}
+			allowLink, allowRem := 0, 0
+			if fromEnv {
+				if containsID(env.BotLink, patientID) || env.LinkAll {
+					allowLink = 1
+				}
+				if containsID(env.Reminder, patientID) {
+					allowRem = 1
+				}
+			} else {
+				return ErrNotFound
+			}
+			_, err = conn.ExecContext(ctx, `
 INSERT INTO pilot_bot_patients(
   patient_id, allow_bot_link, allow_reminders, notifications_disabled,
   comment, added_by, updated_by, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			patientID, allowLink, allowRem, disabled, comment, actor, actor, now, now)
-		if err != nil {
-			return Entry{}, fmt.Errorf("pilot patch insert: %w", err)
+				patientID, allowLink, allowRem, disabled, comment, actor, actor, now, now)
+			if err != nil {
+				return fmt.Errorf("pilot patch insert: %w", err)
+			}
+			return nil
 		}
-	} else {
 		disabled := boolToInt(row.NotificationsDisabled)
 		comment := row.Comment
 		if patch.NotificationsDisabled != nil {
@@ -231,13 +246,17 @@ INSERT INTO pilot_bot_patients(
 		if patch.Comment != nil {
 			comment = strings.TrimSpace(*patch.Comment)
 		}
-		_, err = s.db.ExecContext(ctx, `
+		_, err = conn.ExecContext(ctx, `
 UPDATE pilot_bot_patients
 SET notifications_disabled = ?, comment = ?, updated_by = ?, updated_at = ?
 WHERE patient_id = ?`, disabled, comment, actor, now, patientID)
 		if err != nil {
-			return Entry{}, fmt.Errorf("pilot patch: %w", err)
+			return fmt.Errorf("pilot patch: %w", err)
 		}
+		return nil
+	})
+	if err != nil {
+		return Entry{}, err
 	}
 	entries, err := s.ListMerged(ctx, env)
 	if err != nil {
@@ -251,7 +270,7 @@ WHERE patient_id = ?`, disabled, comment, actor, now, patientID)
 	return Entry{}, ErrNotFound
 }
 
-func (s *Store) Delete(ctx context.Context, patientID int64, env EnvAllowlists) error {
+func (s *Store) Delete(ctx context.Context, patientID int64, env EnvAllowlists, actorID int64, actorSessionVersion int) error {
 	if patientID <= 0 {
 		return ErrInvalidPatient
 	}
@@ -262,26 +281,25 @@ func (s *Store) Delete(ctx context.Context, patientID int64, env EnvAllowlists) 
 		// "*" means everyone is env-sourced for linking; still allow deleting explicit dashboard-only rows
 		// that are not numeric env entries. LinkAll alone does not block delete of sqlite-only IDs.
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.ExecContext(ctx, `DELETE FROM pilot_bot_patients WHERE patient_id = ?`, patientID)
-	if err != nil {
-		return fmt.Errorf("pilot delete: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
 	now := s.now().UTC().Format(time.RFC3339)
-	if _, err := tx.ExecContext(ctx, `
+	return s.withImmediate(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if err := staff.CheckActorAdmin(ctx, conn, actorID, actorSessionVersion); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `DELETE FROM pilot_bot_patients WHERE patient_id = ?`, patientID)
+		if err != nil {
+			return fmt.Errorf("pilot delete: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		if _, err := conn.ExecContext(ctx, `
 INSERT INTO pilot_unlink_events(patient_id, created_at) VALUES (?, ?)`, patientID, now); err != nil {
-		return fmt.Errorf("pilot unlink event: %w", err)
-	}
-	return tx.Commit()
+			return fmt.Errorf("pilot unlink event: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) BotPolicy(ctx context.Context, env EnvAllowlists) (BotPolicy, error) {
@@ -422,4 +440,49 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+func (s *Store) withImmediate(ctx context.Context, fn func(context.Context, *sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err := fn(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func getRowConn(ctx context.Context, conn *sql.Conn, patientID int64) (Row, error) {
+	var r Row
+	var link, rem, dis int
+	var created, updated string
+	err := conn.QueryRowContext(ctx, `
+SELECT patient_id, allow_bot_link, allow_reminders, notifications_disabled,
+       comment, added_by, updated_by, created_at, updated_at
+FROM pilot_bot_patients WHERE patient_id = ?`, patientID).Scan(
+		&r.PatientID, &link, &rem, &dis, &r.Comment, &r.AddedBy, &r.UpdatedBy, &created, &updated)
+	if err != nil {
+		return Row{}, err
+	}
+	r.AllowBotLink = link != 0
+	r.AllowReminders = rem != 0
+	r.NotificationsDisabled = dis != 0
+	r.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	r.UpdatedAt, _ = time.Parse(time.RFC3339, updated)
+	return r, nil
 }

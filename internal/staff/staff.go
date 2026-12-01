@@ -739,6 +739,12 @@ WHERE id = ? AND deleted_at IS NULL`, now, now, id)
 // Missing, deleted, inactive or bumped session → ErrSessionInvalid (401).
 // Role no longer admin → ErrNotAdmin (403). Target must stay untouched.
 // ActorID 0 skips the check (unit-test helpers that seed rows without a staff session).
+// CheckActorAdmin re-reads the actor inside a mutating transaction (pilot CRUD and staff mutations).
+func CheckActorAdmin(ctx context.Context, conn *sql.Conn, actorID int64, sessionVersion int) error {
+	_, err := requireActorAdmin(ctx, conn, actorID, sessionVersion)
+	return err
+}
+
 func requireActorAdmin(ctx context.Context, conn *sql.Conn, actorID int64, sessionVersion int) (string, error) {
 	if actorID <= 0 {
 		return "", nil

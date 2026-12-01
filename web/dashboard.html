@@ -408,6 +408,7 @@ let viewEpoch = 0;
 let accessEpoch = 0;
 let scheduleFlight = 0;
 let waitlistFlight = 0;
+let pilotFlight = 0;
 let scheduleBusy = false;
 let waitlistBusy = false;
 let scheduleQueued = false;
@@ -1885,6 +1886,10 @@ async function loadStaff() {
 }
 
 async function loadPilot(q) {
+  if (loggingOut) return;
+  pilotFlight++;
+  const flight = pilotFlight;
+  const epoch = viewEpoch;
   const box = $('pilotTable');
   const hits = $('pilotSearchHits');
   const status = $('pilotStatus');
@@ -1894,12 +1899,14 @@ async function loadPilot(q) {
   try {
     const qs = q ? `?q=${encodeURIComponent(q)}` : '';
     const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT}${qs}`, {credentials: 'same-origin'});
-    if (!res || loggingOut) return;
+    if (flight !== pilotFlight || loggingOut) return;
     if (authStop(res)) return;
+    if (flight !== pilotFlight || epoch !== viewEpoch || activeTab !== 'pilot') return;
     if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
     const body = res.body;
-    if (loggingOut) return;
+    if (flight !== pilotFlight || loggingOut) return;
     if (!body || !body.success) throw new Error((body && body.error) || 'сервер вернул ошибку');
+    if (flight !== pilotFlight || epoch !== viewEpoch || activeTab !== 'pilot') return;
     const data = body.data || {};
     if (data.note) $('pilotNote').textContent = data.note;
     const search = data.search || [];
@@ -1959,6 +1966,7 @@ async function loadPilot(q) {
     table.appendChild(tb);
     box.appendChild(table);
   } catch (err) {
+    if (flight !== pilotFlight || epoch !== viewEpoch || activeTab !== 'pilot') return;
     box.appendChild(el('div', 'empty', err.message));
   }
 }

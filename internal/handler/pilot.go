@@ -14,6 +14,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/pilot"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/response"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/staff"
 )
 
 // PilotHandler serves the dashboard «Пилот» tab and internal bot policy.
@@ -22,6 +23,8 @@ type PilotHandler struct {
 	Env    pilot.EnvAllowlists
 	Patient *repo.PatientRepo
 	Logger *slog.Logger
+	// AfterAuthz runs after the HTTP admin check and before the store transaction (tests).
+	AfterAuthz func()
 }
 
 type pilotCardDTO struct {
@@ -107,6 +110,9 @@ func (h PilotHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.AfterAuthz != nil {
+		h.AfterAuthz()
+	}
 	var body struct {
 		PatientID int64 `json:"patient_id"`
 	}
@@ -128,9 +134,9 @@ func (h PilotHandler) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	entry, err := h.Store.Add(r.Context(), body.PatientID, actor.Login)
+	entry, err := h.Store.Add(r.Context(), body.PatientID, actor.Login, actor.ID, actor.SessionVersion)
 	if err != nil {
-		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		h.writePilotErr(w, err)
 		return
 	}
 	if h.Logger != nil {
@@ -144,6 +150,9 @@ func (h PilotHandler) Patch(w http.ResponseWriter, r *http.Request) {
 	actor, ok := requireAdmin(w, r)
 	if !ok {
 		return
+	}
+	if h.AfterAuthz != nil {
+		h.AfterAuthz()
 	}
 	patientID, err := strconv.ParseInt(r.PathValue("patient_id"), 10, 64)
 	if err != nil || patientID <= 0 {
@@ -165,13 +174,13 @@ func (h PilotHandler) Patch(w http.ResponseWriter, r *http.Request) {
 	entry, err := h.Store.Patch(r.Context(), patientID, pilot.Patch{
 		NotificationsDisabled: body.NotificationsDisabled,
 		Comment:               body.Comment,
-	}, actor.Login, h.env())
+	}, actor.Login, h.env(), actor.ID, actor.SessionVersion)
 	if err != nil {
 		if errors.Is(err, pilot.ErrNotFound) {
 			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Участник не найден")
 			return
 		}
-		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		h.writePilotErr(w, err)
 		return
 	}
 	if h.Logger != nil {
@@ -186,12 +195,15 @@ func (h PilotHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.AfterAuthz != nil {
+		h.AfterAuthz()
+	}
 	patientID, err := strconv.ParseInt(r.PathValue("patient_id"), 10, 64)
 	if err != nil || patientID <= 0 {
 		response.Error(w, http.StatusBadRequest, "VALIDATION", "patient_id")
 		return
 	}
-	if err := h.Store.Delete(r.Context(), patientID, h.env()); err != nil {
+	if err := h.Store.Delete(r.Context(), patientID, h.env(), actor.ID, actor.SessionVersion); err != nil {
 		if errors.Is(err, pilot.ErrFromEnv) {
 			response.Error(w, http.StatusConflict, "FROM_ENV", "Запись из настроек сервера нельзя удалить")
 			return
@@ -200,7 +212,7 @@ func (h PilotHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Участник не найден")
 			return
 		}
-		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		h.writePilotErr(w, err)
 		return
 	}
 	if h.Logger != nil {
@@ -254,6 +266,17 @@ func (h PilotHandler) search(ctx context.Context, q string) ([]pilotCardDTO, err
 		})
 	}
 	return out, nil
+}
+
+func (h PilotHandler) writePilotErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, staff.ErrSessionInvalid):
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Требуется вход")
+	case errors.Is(err, staff.ErrNotAdmin):
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", "Только для администратора")
+	default:
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
 }
 
 func (h PilotHandler) names(ctx context.Context, ids []int64) map[int64]repo.PilotPatientCard {

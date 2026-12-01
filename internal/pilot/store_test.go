@@ -30,7 +30,7 @@ func TestMergeEnvAndSQLite(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	env := EnvAllowlists{BotLink: []int64{10, 20}, Reminder: []int64{20, 30}}
-	if _, err := s.Add(ctx, 40, "admin"); err != nil {
+	if _, err := s.Add(ctx, 40, "admin", 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	list, err := s.ListMerged(ctx, env)
@@ -59,7 +59,7 @@ func TestDeleteFromEnvRejected(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	env := EnvAllowlists{BotLink: []int64{10}, Reminder: []int64{10}}
-	if err := s.Delete(ctx, 10, env); err != ErrFromEnv {
+	if err := s.Delete(ctx, 10, env, 0, 0); err != ErrFromEnv {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -69,7 +69,7 @@ func TestNotificationsDisabledToggle(t *testing.T) {
 	ctx := context.Background()
 	env := EnvAllowlists{BotLink: []int64{10}, Reminder: []int64{10}}
 	dis := true
-	e, err := s.Patch(ctx, 10, Patch{NotificationsDisabled: &dis}, "admin", env)
+	e, err := s.Patch(ctx, 10, Patch{NotificationsDisabled: &dis}, "admin", env, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,10 +89,10 @@ func TestRevokedPatientsOnDelete(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	env := EnvAllowlists{}
-	if _, err := s.Add(ctx, 77, "admin"); err != nil {
+	if _, err := s.Add(ctx, 77, "admin", 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(ctx, 77, env); err != nil {
+	if err := s.Delete(ctx, 77, env, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	pol, err := s.BotPolicy(ctx, env)

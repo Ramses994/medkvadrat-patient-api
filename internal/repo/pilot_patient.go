@@ -106,7 +106,11 @@ func ParsePilotQuery(raw string) (patientID int64, phone string, ok bool) {
 		return 0, "", false
 	}
 	if len(d) >= 10 {
-		return 0, d, true
+		n := NormalizePhone(raw)
+		if n == "" {
+			return 0, "", false
+		}
+		return 0, n, true
 	}
 	id, err := strconv.ParseInt(d, 10, 64)
 	if err != nil || id <= 0 {
