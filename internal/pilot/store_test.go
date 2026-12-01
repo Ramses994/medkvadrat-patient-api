@@ -1,0 +1,113 @@
+package pilot
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/db"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/store"
+)
+
+func testStore(t *testing.T) *Store {
+	t.Helper()
+	sqlDB, err := db.OpenSQLite(filepath.Join(t.TempDir(), "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := store.Migrate(context.Background(), sqlDB); err != nil {
+		t.Fatal(err)
+	}
+	s := New(sqlDB)
+	fixed := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return fixed })
+	return s
+}
+
+func TestMergeEnvAndSQLite(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	env := EnvAllowlists{BotLink: []int64{10, 20}, Reminder: []int64{20, 30}}
+	if _, err := s.Add(ctx, 40, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.ListMerged(ctx, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[int64]Entry{}
+	for _, e := range list {
+		by[e.PatientID] = e
+	}
+	if !by[10].FromEnv || !by[20].FromEnv || !by[30].FromEnv {
+		t.Fatalf("env flags: %+v", by)
+	}
+	if by[40].FromEnv || by[40].Source != "dashboard" {
+		t.Fatalf("dashboard entry: %+v", by[40])
+	}
+	if !by[10].AllowBotLink || by[10].AllowReminders {
+		t.Fatalf("id 10 flags: %+v", by[10])
+	}
+	if !by[20].AllowBotLink || !by[20].AllowReminders {
+		t.Fatalf("id 20 flags: %+v", by[20])
+	}
+}
+
+func TestDeleteFromEnvRejected(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	env := EnvAllowlists{BotLink: []int64{10}, Reminder: []int64{10}}
+	if err := s.Delete(ctx, 10, env); err != ErrFromEnv {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestNotificationsDisabledToggle(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	env := EnvAllowlists{BotLink: []int64{10}, Reminder: []int64{10}}
+	dis := true
+	e, err := s.Patch(ctx, 10, Patch{NotificationsDisabled: &dis}, "admin", env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.FromEnv || !e.NotificationsDisabled {
+		t.Fatalf("%+v", e)
+	}
+	pol, err := s.BotPolicy(ctx, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pol.NotificationsDisabled) != 1 || pol.NotificationsDisabled[0] != 10 {
+		t.Fatalf("%+v", pol.NotificationsDisabled)
+	}
+}
+
+func TestRevokedPatientsOnDelete(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	env := EnvAllowlists{}
+	if _, err := s.Add(ctx, 77, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, 77, env); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := s.BotPolicy(ctx, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pol.RevokedPatients) != 1 || pol.RevokedPatients[0].PatientID != 77 {
+		t.Fatalf("%+v", pol.RevokedPatients)
+	}
+	if pol.RevokedPatients[0].RevokedAtRFC3339 == "" {
+		t.Fatal("revoked_at empty")
+	}
+	for _, id := range pol.BotLinkAllowlist {
+		if id == 77 {
+			t.Fatal("deleted id still in allowlist")
+		}
+	}
+}

@@ -22,7 +22,7 @@ func StaffUpdatedBy(r *http.Request) string {
 
 func wantsDashboardJSON(r *http.Request) bool {
 	p := r.URL.Path
-	if strings.HasPrefix(p, "/dashboard/data") || strings.HasPrefix(p, "/dashboard/waitlist") || strings.HasPrefix(p, "/dashboard/staff") || p == "/dashboard/me" {
+	if strings.HasPrefix(p, "/dashboard/data") || strings.HasPrefix(p, "/dashboard/waitlist") || strings.HasPrefix(p, "/dashboard/staff") || strings.HasPrefix(p, "/dashboard/pilot") || p == "/dashboard/me" {
 		return true
 	}
 	return r.Method == http.MethodPost && p == "/dashboard/password"
