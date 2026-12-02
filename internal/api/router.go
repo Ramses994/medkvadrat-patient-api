@@ -121,6 +121,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.Handle("POST /dashboard/password", staffMW.Wrap(middleware.RequireSameOrigin(http.HandlerFunc(dashboardPageH.PasswordPost))))
 	mux.Handle("GET /dashboard/me", staffMW.Wrap(http.HandlerFunc(staffH.Me)))
 	mux.Handle("GET /dashboard/data", staffMW.Wrap(http.HandlerFunc(dashboardH.Schedule)))
+	mux.Handle("PATCH /dashboard/schedule/{planning_id}/call-mark", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(dashboardH.CallMark))))
 	mux.Handle("GET /dashboard/waitlist", staffMW.Wrap(http.HandlerFunc(waitlistH.List)))
 	mux.Handle("PATCH /dashboard/waitlist/{source}/{id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(waitlistH.Patch))))
 	mux.Handle("GET /dashboard/staff", staffMW.Wrap(http.HandlerFunc(staffH.List)))

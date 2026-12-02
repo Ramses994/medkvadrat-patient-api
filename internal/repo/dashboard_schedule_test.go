@@ -1,8 +1,13 @@
 package repo
 
 import (
+	"context"
+	"database/sql/driver"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
 )
 
 func TestBuildDashboardSchedule_OrderAndOverlay(t *testing.T) {
@@ -112,6 +117,99 @@ func TestDashboardConfirmationCountsSkipWaitlist(t *testing.T) {
 	counts := DashboardConfirmationCounts(got.Branches)
 	if counts["confirmed"] != 1 || counts["declined"] != 1 || counts["pending"] != 0 {
 		t.Fatalf("counts=%v (waitlist must not increment придёт/не придёт/нет ответа)", counts)
+	}
+}
+
+func TestBuildDashboardSchedule_SameDaySiblings(t *testing.T) {
+	rows := []DashboardPlanningRow{
+		{PlanningID: 2, PatientID: 7, PatientPhone: "7900", PatientName: "Иванов", DoctorName: "Врач Б", BranchID: 3, BranchCode: "Куркино", Time: "11:00"},
+		{PlanningID: 1, PatientID: 7, PatientPhone: "7900", PatientName: "Иванов", DoctorName: "Врач А", BranchID: 106, BranchCode: "Каширка", Time: "09:00"},
+		{PlanningID: 3, PatientID: 8, PatientName: "Петров", DoctorName: "Врач В", BranchID: 106, BranchCode: "Каширка", Time: "10:00"},
+		{PlanningID: 4, PatientID: 7, PatientName: "Иванов", DoctorName: "Врач Г", BranchID: 496, BranchCode: "Куркино 2", Time: "08:30"},
+	}
+	got := BuildDashboardSchedule(time.Date(2026, 6, 26, 0, 0, 0, 0, time.UTC), rows, nil)
+	kash := got.Branches[0].Appointments
+	if len(kash) != 2 {
+		t.Fatalf("kashirka=%d", len(kash))
+	}
+	if kash[0].PatientPhone != "7900" || kash[0].PatientID != 7 {
+		t.Fatalf("phone/id %+v", kash[0])
+	}
+	if len(kash[0].OtherAppointments) != 2 || kash[0].OtherAppointments[0].PlanningID != 4 || kash[0].OtherAppointments[0].Time != "08:30" || kash[0].OtherAppointments[0].BranchID != 496 {
+		t.Fatalf("siblings=%+v", kash[0].OtherAppointments)
+	}
+	if kash[0].OtherAppointments[1].PlanningID != 2 || kash[0].OtherAppointments[1].DoctorName != "Врач Б" {
+		t.Fatalf("second sibling=%+v", kash[0].OtherAppointments[1])
+	}
+	if len(kash[1].OtherAppointments) != 0 {
+		t.Fatalf("stranger siblings=%+v", kash[1].OtherAppointments)
+	}
+	kurkino := got.Branches[1].Appointments[0]
+	if len(kurkino.OtherAppointments) != 2 || kurkino.OtherAppointments[0].PlanningID != 4 {
+		t.Fatalf("kurkino siblings=%+v", kurkino.OtherAppointments)
+	}
+}
+
+func TestDashboardConfirmationCountsIgnoreCallMark(t *testing.T) {
+	rows := []DashboardPlanningRow{
+		{PlanningID: 1, PatientID: 1, PatientName: "A", BranchID: 106, BranchCode: "Каширка", Time: "09:00", ApptVersion: "v1"},
+	}
+	got := BuildDashboardSchedule(time.Date(2026, 6, 26, 0, 0, 0, 0, time.UTC), rows, nil)
+	got.Branches[0].Appointments[0].CallMark = &DashboardCallMark{Mark: "reached", Version: 2}
+	if got.Branches[0].Appointments[0].Confirmation != nil {
+		t.Fatal("call mark must stay off the MAX confirmation")
+	}
+	counts := DashboardConfirmationCounts(got.Branches)
+	if counts["pending"] != 1 || counts["confirmed"] != 0 {
+		t.Fatalf("counts=%v", counts)
+	}
+}
+
+func TestDashboardScheduleSQL_PhoneAndSelectOnly(t *testing.T) {
+	q, _ := dashboardScheduleSQL(nil)
+	if SQLLooksMutating(q) {
+		t.Fatal("dashboard schedule SQL must stay SELECT-only")
+	}
+	want := "COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '')"
+	if !strings.Contains(q, want) || !strings.Contains(q, "p.PATIENTS_ID") || !strings.Contains(q, "ps.MEDECINS_ID") {
+		t.Fatalf("phone/patient/doctor columns missing: %s", q)
+	}
+}
+
+func TestDashboardPlanningRows_ScansPhoneAndPatient(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cols := []string{
+		"PLANNING_ID", "PATIENTS_ID", "PHONE",
+		"PNOM", "PPRENOM", "PPAT", "DOCTOR_ID", "DNOM", "DPRENOM", "DPAT",
+		"WEB", "EXAM", "IS_WAITLIST", "BRANCH_ID", "BRANCH_CODE", "TIME_HHMM", "STATUS",
+		"PL_SUBJ_ID", "PL_EXAM_ID", "DATE_START_FULL",
+	}
+	row := []driver.Value{
+		int64(15), int64(42), "79991112233",
+		"Иванов", "Иван", "Иванович", int64(501), "Петров", "Пётр", "",
+		"", "Приём", int64(0), int64(106), "Каширка", "09:05:00", int64(0),
+		int64(8), int64(9), "2026-06-26 09:05:00",
+	}
+	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(row...))
+	got, err := DashboardPlanningRows(context.Background(), db, time.Date(2026, 6, 26, 0, 0, 0, 0, time.UTC), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("rows=%d", len(got))
+	}
+	if got[0].PatientID != 42 || got[0].PatientPhone != "79991112233" || got[0].Time != "09:05" || got[0].DoctorID != 501 {
+		t.Fatalf("%+v", got[0])
+	}
+	if got[0].PatientName != "Иванов Иван Иванович" {
+		t.Fatalf("name=%q", got[0].PatientName)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
