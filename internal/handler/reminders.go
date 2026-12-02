@@ -36,6 +36,7 @@ type dueReminderDTO struct {
 	PatientName       string `json:"patient_name"`
 	DoctorName        string `json:"doctor_name"`
 	Service           string `json:"service"`
+	ServiceID         int64  `json:"service_id"`
 	IsWaitlist        bool   `json:"is_waitlist"`
 	MessengerNotify   *int   `json:"messenger_notify"`
 	BotConsentService string `json:"bot_consent_service"`
@@ -178,6 +179,7 @@ func (h RemindersHandler) Due(w http.ResponseWriter, r *http.Request) {
 			PatientName:       row.PatientName,
 			DoctorName:        displayDoctorName(row.DoctorName),
 			Service:           row.Service,
+			ServiceID:         row.ServiceID,
 			IsWaitlist:        row.IsWaitlist,
 			MessengerNotify:   row.MessengerNotify,
 			BotConsentService: consentState(states, row.PatientID),

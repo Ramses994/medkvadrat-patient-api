@@ -16,6 +16,7 @@ type DueReminder struct {
 	PatientName      string
 	DoctorName       string
 	Service          string
+	ServiceID        int64 // PL_EXAM_ID (0 if unset)
 	IsWaitlist       bool
 	NoSMSNotify      bool
 	MessengerNotify  *int // 1 / 0 / nil (no questionnaire)
@@ -193,6 +194,7 @@ ORDER BY DATEADD(MINUTE,(p.HEURE/100)*60+(p.HEURE%100), p.DATE_CONS)`
 
 func fillReminderDerived(r *DueReminder, webName, examName string, isWaitlist, noSMS int, notify nullBitInt, plSubj, plExam int64, dateStart string) {
 	r.Service = DisplayService(webName, examName)
+	r.ServiceID = plExam
 	r.IsWaitlist = isWaitlist != 0
 	r.NoSMSNotify = noSMS != 0
 	if notify.Valid {
