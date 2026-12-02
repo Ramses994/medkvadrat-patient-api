@@ -60,7 +60,7 @@ func waitlistOriginalSQL(planningIDs, waitlistIDs []int64) (string, []any) {
 SELECT
   p.PLANNING_ID,
   p.PATIENTS_ID,
-  LTRIM(RTRIM(ISNULL(pt.NOM,'') + ' ' + ISNULL(pt.PRENOM,''))) AS PATIENT_NAME,
+` + patientNamePartsExprs("pt") + `,
   COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '') AS PHONE,
   ISNULL(CONVERT(varchar(10), pt.NE_LE, 23), '') AS DOB,
   CONVERT(varchar(19), p.DATE_START, 120) AS DATE_START,
@@ -116,22 +116,22 @@ func WaitlistOriginals(ctx context.Context, db *sql.DB, planningIDs []int64, wai
 	for rs.Next() {
 		var row WaitlistPlanningLive
 		var cancelled, status, isWL bitInt
-		var name, phone, dob, dateStart, nom, prenom, patronyme sql.NullString
+		var pNom, pPrenom, pPatronym, phone, dob, dateStart, dNom, dPrenom, dPatronym sql.NullString
 		var webName, examName sql.NullString
 		if err := rs.Scan(
-			&row.PlanningID, &row.PatientID, &name, &phone, &dob,
-			&dateStart, &cancelled, &status, &row.BranchID, &nom, &prenom, &patronyme,
+			&row.PlanningID, &row.PatientID, &pNom, &pPrenom, &pPatronym, &phone, &dob,
+			&dateStart, &cancelled, &status, &row.BranchID, &dNom, &dPrenom, &dPatronym,
 			&webName, &examName, &isWL,
 		); err != nil {
 			return nil, err
 		}
-		row.PatientName = name.String
+		row.PatientName = PatientDisplayName(pNom.String, pPrenom.String, pPatronym.String)
 		row.Phone = phone.String
 		row.BirthDate = dob.String
 		row.DateStart = dateStart.String
 		row.Cancelled = int(cancelled)
 		row.Status = int(status)
-		row.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
+		row.DoctorName = DoctorDisplayName(dNom.String, dPrenom.String, dPatronym.String)
 		row.Service = DisplayService(webName.String, examName.String)
 		row.IsWaitlist = isWL != 0
 		out[row.PlanningID] = row
@@ -273,26 +273,26 @@ func waitlistPageEnrichChunk(ctx context.Context, db *sql.DB, planningIDs, waitl
 	for rs.Next() {
 		var row WaitlistPlanningLive
 		var cancelled, status, isWL bitInt
-		var name, phone, dob, dateStart, nom, prenom, patronyme, webName, examName sql.NullString
+		var pNom, pPrenom, pPatronym, phone, dob, dateStart, dNom, dPrenom, dPatronym, webName, examName sql.NullString
 		var futID sql.NullInt64
 		var futCreated, futDate, futNom, futPrenom, futPatronym, futWeb, futExam sql.NullString
 		var futBranch sql.NullInt64
 		var futWL bitInt
 		if err := rs.Scan(
-			&row.PlanningID, &row.PatientID, &name, &phone, &dob,
-			&dateStart, &cancelled, &status, &row.BranchID, &nom, &prenom, &patronyme,
+			&row.PlanningID, &row.PatientID, &pNom, &pPrenom, &pPatronym, &phone, &dob,
+			&dateStart, &cancelled, &status, &row.BranchID, &dNom, &dPrenom, &dPatronym,
 			&webName, &examName, &isWL,
 			&futID, &futCreated, &futDate, &futBranch, &futNom, &futPrenom, &futPatronym, &futWeb, &futExam, &futWL,
 		); err != nil {
 			return nil, nil, err
 		}
-		row.PatientName = name.String
+		row.PatientName = PatientDisplayName(pNom.String, pPrenom.String, pPatronym.String)
 		row.Phone = phone.String
 		row.BirthDate = dob.String
 		row.DateStart = dateStart.String
 		row.Cancelled = int(cancelled)
 		row.Status = int(status)
-		row.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
+		row.DoctorName = DoctorDisplayName(dNom.String, dPrenom.String, dPatronym.String)
 		row.Service = DisplayService(webName.String, examName.String)
 		row.IsWaitlist = isWL != 0
 		live[row.PlanningID] = row
@@ -395,7 +395,7 @@ func waitlistPageSQL(planningIDs, waitlistIDs []int64, now time.Time, answered m
 SELECT
   p.PLANNING_ID,
   p.PATIENTS_ID,
-  LTRIM(RTRIM(ISNULL(pt.NOM,'') + ' ' + ISNULL(pt.PRENOM,''))) AS PATIENT_NAME,
+` + patientNamePartsExprs("pt") + `,
   COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '') AS PHONE,
   ISNULL(CONVERT(varchar(10), pt.NE_LE, 23), '') AS DOB,
   CONVERT(varchar(19), p.DATE_START, 120) AS DATE_START,

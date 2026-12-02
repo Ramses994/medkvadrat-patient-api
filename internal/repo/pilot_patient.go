@@ -24,20 +24,21 @@ func (r *PatientRepo) PilotPatientByID(ctx context.Context, patientID int64) (Pi
 	}
 	q := `
 SELECT PATIENTS_ID,
-  LTRIM(RTRIM(ISNULL(NOM,'') + ' ' + ISNULL(PRENOM,'') + ' ' + ISNULL(PATRONYME,''))),
+  ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,''),
   NE_LE
 FROM PATIENTS
 WHERE PATIENTS_ID = @id`
 	var card PilotPatientCard
+	var nom, prenom, patronyme string
 	var bd sql.NullTime
-	err := r.db.QueryRowContext(ctx, q, sql.Named("id", patientID)).Scan(&card.PatientID, &card.FullName, &bd)
+	err := r.db.QueryRowContext(ctx, q, sql.Named("id", patientID)).Scan(&card.PatientID, &nom, &prenom, &patronyme, &bd)
 	if err == sql.ErrNoRows {
 		return PilotPatientCard{}, err
 	}
 	if err != nil {
 		return PilotPatientCard{}, fmt.Errorf("pilot patient by id: %w", err)
 	}
-	card.FullName = strings.TrimSpace(card.FullName)
+	card.FullName = PatientDisplayName(nom, prenom, patronyme)
 	if bd.Valid {
 		y := bd.Time.Year()
 		if y >= 1800 && y <= 2200 {
@@ -52,7 +53,7 @@ WHERE PATIENTS_ID = @id`
 func (r *PatientRepo) PilotPatientsByPhone(ctx context.Context, normalized string) ([]PilotPatientCard, error) {
 	query := `
 SELECT PATIENTS_ID,
-  LTRIM(RTRIM(ISNULL(NOM,'') + ' ' + ISNULL(PRENOM,'') + ' ' + ISNULL(PATRONYME,''))),
+  ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,''),
   NE_LE,
   ISNULL(MOBIL_TELEFON,''),
   ISNULL(TEL,''),
@@ -69,14 +70,14 @@ ORDER BY PATIENTS_ID`
 	for rows.Next() {
 		var card PilotPatientCard
 		var bd sql.NullTime
-		var mobile, tel, work string
-		if err := rows.Scan(&card.PatientID, &card.FullName, &bd, &mobile, &tel, &work); err != nil {
+		var nom, prenom, patronyme, mobile, tel, work string
+		if err := rows.Scan(&card.PatientID, &nom, &prenom, &patronyme, &bd, &mobile, &tel, &work); err != nil {
 			return nil, err
 		}
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue
 		}
-		card.FullName = strings.TrimSpace(card.FullName)
+		card.FullName = PatientDisplayName(nom, prenom, patronyme)
 		if bd.Valid {
 			y := bd.Time.Year()
 			if y >= 1800 && y <= 2200 {

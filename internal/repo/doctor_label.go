@@ -7,10 +7,10 @@ import (
 	"unicode/utf8"
 )
 
-// DoctorDisplayName builds a doctor label from MEDECINS.NOM / PRENOM / PATRONYME.
+// PersonDisplayName builds "NOM PRENOM PATRONYME" (фамилия имя отчество).
 // Empty parts are skipped. If PRENOM already ends with PATRONYME (case-insensitive,
 // ё/е treated equal), the patronymic is not appended again.
-func DoctorDisplayName(nom, prenom, patronyme string) string {
+func PersonDisplayName(nom, prenom, patronyme string) string {
 	nom = collapseSpaces(nom)
 	prenom = collapseSpaces(prenom)
 	patronyme = collapseSpaces(patronyme)
@@ -25,6 +25,24 @@ func DoctorDisplayName(nom, prenom, patronyme string) string {
 		parts = append(parts, patronyme)
 	}
 	return strings.Join(parts, " ")
+}
+
+// DoctorDisplayName builds a doctor label from MEDECINS.NOM / PRENOM / PATRONYME.
+func DoctorDisplayName(nom, prenom, patronyme string) string {
+	return PersonDisplayName(nom, prenom, patronyme)
+}
+
+// PatientDisplayName builds a patient label from PATIENTS.NOM / PRENOM / PATRONYME.
+func PatientDisplayName(nom, prenom, patronyme string) string {
+	return PersonDisplayName(nom, prenom, patronyme)
+}
+
+// patientNamePartsExprs returns PATIENTS.NOM, PRENOM, PATRONYME as three SELECT expressions.
+func patientNamePartsExprs(alias string) string {
+	if alias == "" {
+		alias = "pt"
+	}
+	return fmt.Sprintf("ISNULL(%s.NOM,''), ISNULL(%s.PRENOM,''), ISNULL(%s.PATRONYME,'')", alias, alias, alias)
 }
 
 func collapseSpaces(s string) string {

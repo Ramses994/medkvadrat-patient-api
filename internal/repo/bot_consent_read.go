@@ -71,7 +71,7 @@ func patientNamesChunk(ctx context.Context, db *sql.DB, ids []int64) (map[int64]
 	}
 	q := `
 SELECT PATIENTS_ID,
-  LTRIM(RTRIM(ISNULL(NOM,'') + ' ' + ISNULL(PRENOM,'') + ' ' + ISNULL(PATRONYME,''))) AS FULL_NAME
+  ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,'')
 FROM PATIENTS
 WHERE PATIENTS_ID IN (` + strings.Join(holders, ",") + `)`
 	rows, err := db.QueryContext(ctx, q, args...)
@@ -82,11 +82,11 @@ WHERE PATIENTS_ID IN (` + strings.Join(holders, ",") + `)`
 	out := map[int64]string{}
 	for rows.Next() {
 		var id int64
-		var name string
-		if err := rows.Scan(&id, &name); err != nil {
+		var nom, prenom, patronyme string
+		if err := rows.Scan(&id, &nom, &prenom, &patronyme); err != nil {
 			return nil, err
 		}
-		out[id] = strings.TrimSpace(name)
+		out[id] = PatientDisplayName(nom, prenom, patronyme)
 	}
 	return out, rows.Err()
 }

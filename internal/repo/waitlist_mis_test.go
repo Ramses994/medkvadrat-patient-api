@@ -17,6 +17,7 @@ func TestWaitlistMisSQL_FiltersExamWindowAndActive(t *testing.T) {
 		"CONVERT(varchar(19), p.DATE_START, 126)",
 		"CONVERT(varchar(19), p.CREATE_DATE_TIME, 126)",
 		"pt.NE_LE",
+		"pt.PATRONYME",
 		"p.COMMENTAIRE",
 		"MEDECINS_CREATOR_ID",
 		"FM_INTORG_ID IN (106, 3, 496)",

@@ -17,14 +17,14 @@ func TestPhoneSearchOrdersByPatientID(t *testing.T) {
 	ctx := context.Background()
 
 	mock.ExpectQuery(`ORDER BY PATIENTS_ID`).WillReturnRows(sqlmock.NewRows([]string{
-		"PATIENTS_ID", "FULL_NAME", "PHONE", "BIRTH_DATE",
+		"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "PHONE", "BIRTH_DATE", "MOBIL_TELEFON", "TEL", "RAB_TEL",
 	}))
 	if _, err := r.SearchByPhone(ctx, "9265906994"); err != nil {
 		t.Fatal(err)
 	}
 
 	mock.ExpectQuery(`ORDER BY PATIENTS_ID`).WillReturnRows(sqlmock.NewRows([]string{
-		"PATIENTS_ID", "FULL_NAME", "EMAIL", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL",
+		"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
 	}))
 	if _, err := r.OTPPatientsByPhone(ctx, "9265906994"); err != nil {
 		t.Fatal(err)

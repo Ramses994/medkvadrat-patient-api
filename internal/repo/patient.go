@@ -18,7 +18,7 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 	query := `
 		SELECT
 			PATIENTS_ID,
-			ISNULL(NOM,'') + ' ' + ISNULL(PRENOM,'') AS FULL_NAME,
+			ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,''),
 			ISNULL(EMAIL,'') AS EMAIL,
 			NE_LE AS BIRTH_DATE,
 			CAST(ISNULL(NOT_SEND_MAILING_SMS,0) AS int) AS NOT_SEND_MAILING_SMS,
@@ -40,11 +40,12 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 	for rows.Next() {
 		var p OTPPatient
 		var notSend, sendAuto bitInt
-		var mobile, tel, work string
+		var nom, prenom, patronyme, mobile, tel, work string
 		var bd sql.NullTime
-		if err := rows.Scan(&p.PatientID, &p.FullName, &p.Email, &bd, &notSend, &sendAuto, &mobile, &tel, &work); err != nil {
+		if err := rows.Scan(&p.PatientID, &nom, &prenom, &patronyme, &p.Email, &bd, &notSend, &sendAuto, &mobile, &tel, &work); err != nil {
 			return nil, fmt.Errorf("scan otp patients: %w", err)
 		}
+		p.FullName = PatientDisplayName(nom, prenom, patronyme)
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue
 		}
@@ -68,7 +69,7 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 func (r *PatientRepo) SearchByPhone(ctx context.Context, normalized string) ([]PatientInfo, error) {
 	query := `
 		SELECT PATIENTS_ID,
-			ISNULL(NOM,'') + ' ' + ISNULL(PRENOM,'') AS FULL_NAME,
+			ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,''),
 			ISNULL(MOBIL_TELEFON, ISNULL(TEL, ISNULL(RAB_TEL,''))) AS PHONE,
 			NE_LE AS BIRTH_DATE,
 			ISNULL(MOBIL_TELEFON,'') AS MOBIL_TELEFON,
@@ -88,10 +89,11 @@ func (r *PatientRepo) SearchByPhone(ctx context.Context, normalized string) ([]P
 	for rows.Next() {
 		var p PatientInfo
 		var bd sql.NullTime
-		var mobile, tel, work string
-		if err := rows.Scan(&p.PatientID, &p.FullName, &p.Phone, &bd, &mobile, &tel, &work); err != nil {
+		var nom, prenom, patronyme, mobile, tel, work string
+		if err := rows.Scan(&p.PatientID, &nom, &prenom, &patronyme, &p.Phone, &bd, &mobile, &tel, &work); err != nil {
 			return nil, fmt.Errorf("scan patient search: %w", err)
 		}
+		p.FullName = PatientDisplayName(nom, prenom, patronyme)
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue
 		}

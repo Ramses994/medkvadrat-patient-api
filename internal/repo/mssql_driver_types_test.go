@@ -12,7 +12,9 @@ import (
 
 func reminderCols() []string {
 	return []string{
-		"PLANNING_ID", "PATIENTS_ID", "PHONE", "FULL_NAME", "DOCTOR_NOM", "DOCTOR_PRENOM", "DOCTOR_PATRONYME",
+		"PLANNING_ID", "PATIENTS_ID", "PHONE",
+		"PATIENT_NOM", "PATIENT_PRENOM", "PATIENT_PATRONYME",
+		"DOCTOR_NOM", "DOCTOR_PRENOM", "DOCTOR_PATRONYME",
 		"EXAM_WEB_NAME", "EXAM_NAME", "IS_WAITLIST", "NO_SMS_NOTIFY", "MESSENGER_NOTIFY",
 		"PL_SUBJ_ID", "PL_EXAM_ID", "DATE_START_FULL", "BRANCH_ID", "BRANCH_CODE",
 		"DATE_CONSULTATION", "STATUS",
@@ -25,6 +27,8 @@ func reminderDriverRow(planningID int64, createdSuffix bool) []driver.Value {
 		int64(1),
 		[]byte(""),
 		[]byte("Пациент"),
+		[]byte("Иван"),
+		[]byte("Иванович"),
 		[]byte("Иванов"),
 		[]byte("И."),
 		[]byte(""),
@@ -64,6 +68,9 @@ func TestDueReminders_ScanDriverTypes(t *testing.T) {
 	}
 	if len(got) != 1 {
 		t.Fatalf("len=%d", len(got))
+	}
+	if got[0].PatientName != "Пациент Иван Иванович" {
+		t.Fatalf("patient_name=%q", got[0].PatientName)
 	}
 	if got[0].Service != "Прием врачом-терапевтом" {
 		t.Fatalf("service=%q", got[0].Service)

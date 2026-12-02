@@ -56,7 +56,7 @@ func waitlistMisSQL(examIDs []int64) (string, []any) {
 SELECT
   p.PLANNING_ID,
   p.PATIENTS_ID,
-  ISNULL(pt.NOM,'') + ' ' + ISNULL(pt.PRENOM,'') AS PATIENT_NAME,
+` + patientNamePartsExprs("pt") + `,
   COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '') AS PHONE,
   ISNULL(CONVERT(varchar(10), pt.NE_LE, 23), '') AS DOB,
   CONVERT(varchar(19), p.DATE_START, 126) AS DATE_START,
@@ -93,19 +93,19 @@ func ListWaitlistMis(ctx context.Context, db *sql.DB, now time.Time, back, ahead
 	var out []WaitlistMisRow
 	for rs.Next() {
 		var row WaitlistMisRow
-		var name, phone, dob, dateStart, nom, prenom, patronyme, comment sql.NullString
+		var pNom, pPrenom, pPatronym, phone, dob, dateStart, dNom, dPrenom, dPatronym, comment sql.NullString
 		var cNom, cPrenom, cPatronym, created sql.NullString
 		if err := rs.Scan(
-			&row.PlanningID, &row.PatientID, &name, &phone, &dob, &dateStart,
-			&row.BranchID, &nom, &prenom, &patronyme, &comment, &cNom, &cPrenom, &cPatronym, &created,
+			&row.PlanningID, &row.PatientID, &pNom, &pPrenom, &pPatronym, &phone, &dob, &dateStart,
+			&row.BranchID, &dNom, &dPrenom, &dPatronym, &comment, &cNom, &cPrenom, &cPatronym, &created,
 		); err != nil {
 			return nil, err
 		}
-		row.PatientName = strings.TrimSpace(name.String)
+		row.PatientName = PatientDisplayName(pNom.String, pPrenom.String, pPatronym.String)
 		row.Phone = phone.String
 		row.BirthDate = dob.String
 		row.DateStart = dateStart.String
-		row.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
+		row.DoctorName = DoctorDisplayName(dNom.String, dPrenom.String, dPatronym.String)
 		row.Comment = strings.TrimSpace(comment.String)
 		row.CreatorName = DoctorDisplayName(cNom.String, cPrenom.String, cPatronym.String)
 		row.CreatedAt = created.String

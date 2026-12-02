@@ -30,7 +30,7 @@ func dashboardScheduleSQL(waitlistIDs []int64) (string, []any) {
 SELECT
   p.PLANNING_ID,
   p.PATIENTS_ID,
-  ISNULL(pt.NOM,'') + ' ' + ISNULL(pt.PRENOM,'') AS PATIENT_NAME,
+` + patientNamePartsExprs("pt") + `,
 ` + doctorNamePartsExprs("ps") + `,
 ` + examSQL + `,
   o.FM_ORG_ID AS BRANCH_ID,
@@ -68,14 +68,15 @@ func DashboardPlanningRows(ctx context.Context, db *sql.DB, date time.Time, wait
 	var out []DashboardPlanningRow
 	for rows.Next() {
 		var r DashboardPlanningRow
-		var timeRaw, dateStart, webName, examName, nom, prenom, patronyme string
+		var timeRaw, dateStart, webName, examName string
+		var pNom, pPrenom, pPatronym, dNom, dPrenom, dPatronym string
 		var isWaitlist, status bitInt
 		var plSubj, plExam int64
 		if err := rows.Scan(
 			&r.PlanningID,
 			new(sql.NullInt64), // PATIENTS_ID — not exposed in dashboard DTO
-			&r.PatientName,
-			&nom, &prenom, &patronyme,
+			&pNom, &pPrenom, &pPatronym,
+			&dNom, &dPrenom, &dPatronym,
 			&webName,
 			&examName,
 			&isWaitlist,
@@ -94,7 +95,8 @@ func DashboardPlanningRows(ctx context.Context, db *sql.DB, date time.Time, wait
 		r.IsWaitlist = isWaitlist != 0
 		r.Status = int(status)
 		r.Time = normalizeHHMM(timeRaw)
-		r.DoctorName = DoctorDisplayName(nom, prenom, patronyme)
+		r.PatientName = PatientDisplayName(pNom, pPrenom, pPatronym)
+		r.DoctorName = DoctorDisplayName(dNom, dPrenom, dPatronym)
 		r.ApptVersion = ApptVersion(dateStart, plSubj, plExam)
 		out = append(out, r)
 	}
