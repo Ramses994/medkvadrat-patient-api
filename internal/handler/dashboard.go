@@ -35,6 +35,7 @@ type dashboardOtherAppointmentDTO struct {
 	PlanningID int64  `json:"planning_id"`
 	Time       string `json:"time"`
 	DoctorName string `json:"doctor_name"`
+	DoctorID   int64  `json:"doctor_id"`
 	BranchID   int    `json:"branch_id"`
 }
 
@@ -53,6 +54,7 @@ type dashboardAppointmentDTO struct {
 	PatientID         int64                          `json:"patient_id"`
 	PatientPhone      string                         `json:"patient_phone"`
 	DoctorName        string                         `json:"doctor_name"`
+	DoctorID          int64                          `json:"doctor_id"`
 	Status            int                            `json:"status"`
 	Confirmation      *string                        `json:"confirmation"`
 	ConfirmationHint  string                         `json:"confirmation_hint,omitempty"`
@@ -129,7 +131,7 @@ func (h DashboardHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		}
 		appts := make([]dashboardAppointmentDTO, 0, len(b.Appointments))
 		for _, a := range b.Appointments {
-			appts = append(appts, appointmentDTO(a))
+			appts = append(appts, appointmentDTO(r, a))
 		}
 		branches = append(branches, dashboardBranchDTO{
 			BranchID:     b.BranchID,
@@ -146,13 +148,17 @@ func (h DashboardHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func appointmentDTO(a repo.DashboardAppointment) dashboardAppointmentDTO {
+func appointmentDTO(r *http.Request, a repo.DashboardAppointment) dashboardAppointmentDTO {
 	others := make([]dashboardOtherAppointmentDTO, 0, len(a.OtherAppointments))
 	for _, o := range a.OtherAppointments {
+		if !scheduleBranchVisible(r, o.BranchID) {
+			continue
+		}
 		others = append(others, dashboardOtherAppointmentDTO{
 			PlanningID: o.PlanningID,
 			Time:       o.Time,
 			DoctorName: displayDoctorName(o.DoctorName),
+			DoctorID:   o.DoctorID,
 			BranchID:   o.BranchID,
 		})
 	}
@@ -163,6 +169,7 @@ func appointmentDTO(a repo.DashboardAppointment) dashboardAppointmentDTO {
 		PatientID:         a.PatientID,
 		PatientPhone:      a.PatientPhone,
 		DoctorName:        displayDoctorName(a.DoctorName),
+		DoctorID:          a.DoctorID,
 		Status:            a.Status,
 		Confirmation:      a.Confirmation,
 		ConfirmationHint:  a.ConfirmationHint,
@@ -238,11 +245,26 @@ func (h DashboardHandler) writeCallMarkErr(w http.ResponseWriter, err error, pla
 		response.Error(w, http.StatusUnprocessableEntity, "VALIDATION", "Недопустимая отметка звонка")
 	case errors.Is(err, staff.ErrBranchForbidden):
 		response.Error(w, http.StatusForbidden, "FORBIDDEN", "Нет доступа к этому филиалу")
+	case errors.Is(err, staff.ErrSessionInvalid):
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Сессия недействительна")
 	default:
 		if h.Logger != nil {
-			h.Logger.Error("schedule call mark failed", "err", err, "planning_id", planningID, "staff_id", staffID)
+			h.Logger.Error("schedule call mark failed", "err_class", callMarkErrClass(err), "planning_id", planningID, "staff_id", staffID)
 		}
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+}
+
+func callMarkErrClass(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "internal"
 	}
 }
 

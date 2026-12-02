@@ -515,13 +515,13 @@ WHERE id = ?`, string(nextHash), now, id); err != nil {
 }
 
 type CreateUser struct {
-	Login              string
-	FullName           string
-	Role               string
-	Branches           string
-	Password           string
-	ActorID            int64
-	ActorLogin         string
+	Login               string
+	FullName            string
+	Role                string
+	Branches            string
+	Password            string
+	ActorID             int64
+	ActorLogin          string
 	ActorSessionVersion int
 }
 
@@ -743,6 +743,25 @@ WHERE id = ? AND deleted_at IS NULL`, now, now, id)
 func CheckActorAdmin(ctx context.Context, conn *sql.Conn, actorID int64, sessionVersion int) error {
 	_, err := requireActorAdmin(ctx, conn, actorID, sessionVersion)
 	return err
+}
+
+// CheckStaffActor re-reads any active staff actor inside BEGIN IMMEDIATE.
+// ActorID 0 skips the check. Missing/inactive/bumped session → ErrSessionInvalid.
+func CheckStaffActor(ctx context.Context, conn *sql.Conn, actorID int64, sessionVersion int) (Principal, error) {
+	if actorID <= 0 {
+		return Principal{}, nil
+	}
+	u, err := userByIDConn(ctx, conn, actorID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Principal{}, ErrSessionInvalid
+		}
+		return Principal{}, err
+	}
+	if !u.Active || u.SessionVersion != sessionVersion {
+		return Principal{}, ErrSessionInvalid
+	}
+	return principalFrom(u)
 }
 
 func requireActorAdmin(ctx context.Context, conn *sql.Conn, actorID int64, sessionVersion int) (string, error) {

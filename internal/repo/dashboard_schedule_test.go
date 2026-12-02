@@ -171,8 +171,8 @@ func TestDashboardScheduleSQL_PhoneAndSelectOnly(t *testing.T) {
 		t.Fatal("dashboard schedule SQL must stay SELECT-only")
 	}
 	want := "COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '')"
-	if !strings.Contains(q, want) || !strings.Contains(q, "p.PATIENTS_ID") {
-		t.Fatalf("phone/patient columns missing: %s", q)
+	if !strings.Contains(q, want) || !strings.Contains(q, "p.PATIENTS_ID") || !strings.Contains(q, "ps.MEDECINS_ID") {
+		t.Fatalf("phone/patient/doctor columns missing: %s", q)
 	}
 }
 
@@ -184,13 +184,13 @@ func TestDashboardPlanningRows_ScansPhoneAndPatient(t *testing.T) {
 	defer db.Close()
 	cols := []string{
 		"PLANNING_ID", "PATIENTS_ID", "PHONE",
-		"PNOM", "PPRENOM", "PPAT", "DNOM", "DPRENOM", "DPAT",
+		"PNOM", "PPRENOM", "PPAT", "DOCTOR_ID", "DNOM", "DPRENOM", "DPAT",
 		"WEB", "EXAM", "IS_WAITLIST", "BRANCH_ID", "BRANCH_CODE", "TIME_HHMM", "STATUS",
 		"PL_SUBJ_ID", "PL_EXAM_ID", "DATE_START_FULL",
 	}
 	row := []driver.Value{
 		int64(15), int64(42), "79991112233",
-		"Иванов", "Иван", "Иванович", "Петров", "Пётр", "",
+		"Иванов", "Иван", "Иванович", int64(501), "Петров", "Пётр", "",
 		"", "Приём", int64(0), int64(106), "Каширка", "09:05:00", int64(0),
 		int64(8), int64(9), "2026-06-26 09:05:00",
 	}
@@ -202,7 +202,7 @@ func TestDashboardPlanningRows_ScansPhoneAndPatient(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("rows=%d", len(got))
 	}
-	if got[0].PatientID != 42 || got[0].PatientPhone != "79991112233" || got[0].Time != "09:05" {
+	if got[0].PatientID != 42 || got[0].PatientPhone != "79991112233" || got[0].Time != "09:05" || got[0].DoctorID != 501 {
 		t.Fatalf("%+v", got[0])
 	}
 	if got[0].PatientName != "Иванов Иван Иванович" {

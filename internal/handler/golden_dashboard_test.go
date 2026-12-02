@@ -33,8 +33,8 @@ func (f *fakeDashboardSvc) DashboardSchedule(ctx context.Context, date time.Time
 				Appointments: []repo.DashboardAppointment{
 					{
 						PlanningID: 9001, Time: "09:00", PatientName: "Иванов И.", PatientID: 42, PatientPhone: "79001112233",
-						DoctorName: "Петров Пётр", Status: 0,
-						OtherAppointments: []repo.OtherAppointment{{PlanningID: 9002, Time: "15:10", DoctorName: "Сидоров Сергей", BranchID: 3}},
+						DoctorID: 501, DoctorName: "Петров Пётр", Status: 0,
+						OtherAppointments: []repo.OtherAppointment{{PlanningID: 9002, Time: "15:10", DoctorID: 502, DoctorName: "Сидоров Сергей", BranchID: 3}},
 					},
 				},
 			},

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/confirmations"
@@ -62,6 +63,7 @@ func (s *Services) DashboardSchedule(ctx context.Context, date time.Time) (repo.
 }
 
 // ApplyScheduleCallMark checks the Medialog row (SELECT) and writes only the SQLite overlay.
+// Session activity, session_version and branch rights are re-checked inside BEGIN IMMEDIATE.
 func (s *Services) ApplyScheduleCallMark(ctx context.Context, planningID int64, version int, mark, noteCode, updatedBy string) (confirmations.ScheduleCallMark, error) {
 	if s.MSSQL == nil || s.SQLite == nil || planningID <= 0 {
 		return confirmations.ScheduleCallMark{}, confirmations.ErrAppointmentNotFound
@@ -73,10 +75,25 @@ func (s *Services) ApplyScheduleCallMark(ctx context.Context, planningID int64, 
 	if !dashboardBranchKnown(appt.BranchID) {
 		return confirmations.ScheduleCallMark{}, confirmations.ErrAppointmentNotFound
 	}
-	if p, ok := staff.PrincipalFrom(ctx); ok && !p.Allows(appt.BranchID) {
+	p, ok := staff.PrincipalFrom(ctx)
+	if ok && !p.Allows(appt.BranchID) {
 		return confirmations.ScheduleCallMark{}, staff.ErrBranchForbidden
 	}
-	return confirmations.NewRepo(s.SQLite).ApplyScheduleCallMark(ctx, planningID, version, mark, noteCode, markAuthor(ctx, updatedBy), time.Now().UTC(), nil)
+	branchID := appt.BranchID
+	guard := confirmations.SQLGuard(func(conn *sql.Conn) error {
+		if !ok {
+			return nil
+		}
+		fresh, err := staff.CheckStaffActor(ctx, conn, p.ID, p.SessionVersion)
+		if err != nil {
+			return err
+		}
+		if !fresh.Allows(branchID) {
+			return staff.ErrBranchForbidden
+		}
+		return nil
+	})
+	return confirmations.NewRepo(s.SQLite).ApplyScheduleCallMark(ctx, planningID, version, mark, noteCode, markAuthor(ctx, updatedBy), time.Now().UTC(), guard)
 }
 
 func dashboardBranchKnown(id int) bool {

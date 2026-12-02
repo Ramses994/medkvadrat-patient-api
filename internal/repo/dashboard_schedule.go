@@ -18,6 +18,7 @@ type DashboardPlanningRow struct {
 	PatientID    int64
 	PatientPhone string
 	PatientName  string
+	DoctorID     int64
 	DoctorName   string
 	ApptVersion  string
 	BranchID     int
@@ -35,6 +36,7 @@ SELECT
   p.PATIENTS_ID,
   COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '') AS PHONE,
 ` + patientNamePartsExprs("pt") + `,
+  ISNULL(ps.MEDECINS_ID, 0) AS DOCTOR_ID,
 ` + doctorNamePartsExprs("ps") + `,
 ` + examSQL + `,
   o.FM_ORG_ID AS BRANCH_ID,
@@ -75,13 +77,14 @@ func DashboardPlanningRows(ctx context.Context, db *sql.DB, date time.Time, wait
 		var timeRaw, dateStart, webName, examName, phone string
 		var pNom, pPrenom, pPatronym, dNom, dPrenom, dPatronym string
 		var isWaitlist, status bitInt
-		var plSubj, plExam int64
+		var plSubj, plExam, doctorID int64
 		var patientID sql.NullInt64
 		if err := rows.Scan(
 			&r.PlanningID,
 			&patientID,
 			&phone,
 			&pNom, &pPrenom, &pPatronym,
+			&doctorID,
 			&dNom, &dPrenom, &dPatronym,
 			&webName,
 			&examName,
@@ -106,6 +109,9 @@ func DashboardPlanningRows(ctx context.Context, db *sql.DB, date time.Time, wait
 		}
 		r.PatientPhone = strings.TrimSpace(phone)
 		r.PatientName = PatientDisplayName(pNom, pPrenom, pPatronym)
+		if doctorID > 0 {
+			r.DoctorID = doctorID
+		}
 		r.DoctorName = DoctorDisplayName(dNom, dPrenom, dPatronym)
 		r.ApptVersion = ApptVersion(dateStart, plSubj, plExam)
 		out = append(out, r)
@@ -136,6 +142,7 @@ func otherAppointments(self DashboardPlanningRow, siblings []DashboardPlanningRo
 		out = append(out, OtherAppointment{
 			PlanningID: sib.PlanningID,
 			Time:       sib.Time,
+			DoctorID:   sib.DoctorID,
 			DoctorName: sib.DoctorName,
 			BranchID:   sib.BranchID,
 		})
@@ -153,6 +160,7 @@ func otherAppointments(self DashboardPlanningRow, siblings []DashboardPlanningRo
 type OtherAppointment struct {
 	PlanningID int64
 	Time       string
+	DoctorID   int64
 	DoctorName string
 	BranchID   int
 }
@@ -172,6 +180,7 @@ type DashboardAppointment struct {
 	PatientID         int64
 	PatientPhone      string
 	PatientName       string
+	DoctorID          int64
 	DoctorName        string
 	Time              string
 	Status            int
@@ -233,6 +242,7 @@ func BuildDashboardSchedule(date time.Time, rows []DashboardPlanningRow, confirm
 				PatientID:         row.PatientID,
 				PatientPhone:      row.PatientPhone,
 				PatientName:       strings.TrimSpace(row.PatientName),
+				DoctorID:          row.DoctorID,
 				DoctorName:        row.DoctorName,
 				Time:              row.Time,
 				Status:            row.Status,

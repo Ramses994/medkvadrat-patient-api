@@ -485,7 +485,7 @@ setInterval(() => {
       const beforeId = nowEl && nowEl.nextElementSibling ? nowEl.nextElementSibling.dataset.id || '' : '';
       const keep = list.scrollTop;
       const anchor = captureAnchor(list);
-      placeNow(list, $('date').value === todayISO(), minutesNow());
+      placeNow(list, $('date').value === todayISO() && scheduleSortMode() === 'time', minutesNow());
       list.querySelectorAll('.row').forEach(row => {
         const past = $('date').value === todayISO() && toMinutes(row.dataset.time) <= minutesNow();
         row.classList.toggle('past', past);
@@ -529,6 +529,8 @@ function purgeScreen() {
   waitlistBusy = false;
   scheduleQueued = false;
   waitlistQueued = false;
+  scheduleData = null;
+  scheduleKey = '';
   const tbody = document.querySelector('#waitlistList tbody');
   if (tbody) {
     [...tbody.querySelectorAll('tr')].forEach(tr => cancelClose(tr));
@@ -542,6 +544,7 @@ function purgeScreen() {
   const active = document.activeElement;
   if (active && active !== document.body && active.blur) active.blur();
   document.querySelectorAll('#board .list .row').forEach(node => node.remove());
+  document.querySelectorAll('#board .list .now').forEach(node => node.remove());
   hideStaffSecret();
   closeStaffDelete();
   showBanner('Проверка доступа…');
@@ -796,10 +799,17 @@ function confirmRank(a, mode) {
   return 0;
 }
 
+function doctorFilterKey(a) {
+  const id = Number(a && a.doctor_id) || 0;
+  if (id > 0) return 'id:' + id;
+  const name = (a && a.doctor_name) || '';
+  return name ? 'n:' + name : '';
+}
+
 function viewAppointments(items) {
   const mode = scheduleSortMode();
   const doctor = $('doctorFilter') ? $('doctorFilter').value : '';
-  const list = (items || []).filter(a => !doctor || (a.doctor_name || '') === doctor);
+  const list = (items || []).filter(a => !doctor || doctorFilterKey(a) === doctor);
   list.sort((a, b) => {
     const rank = confirmRank(a, mode) - confirmRank(b, mode);
     if (rank) return rank;
@@ -814,27 +824,28 @@ function syncDoctorFilter(branches) {
   const sel = $('doctorFilter');
   if (!sel || document.activeElement === sel) return;
   const prev = sel.value;
-  const names = [];
+  const opts = [];
   const seen = new Set();
   (branches || []).forEach(b => (b.appointments || []).forEach(a => {
+    const key = doctorFilterKey(a);
     const name = a.doctor_name || '';
-    if (!name || seen.has(name)) return;
-    seen.add(name);
-    names.push(name);
+    if (!key || !name || seen.has(key)) return;
+    seen.add(key);
+    opts.push({key, name});
   }));
-  names.sort((a, b) => a.localeCompare(b, 'ru'));
+  opts.sort((a, b) => a.name.localeCompare(b.name, 'ru') || a.key.localeCompare(b.key));
   sel.replaceChildren();
   const all = document.createElement('option');
   all.value = '';
   all.textContent = 'все';
   sel.appendChild(all);
-  names.forEach(name => {
+  opts.forEach(item => {
     const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name;
+    opt.value = item.key;
+    opt.textContent = item.name;
     sel.appendChild(opt);
   });
-  sel.value = names.includes(prev) ? prev : '';
+  sel.value = seen.has(prev) ? prev : '';
 }
 
 function keepNewerCallMarks(data) {
@@ -850,8 +861,11 @@ function keepNewerCallMarks(data) {
 }
 
 function phoneHref(raw) {
-  const digits = String(raw || '').replace(/\D/g, '');
+  let digits = String(raw || '').replace(/\D/g, '');
   if (!digits) return '';
+  if (digits.length === 11 && digits.charAt(0) === '8') digits = '7' + digits.slice(1);
+  else if (digits.length === 10) digits = '7' + digits;
+  if (digits.length < 11 || digits.charAt(0) !== '7') return '';
   return 'tel:+' + digits;
 }
 
@@ -2353,10 +2367,12 @@ async function deleteStaff(id, login, tr, note) {
 }
 
 $('doctorFilter').addEventListener('change', () => {
-  if (scheduleData) paintSchedule(scheduleData, viewEpoch);
+  if (!scheduleData) return;
+  paintSchedule(scheduleData, viewEpoch);
 });
 $('scheduleSort').addEventListener('change', () => {
-  if (scheduleData) paintSchedule(scheduleData, viewEpoch);
+  if (!scheduleData) return;
+  paintSchedule(scheduleData, viewEpoch);
 });
 $('tabSchedule').addEventListener('click', () => setTab('schedule'));
 $('tabWaitlist').addEventListener('click', () => setTab('waitlist'));
