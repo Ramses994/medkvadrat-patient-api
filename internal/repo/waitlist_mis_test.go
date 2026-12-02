@@ -12,6 +12,7 @@ func TestWaitlistMisSQL_FiltersExamWindowAndActive(t *testing.T) {
 		"p.PL_EXAM_ID IN",
 		"ISNULL(p.CANCELLED, 0) = 0",
 		"ISNULL(p.STATUS, 0) = 0",
+		"CONVERT(datetime, @misNow, 126)",
 		"CONVERT(datetime, @misFrom, 126)",
 		"CONVERT(datetime, @misTo, 126)",
 		"CONVERT(varchar(19), p.DATE_START, 126)",

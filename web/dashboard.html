@@ -194,6 +194,7 @@
   .med-alert{color:#9A5B00;font-weight:700}
   .wl-saved{color:var(--ok);font-size:12px;margin-top:6px}
   .wl-meta{color:var(--muted);font-size:11px;margin-top:6px}
+  .wl-comment{color:var(--muted);font-size:12px;margin-top:4px;white-space:pre-wrap}
   .modal{position:fixed;inset:0;background:rgba(15,30,28,.35);display:flex;align-items:center;justify-content:center;z-index:5;padding:18px}
   .modal-card{background:#fff;padding:20px;border-radius:10px;max-width:440px;border:1px solid var(--line)}
   .modal-card p{margin:0 0 14px;line-height:1.45}
@@ -379,9 +380,9 @@ const CONFIG = {
   ENDPOINT: '/dashboard/data',
   WAITLIST: '/dashboard/waitlist',
   PILOT: '/dashboard/pilot',
-  POLL_MS: 10000,     // как часто опрашиваем расписание
+  POLL_MS: 10000,     // как часто опрашиваем расписание (около 10 с)
   FRESH_MS: 6000,     // сколько подсвечивать изменившуюся запись
-  STALE_MS: 35000     // после этого данные считаем устаревшими
+  STALE_MS: 15000     // после этого данные считаем устаревшими
 };
 
 const ADDRESSES = {
@@ -1530,6 +1531,7 @@ function applyMedialogFields(tr, it) {
   answer.appendChild(el('div', '', it.created_at_msk || it.created_at || ''));
   answer.appendChild(el('div', '', REASON_LABEL[it.reason] || it.reason || ''));
   if (it.creator_name) answer.appendChild(el('div', '', 'поставил: ' + it.creator_name));
+  if (tr.dataset.source === 'registry' && it.comment) answer.appendChild(el('div', 'wl-comment', it.comment));
 
   const patient = cells[2];
   patient.replaceChildren();
