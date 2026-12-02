@@ -198,6 +198,14 @@
   .staff-form input,.staff-form select{font:inherit;padding:6px 8px}
   .staff-panel .btn{margin-right:6px}
   .staff-panel .staff-row-note{display:block;color:var(--no)}
+  .pilot-panel{flex:1;overflow:auto;padding:12px 18px 24px}
+  .pilot-panel table{width:100%;border-collapse:collapse;background:#fff;font-size:13px}
+  .pilot-panel th,.pilot-panel td{border-bottom:1px solid var(--line-soft);padding:8px;text-align:left}
+  .pilot-search{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;align-items:end}
+  .pilot-search input{font:inherit;padding:6px 8px;min-width:220px}
+  .pilot-hint{color:var(--muted);font-size:13px;margin:0 0 12px}
+  .pilot-search-hits{margin:8px 0 16px}
+  .pilot-search-hits .btn{margin-left:8px}
 
   @media (max-width:900px){
     .top,.top-right{flex-wrap:wrap}
@@ -241,9 +249,11 @@
   <button class="tab active" id="tabSchedule" type="button">Расписание</button>
   <button class="tab" id="tabWaitlist" type="button">Лист ожидания <span class="count" id="waitlistCount">0</span></button>
   <button class="tab" id="tabStaff" type="button" hidden>Сотрудники</button>
+  <button class="tab" id="tabPilot" type="button" hidden>Пилот</button>
 </div>
 <p class="note" id="noteSchedule">Отметки ответов пациентов из MAX. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
 <p class="note" id="noteWaitlist" hidden>Отметки ответов пациентов из MAX. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
+<p class="note" id="notePilot" hidden>Участники бота MAX: привязка и напоминания. Доступ в личный кабинет настраивается отдельно (AUTH_PILOT_WHITELIST).</p>
 
 <div class="banner" id="banner" role="status"></div>
 
@@ -310,6 +320,19 @@
   <div id="staffStatus" class="wl-saved"></div>
   <div id="staffTable"></div>
 </section>
+<section class="pilot-panel" id="pilotPanel" hidden>
+  <h2>Пилот бота MAX</h2>
+  <p class="pilot-hint" id="pilotNote">Доступ в личный кабинет настраивается отдельно (AUTH_PILOT_WHITELIST). Записи «из настроек сервера» добавляются через .env / pilot-add — кнопку «Убрать» для них отключить нельзя.</p>
+  <div class="pilot-search">
+    <label>Поиск карточки
+      <input id="pilotQuery" autocomplete="off" placeholder="patient_id или телефон" maxlength="32">
+    </label>
+    <button class="btn" type="button" id="pilotSearchBtn" style="color:var(--ink);border-color:var(--line)">Найти</button>
+  </div>
+  <div class="pilot-search-hits" id="pilotSearchHits"></div>
+  <div id="pilotStatus" class="wl-saved"></div>
+  <div id="pilotTable"></div>
+</section>
 <div class="modal" id="confirmModal" hidden>
   <div class="modal-card">
     <p id="confirmText"></p>
@@ -336,6 +359,7 @@ const CONFIG = {
   API_BASE: '',
   ENDPOINT: '/dashboard/data',
   WAITLIST: '/dashboard/waitlist',
+  PILOT: '/dashboard/pilot',
   POLL_MS: 10000,     // как часто опрашиваем расписание
   FRESH_MS: 6000,     // сколько подсвечивать изменившуюся запись
   STALE_MS: 35000     // после этого данные считаем устаревшими
@@ -384,6 +408,7 @@ let viewEpoch = 0;
 let accessEpoch = 0;
 let scheduleFlight = 0;
 let waitlistFlight = 0;
+let pilotFlight = 0;
 let scheduleBusy = false;
 let waitlistBusy = false;
 let scheduleQueued = false;
@@ -889,11 +914,14 @@ function setTab(name) {
   $('tabSchedule').classList.toggle('active', name === 'schedule');
   $('tabWaitlist').classList.toggle('active', name === 'waitlist');
   $('tabStaff').classList.toggle('active', name === 'staff');
+  $('tabPilot').classList.toggle('active', name === 'pilot');
   $('board').hidden = name !== 'schedule';
   $('noteSchedule').hidden = name !== 'schedule';
   $('waitlistPanel').hidden = name !== 'waitlist';
   $('noteWaitlist').hidden = name !== 'waitlist';
   $('staffPanel').hidden = name !== 'staff';
+  $('pilotPanel').hidden = name !== 'pilot';
+  $('notePilot').hidden = name !== 'pilot';
   if (name === 'schedule') {
     document.querySelectorAll('#board .list').forEach(list => {
       const branch = list.closest('.col') && list.closest('.col').dataset.branch;
@@ -908,6 +936,10 @@ function setTab(name) {
       staffNotice = '';
     }
     if (dashMe && dashMe.role === 'admin') loadStaff();
+    return;
+  }
+  if (name === 'pilot') {
+    if (dashMe && dashMe.role === 'admin') loadPilot();
     return;
   }
   load();
@@ -1762,6 +1794,7 @@ function applyMe(me, epoch) {
   $('tabStaff').hidden = !staffTab;
   $('adsExport').hidden = !staffTab;
   $('staffForm').hidden = me.role !== 'admin';
+  $('tabPilot').hidden = me.role !== 'admin';
 }
 
 async function loadMe() {
@@ -1849,6 +1882,151 @@ async function loadStaff() {
     box.appendChild(table);
   } catch (err) {
     box.appendChild(el('div', 'empty', err.message));
+  }
+}
+
+async function loadPilot(q) {
+  if (loggingOut) return;
+  pilotFlight++;
+  const flight = pilotFlight;
+  const epoch = viewEpoch;
+  const box = $('pilotTable');
+  const hits = $('pilotSearchHits');
+  const status = $('pilotStatus');
+  box.replaceChildren();
+  hits.replaceChildren();
+  status.textContent = '';
+  try {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT}${qs}`, {credentials: 'same-origin'});
+    if (flight !== pilotFlight || loggingOut) return;
+    if (authStop(res)) return;
+    if (flight !== pilotFlight || epoch !== viewEpoch || activeTab !== 'pilot') return;
+    if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
+    const body = res.body;
+    if (flight !== pilotFlight || loggingOut) return;
+    if (!body || !body.success) throw new Error((body && body.error) || 'сервер вернул ошибку');
+    if (flight !== pilotFlight || epoch !== viewEpoch || activeTab !== 'pilot') return;
+    const data = body.data || {};
+    if (data.note) $('pilotNote').textContent = data.note;
+    const search = data.search || [];
+    if (q) {
+      if (!search.length) hits.appendChild(el('div', 'empty', 'Ничего не найдено'));
+      search.forEach(card => {
+        const row = el('div', '');
+        row.textContent = `${card.patient_id} · ${card.full_name || '—'}${card.birth_year ? ' · ' + card.birth_year : ''}`;
+        const add = el('button', 'btn');
+        add.type = 'button';
+        add.textContent = 'В пилот';
+        add.addEventListener('click', () => addPilot(card.patient_id));
+        row.appendChild(add);
+        hits.appendChild(row);
+      });
+    }
+    const parts = data.participants || [];
+    if (!parts.length) {
+      box.appendChild(el('div', 'empty', 'Пока нет участников'));
+      return;
+    }
+    const table = el('table', '');
+    const th = el('thead', '');
+    const hr = el('tr', '');
+    ['patient_id', 'ФИО', 'Год', 'Источник', 'Уведомления бота', ''].forEach(t => hr.appendChild(el('th', '', t)));
+    th.appendChild(hr);
+    table.appendChild(th);
+    const tb = el('tbody', '');
+    parts.forEach(p => {
+      const tr = el('tr', '');
+      tr.appendChild(el('td', '', String(p.patient_id)));
+      tr.appendChild(el('td', '', p.full_name || '—'));
+      tr.appendChild(el('td', '', p.birth_year ? String(p.birth_year) : '—'));
+      tr.appendChild(el('td', '', p.from_env ? 'из настроек сервера' : 'из дашборда'));
+      const notifyTd = el('td', '');
+      const toggle = el('button', 'btn light');
+      toggle.type = 'button';
+      toggle.textContent = p.notifications_disabled ? 'запрещены' : 'вкл';
+      toggle.title = 'Запретить уведомления бота по этой карточке';
+      toggle.addEventListener('click', () => patchPilot(p.patient_id, !p.notifications_disabled));
+      notifyTd.appendChild(toggle);
+      tr.appendChild(notifyTd);
+      const actions = el('td', '');
+      const rem = el('button', 'btn light');
+      rem.type = 'button';
+      rem.textContent = 'Убрать';
+      if (p.from_env) {
+        rem.disabled = true;
+        rem.title = 'Запись из настроек сервера (.env / pilot-add) — удаление только там';
+      } else {
+        rem.addEventListener('click', () => removePilot(p.patient_id));
+      }
+      actions.appendChild(rem);
+      tr.appendChild(actions);
+      tb.appendChild(tr);
+    });
+    table.appendChild(tb);
+    box.appendChild(table);
+  } catch (err) {
+    if (flight !== pilotFlight || epoch !== viewEpoch || activeTab !== 'pilot') return;
+    box.appendChild(el('div', 'empty', err.message));
+  }
+}
+
+async function addPilot(patientId) {
+  $('pilotStatus').textContent = '';
+  try {
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-Dashboard-Request': '1'},
+      body: JSON.stringify({patient_id: patientId})
+    });
+    if (!res || loggingOut) return;
+    if (authStop(res)) return;
+    const body = res.body || {};
+    if (!res.ok || !body.success) throw new Error(body.error || `сервер ответил ${res.status}`);
+    $('pilotStatus').textContent = 'Добавлено';
+    loadPilot($('pilotQuery').value.trim());
+  } catch (err) {
+    $('pilotStatus').textContent = err.message;
+  }
+}
+
+async function patchPilot(patientId, disabled) {
+  $('pilotStatus').textContent = '';
+  try {
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT}/${patientId}`, {
+      method: 'PATCH',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-Dashboard-Request': '1'},
+      body: JSON.stringify({notifications_disabled: disabled})
+    });
+    if (!res || loggingOut) return;
+    if (authStop(res)) return;
+    const body = res.body || {};
+    if (!res.ok || !body.success) throw new Error(body.error || `сервер ответил ${res.status}`);
+    loadPilot($('pilotQuery').value.trim());
+  } catch (err) {
+    $('pilotStatus').textContent = err.message;
+  }
+}
+
+async function removePilot(patientId) {
+  if (!window.confirm('Убрать участника из пилота бота? Привязка в MAX будет снята при следующей синхронизации.')) return;
+  $('pilotStatus').textContent = '';
+  try {
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT}/${patientId}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: {'X-Dashboard-Request': '1'}
+    });
+    if (!res || loggingOut) return;
+    if (authStop(res)) return;
+    const body = res.body || {};
+    if (!res.ok || !body.success) throw new Error(body.error || `сервер ответил ${res.status}`);
+    $('pilotStatus').textContent = 'Убрано';
+    loadPilot($('pilotQuery').value.trim());
+  } catch (err) {
+    $('pilotStatus').textContent = err.message;
   }
 }
 
@@ -1941,6 +2119,11 @@ async function deleteStaff(id, login, tr, note) {
 $('tabSchedule').addEventListener('click', () => setTab('schedule'));
 $('tabWaitlist').addEventListener('click', () => setTab('waitlist'));
 $('tabStaff').addEventListener('click', () => setTab('staff'));
+$('tabPilot').addEventListener('click', () => setTab('pilot'));
+$('pilotSearchBtn').addEventListener('click', () => loadPilot($('pilotQuery').value.trim()));
+$('pilotQuery').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); loadPilot($('pilotQuery').value.trim()); }
+});
 $('branchButton').addEventListener('click', () => {
   const menu = $('branchMenu');
   menu.hidden = !menu.hidden;

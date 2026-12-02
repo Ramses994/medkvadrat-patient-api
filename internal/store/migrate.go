@@ -277,6 +277,32 @@ CREATE TABLE IF NOT EXISTS bot_consent_revisions (
 )`); err != nil {
 		return fmt.Errorf("bot consent revisions: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS pilot_bot_patients (
+  patient_id INTEGER PRIMARY KEY,
+  allow_bot_link INTEGER NOT NULL DEFAULT 1,
+  allow_reminders INTEGER NOT NULL DEFAULT 1,
+  notifications_disabled INTEGER NOT NULL DEFAULT 0,
+  comment TEXT NOT NULL DEFAULT '',
+  added_by TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return fmt.Errorf("pilot bot patients: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS pilot_unlink_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  patient_id INTEGER NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return fmt.Errorf("pilot unlink events: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_pilot_unlink_patient ON pilot_unlink_events(patient_id)`); err != nil {
+		return fmt.Errorf("pilot unlink index: %w", err)
+	}
 	if _, err := PurgeClosedWaitlist(ctx, db, time.Now().UTC()); err != nil {
 		return err
 	}

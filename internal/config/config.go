@@ -51,6 +51,11 @@ type Config struct {
 	// Max bot internal OTP delivery (channel=max). Empty URL/token disables MAX OTP.
 	MaxBotInternalURL string
 	BotInternalToken  string
+
+	// Bot pilot allowlists from .env (same vars as max-bot; used for from_env merge in dashboard).
+	BotLinkAllowlistPatients  []int64
+	BotLinkAllowAll           bool
+	ReminderAllowlistPatients []int64
 }
 
 // BookingPair is one pilot line and exam (LK_BOOKING_PAIRS).
@@ -214,6 +219,7 @@ func Load() (Config, error) {
 		},
 		MaxBotInternalURL: strings.TrimSpace(os.Getenv("MAX_BOT_INTERNAL_URL")),
 		BotInternalToken:  strings.TrimSpace(os.Getenv("BOT_INTERNAL_TOKEN")),
+		ReminderAllowlistPatients: mustInt64CSV(os.Getenv("REMINDER_ALLOWLIST_PATIENTS")),
 		Dashboard: DashboardConfig{
 			Password:     os.Getenv("DASHBOARD_PASSWORD"),
 			AdminLogin:   strings.TrimSpace(getEnv("DASHBOARD_ADMIN_LOGIN", "admin")),
@@ -233,6 +239,13 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Auth.WebOrigins = origins
+
+	linkRaw := strings.TrimSpace(os.Getenv("BOT_LINK_ALLOWLIST_PATIENTS"))
+	if linkRaw == "*" {
+		cfg.BotLinkAllowAll = true
+	} else {
+		cfg.BotLinkAllowlistPatients = mustInt64CSV(linkRaw)
+	}
 
 	whitelist, err := normalizePilotWhitelist(splitCSV(getEnv("AUTH_PILOT_WHITELIST", "")))
 	if err != nil {

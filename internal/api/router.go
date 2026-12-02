@@ -13,6 +13,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/consents"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/handler"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/pilot"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/ratelimit"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/service"
@@ -58,6 +59,16 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 		Users:        users,
 	}
 	staffH := handler.StaffHandler{Store: users, Logger: logger}
+	pilotH := handler.PilotHandler{
+		Store:   pilot.New(svc.SQLite),
+		Patient: svc.Repos.Patient,
+		Logger:  logger,
+		Env: pilot.EnvAllowlists{
+			BotLink:  append([]int64(nil), cfg.BotLinkAllowlistPatients...),
+			Reminder: append([]int64(nil), cfg.ReminderAllowlistPatients...),
+			LinkAll:  cfg.BotLinkAllowAll,
+		},
+	}
 
 	// Public
 	mux.HandleFunc("GET /api/health", healthH.Health)
@@ -98,6 +109,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.HandleFunc("POST /api/internal/confirmations", confirmationsH.Upsert)
 	mux.HandleFunc("GET /api/internal/bot-consents", consentsH.Get)
 	mux.HandleFunc("POST /api/internal/bot-consents", consentsH.Post)
+	mux.HandleFunc("GET /api/internal/pilot/bot-policy", pilotH.BotPolicy)
 
 	// Staff dashboard (session cookie; not API_TOKEN)
 	mux.HandleFunc("GET /dashboard/login", dashboardPageH.LoginForm)
@@ -116,6 +128,10 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.Handle("POST /dashboard/staff", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(staffH.Create))))
 	mux.Handle("POST /dashboard/staff/{id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(staffH.Update))))
 	mux.Handle("DELETE /dashboard/staff/{id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(staffH.Delete))))
+	mux.Handle("GET /dashboard/pilot", staffMW.Wrap(http.HandlerFunc(pilotH.List)))
+	mux.Handle("POST /dashboard/pilot", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Create))))
+	mux.Handle("PATCH /dashboard/pilot/{patient_id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Patch))))
+	mux.Handle("DELETE /dashboard/pilot/{patient_id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Delete))))
 
 	cidrNets, err := middleware.ParseCIDRList(cfg.Dashboard.AllowedCIDRs)
 	if err != nil || len(cidrNets) == 0 {
