@@ -64,6 +64,7 @@ type Snapshot struct {
 	mis     []repo.WaitlistMisRow
 	page    pageEnrichment
 	writes  []branchWrite
+	closes  []confirmations.MisClose
 }
 
 var snapStore = struct {
@@ -285,6 +286,11 @@ func (s *Services) readSnapshot(ctx context.Context, wl *confirmations.Repo) (*S
 			if live.BranchID != 0 && live.BranchID != row.BranchID {
 				snap.writes = append(snap.writes, branchWrite{ID: row.ID, Branch: live.BranchID})
 			}
+		} else if ok {
+			st.Live.PlanningID = live.PlanningID
+		}
+		if misCloseSignal(st, now) {
+			snap.closes = append(snap.closes, confirmations.MisClose{WaitlistID: row.ID, PlanningID: row.PlanningID})
 		}
 		snap.rows[rowKey{source: "max", id: row.ID}] = st
 	}
@@ -311,8 +317,54 @@ func registryAgrees(mis repo.WaitlistMisRow, live repo.WaitlistPlanningLive) boo
 	return live.PatientID == mis.PatientID && live.Cancelled == 0 && live.Status == 0 && live.IsWaitlist
 }
 
+func misCloseSignal(st RowState, now time.Time) bool {
+	if st.Kind == rowMissing {
+		return st.Live.PlanningID == 0
+	}
+	if st.Kind != rowFound {
+		return false
+	}
+	if st.Live.Cancelled != 0 || st.Live.Status != 0 {
+		return true
+	}
+	return planningOverdue(st.Live.DateStart, now)
+}
+
+func misAbsent(st *RowState, now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	if st.Kind == rowMissing {
+		return true
+	}
+	if st.Kind != rowFound {
+		return false
+	}
+	if st.Live.Cancelled != 0 || st.Live.Status != 0 {
+		return true
+	}
+	return planningOverdue(st.Live.DateStart, now)
+}
+
+func planningOverdue(dateStart string, now time.Time) bool {
+	raw := strings.TrimSpace(dateStart)
+	if raw == "" {
+		return false
+	}
+	loc := confirmations.MoscowLocation()
+	layout := "2006-01-02 15:04:05"
+	if strings.Contains(raw, "T") {
+		layout = "2006-01-02T15:04:05"
+	}
+	start, err := time.ParseInLocation(layout, raw, loc)
+	if err != nil {
+		return false
+	}
+	return start.Before(now.In(loc))
+}
+
 func (s *Services) persistBranches(ctx context.Context, wl *confirmations.Repo, snap *Snapshot) {
-	if snap == nil || wl == nil || len(snap.writes) == 0 {
+	if snap == nil || wl == nil || snap.down || (len(snap.writes) == 0 && len(snap.closes) == 0) {
 		return
 	}
 	beforePersistBranches()
@@ -320,10 +372,11 @@ func (s *Services) persistBranches(ctx context.Context, wl *confirmations.Repo, 
 	defer cancel()
 	var failedID int64
 	var failedBranch int
+	var closed []confirmations.MisClose
 	err := wl.WithImmediate(lockCtx, ctx, func(conn *sql.Conn) error {
 		afterBranchLock()
 		snapStore.mu.Lock()
-		ok := snapStore.cur == snap && snap.gen == snapStore.gen && snap.live(misNow())
+		ok := snapStore.cur == snap && snap.gen == snapStore.gen && !snap.down && snap.live(misNow())
 		snapStore.mu.Unlock()
 		if !ok {
 			return errSnapshotStale
@@ -339,12 +392,27 @@ func (s *Services) persistBranches(ctx context.Context, wl *confirmations.Repo, 
 				return err
 			}
 		}
+		done, err := confirmations.AutoCloseFromMIS(ctx, conn, snap.closes, misNow())
+		if err != nil {
+			return err
+		}
+		closed = done
 		return nil
 	})
-	if err == nil || errors.Is(err, errSnapshotStale) {
+	if errors.Is(err, errSnapshotStale) {
 		return
 	}
-	s.warn().Warn("waitlist branch reserve failed", "waitlist_id", failedID, "branch_id", failedBranch, "err", err)
+	if err != nil {
+		if failedBranch != 0 {
+			s.warn().Warn("waitlist branch reserve failed", "waitlist_id", failedID, "branch_id", failedBranch, "err", err)
+			return
+		}
+		s.warn().Warn("waitlist mis close failed", "err", err)
+		return
+	}
+	for _, c := range closed {
+		s.warn().Info("waitlist closed from mis", "waitlist_id", c.WaitlistID, "planning_id", c.PlanningID)
+	}
 }
 
 func (snap *Snapshot) lookup(source string, id int64) *RowState {
@@ -593,6 +661,9 @@ func (s *Services) maxItem(ctx context.Context, row confirmations.WaitlistRow, s
 	if !visible {
 		return confirmations.DashboardItem{}, false
 	}
+	if filter.OpenOnly && snap != nil && !snap.down && misAbsent(st, misNow()) {
+		return confirmations.DashboardItem{}, false
+	}
 	it := itemFromWaitlist(row)
 	if pii && st != nil && st.Kind == rowFound {
 		it.BranchID = st.Branch
@@ -651,6 +722,9 @@ func (s *Services) registryItems(ctx context.Context, filter confirmations.Waitl
 			version = w.Version
 		}
 		if !statusVisible(filter, status) || !sourceVisible(filter, "registry") {
+			continue
+		}
+		if planningOverdue(row.DateStart, misNow()) || planningOverdue(st.Live.DateStart, misNow()) {
 			continue
 		}
 		it := confirmations.DashboardItem{

@@ -21,7 +21,7 @@ func TestMovedAppointment_ListAndPatchUseCurrentBranch(t *testing.T) {
 	db := openWaitlistDB(t, "wl_move_branch")
 	if _, err := db.ExecContext(ctx, `
 INSERT INTO waitlist(planning_id,patient_id,appt_version,appt_start,reason,source,status,created_at,updated_at,created_at_msk,branch_id)
-VALUES(77,66,'v','2026-11-06 10:00:00','declined','max','new','2026-11-06T06:00:00Z','2026-11-06T06:00:00Z','2026-11-06 09:00:00',106)`); err != nil {
+VALUES(77,66,'v','2099-01-01 10:00:00','declined','max','new','2026-11-06T06:00:00Z','2026-11-06T06:00:00Z','2026-11-06 09:00:00',106)`); err != nil {
 		t.Fatal(err)
 	}
 	var id int64
@@ -39,7 +39,7 @@ VALUES(77,66,'v','2026-11-06 10:00:00','declined','max','new','2026-11-06T06:00:
 	}
 	loadPageEnrich = func(ctx context.Context, db *sql.DB, planningIDs, patientIDs, exams []int64, now time.Time, answered map[int64]string) (pageEnrichment, error) {
 		return pageEnrichment{live: map[int64]repo.WaitlistPlanningLive{
-			77: {PlanningID: 77, PatientID: 66, BranchID: 3, DateStart: "2026-11-06 10:00:00", PatientName: "Иванов"},
+			77: {PlanningID: 77, PatientID: 66, BranchID: 3, DateStart: "2099-01-01 10:00:00", PatientName: "Иванов"},
 		}}, nil
 	}
 	svc := &Services{SQLite: db, MSSQL: db}
@@ -130,9 +130,14 @@ func TestMaxPage_OneMedialogQueryPerTick(t *testing.T) {
 		if len(planningIDs) != 25 {
 			return pageEnrichment{}, fmt.Errorf("planning ids=%d", len(planningIDs))
 		}
-		return pageEnrichment{live: map[int64]repo.WaitlistPlanningLive{
-			planningIDs[0]: {PlanningID: planningIDs[0], PatientName: "Секрет"},
-		}}, nil
+		live := map[int64]repo.WaitlistPlanningLive{}
+		for _, id := range planningIDs {
+			live[id] = repo.WaitlistPlanningLive{PlanningID: id, PatientID: id + 100, BranchID: 106}
+		}
+		live[planningIDs[0]] = repo.WaitlistPlanningLive{
+			PlanningID: planningIDs[0], PatientID: planningIDs[0] + 100, BranchID: 106, PatientName: "Секрет",
+		}
+		return pageEnrichment{live: live}, nil
 	}
 	clock := newFakeClock(time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC))
 	setMisNow(t, clock.Now)
@@ -163,7 +168,7 @@ VALUES(?,?, 'v', '2026-11-06 10:00:00', 'declined', 'max', 'new', ?, ?, '2026-11
 	if !enrichHoldsName("Секрет") {
 		t.Fatal("enrichment cache missed the page")
 	}
-	clock.Advance(31 * time.Second)
+	clock.Advance(11 * time.Second)
 	sweepDashboardCaches(clock.Now())
 	if enrichHoldsName("Секрет") {
 		t.Fatal("expired enrichment still holds a name")

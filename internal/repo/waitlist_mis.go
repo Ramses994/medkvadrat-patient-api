@@ -73,6 +73,7 @@ LEFT JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
 WHERE ISNULL(p.CANCELLED, 0) = 0
   AND ISNULL(p.STATUS, 0) = 0
   AND p.PL_EXAM_ID IN (` + in.String() + `)
+  AND p.DATE_START >= CONVERT(datetime, @misNow, 126)
   AND p.DATE_START >= CONVERT(datetime, @misFrom, 126)
   AND p.DATE_START < CONVERT(datetime, @misTo, 126)
   AND ps.FM_INTORG_ID IN (106, 3, 496)
@@ -84,7 +85,11 @@ ORDER BY p.DATE_START, p.PLANNING_ID`
 func ListWaitlistMis(ctx context.Context, db *sql.DB, now time.Time, back, ahead int, examIDs []int64) ([]WaitlistMisRow, error) {
 	q, args := waitlistMisSQL(examIDs)
 	from, to := WaitlistMisWindow(now, back, ahead)
-	args = append(args, sql.Named("misFrom", from), sql.Named("misTo", to))
+	args = append(args,
+		sql.Named("misNow", waitlistNowBound(now)),
+		sql.Named("misFrom", from),
+		sql.Named("misTo", to),
+	)
 	rs, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("waitlist mis: %w", err)

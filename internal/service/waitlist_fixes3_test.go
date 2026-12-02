@@ -70,8 +70,15 @@ func TestBranchSync_MoveDeletedUnknownAndReadError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kept.Total != 1 || len(kept.Items) != 1 || kept.Items[0].BranchID != 106 {
-		t.Fatalf("deleted source %+v total=%d", kept.Items, kept.Total)
+	if kept.Total != 0 || kept.OpenTotal != 0 || len(kept.Items) != 0 {
+		t.Fatalf("deleted source %+v total=%d open=%d", kept.Items, kept.Total, kept.OpenTotal)
+	}
+	var deletedStatus string
+	if err := deleted.QueryRowContext(ctx, `SELECT status FROM waitlist WHERE planning_id = 81`).Scan(&deletedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if deletedStatus != confirmations.WaitlistStatusClosed {
+		t.Fatalf("deleted status=%s", deletedStatus)
 	}
 
 	resetEnrichCache()
@@ -228,7 +235,7 @@ func TestRegistryReadError_OmitsRowsAndExpiredNames(t *testing.T) {
 		t.Fatalf("total=%d cached=%v", first.Total, misCacheHoldsName("СекретРеестра"))
 	}
 	fail.Store(true)
-	clock.Advance(31 * time.Second)
+	clock.Advance(11 * time.Second)
 	second, err := svc.DashboardWaitlist(ctx, confirmations.WaitlistListFilter{OpenOnly: true, Page: 1, PerPage: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -277,7 +284,7 @@ func TestEnrichCache_MissingOriginalOneReadThenGone(t *testing.T) {
 	if calls.Load() != 1 || enrichCacheLen() != 1 {
 		t.Fatalf("calls=%d keys=%d", calls.Load(), enrichCacheLen())
 	}
-	clock.Advance(31 * time.Second)
+	clock.Advance(11 * time.Second)
 	sweepDashboardCaches(clock.Now())
 	if enrichCacheLen() != 0 {
 		t.Fatal("expired enrichment key remains")

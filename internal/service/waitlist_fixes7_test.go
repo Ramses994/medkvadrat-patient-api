@@ -34,7 +34,7 @@ func TestSnapshot_SQLiteWaitExpiresBeforeServe(t *testing.T) {
 			50: {PlanningID: 50, PatientID: 1, BranchID: 106, PatientName: "Реестр", Phone: phone, IsWaitlist: true},
 		}}, nil
 	}
-	duringLastDashboardRead = func() { clock.Advance(31 * time.Second) }
+	duringLastDashboardRead = func() { clock.Advance(11 * time.Second) }
 	db := openWaitlistDB(t, "wl_sqlite_wait")
 	svc := &Services{SQLite: db, MSSQL: db}
 	page, err := svc.DashboardWaitlist(context.Background(), confirmations.WaitlistListFilter{Source: "registry", OpenOnly: true, Page: 1, PerPage: 50})
@@ -76,7 +76,7 @@ func TestSnapshot_RegistryLockAfterTTLDoesNotWrite(t *testing.T) {
 	if _, err := svc.DashboardWaitlist(ctx, confirmations.WaitlistListFilter{Source: "registry", OpenOnly: true, Page: 1, PerPage: 10}); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(29 * time.Second)
+	clock.Advance(9 * time.Second)
 	afterWriteLock = func() { clock.Advance(2 * time.Second) }
 	_, err := svc.PatchRegistryWaitlist(ctx, 50, 1, "call_back", "", "admin")
 	if !errors.Is(err, confirmations.ErrWaitlistNotFound) {
@@ -120,7 +120,7 @@ func TestSnapshot_ExpiredMaxPatchKeepsSavedBranchWithoutPhone(t *testing.T) {
 	if _, err := svc.DashboardWaitlist(kash, confirmations.WaitlistListFilter{Source: "max", OpenOnly: true, Page: 1, PerPage: 10}); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(29 * time.Second)
+	clock.Advance(9 * time.Second)
 	afterWriteLock = func() { clock.Advance(2 * time.Second) }
 	item, err := svc.PatchWaitlist(kash, id, 1, "call_back", "", "kash")
 	if err != nil {
@@ -167,7 +167,7 @@ func TestSnapshot_LockWaitOutlivesSnapshot(t *testing.T) {
 	if _, err := svc.DashboardWaitlist(ctx, confirmations.WaitlistListFilter{Source: "max", OpenOnly: true, Page: 1, PerPage: 10}); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(29500 * time.Millisecond)
+	clock.Advance(9500 * time.Millisecond)
 	hold, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestSnapshot_BranchLockAfterTTLWritesNothing(t *testing.T) {
 			78: {PlanningID: 78, PatientID: 78, BranchID: 496, PatientName: "Второй", Phone: "79990000002"},
 		}}, nil
 	}
-	afterBranchLock = func() { clock.Advance(31 * time.Second) }
+	afterBranchLock = func() { clock.Advance(11 * time.Second) }
 	db := openWaitlistDB(t, "wl_branch_lock")
 	insertOpen(t, db, 77, 106, "new")
 	insertOpen(t, db, 78, 106, "new")

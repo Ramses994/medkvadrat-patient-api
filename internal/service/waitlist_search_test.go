@@ -25,6 +25,7 @@ func TestWaitlistSearch_HidesOtherBranchesAndMatchesPhone(t *testing.T) {
 		return pageEnrichment{live: map[int64]repo.WaitlistPlanningLive{
 			77:  {PlanningID: 77, PatientID: 77, BranchID: 106, PatientName: "Ёлкин Иван", Phone: "79265906994"},
 			88:  {PlanningID: 88, PatientID: 88, BranchID: 3, PatientName: "Кузнецов", Phone: "79990000088"},
+			99:  {PlanningID: 99, PatientID: 99, BranchID: 106},
 			100: {PlanningID: 100, PatientID: 100, BranchID: 496, PatientName: "Петров", Phone: "79990000100"},
 		}}, nil
 	}

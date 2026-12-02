@@ -44,7 +44,7 @@ type waitTagged struct {
 
 // dashboardCacheTTL is the maximum age of one dashboard snapshot.
 // Access, personal data and counters share it. See docs/lk/dashboard-snapshot.md.
-const dashboardCacheTTL = 30 * time.Second
+const dashboardCacheTTL = 10 * time.Second
 
 var loadPageEnrich = func(ctx context.Context, db *sql.DB, planningIDs, patientIDs, exams []int64, now time.Time, answered map[int64]string) (pageEnrichment, error) {
 	live, futures, err := repo.WaitlistPageEnrich(ctx, db, planningIDs, patientIDs, exams, now, answered)

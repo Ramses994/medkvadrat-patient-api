@@ -29,7 +29,7 @@ func TestSnapshot_MoveBothSources(t *testing.T) {
 	}
 	loadPageEnrich = func(ctx context.Context, db *sql.DB, planningIDs, patientIDs, exams []int64, now time.Time, answered map[int64]string) (pageEnrichment, error) {
 		live := map[int64]repo.WaitlistPlanningLive{
-			77:  {PlanningID: 77, PatientID: 77, BranchID: 3, PatientName: "Макс", Phone: "79990000001", DateStart: "2026-11-06 10:00:00"},
+			77:  {PlanningID: 77, PatientID: 77, BranchID: 3, PatientName: "Макс", Phone: "79990000001", DateStart: "2099-01-01 10:00:00"},
 			880: {PlanningID: 880, PatientID: 5, BranchID: 3, PatientName: "Реестр", Phone: "79990000002", IsWaitlist: true},
 		}
 		return pageEnrichment{live: live, byOrigin: map[int64]repo.WaitlistFutureVisit{}}, nil
@@ -99,7 +99,7 @@ func TestSnapshot_ReadFailureAfterTTL(t *testing.T) {
 			return pageEnrichment{}, errors.New("medialog down")
 		}
 		return pageEnrichment{live: map[int64]repo.WaitlistPlanningLive{
-			4:   {PlanningID: 4, PatientID: 4, BranchID: 106, PatientName: "СекретМакс", Phone: "79990001122", DateStart: "2026-11-06 10:00:00"},
+			4:   {PlanningID: 4, PatientID: 4, BranchID: 106, PatientName: "СекретМакс", Phone: "79990001122", DateStart: "2026-11-06 16:00:00"},
 			880: {PlanningID: 880, PatientID: 5, BranchID: 106, PatientName: "СекретРеестра", Phone: "79991112233", IsWaitlist: true},
 		}}, nil
 	}
@@ -117,7 +117,7 @@ func TestSnapshot_ReadFailureAfterTTL(t *testing.T) {
 		t.Fatalf("first %+v total=%d", first.Items, first.Total)
 	}
 	fail = true
-	clock.Advance(31 * time.Second)
+	clock.Advance(11 * time.Second)
 	second, err := svc.DashboardWaitlist(kash, filter)
 	if err != nil {
 		t.Fatal(err)
@@ -196,8 +196,22 @@ func TestSnapshot_MissingOriginal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].Source != "max" || page.Items[0].PatientPhone != "" || page.Items[0].MedialogState != "запись не найдена в Медиалоге" || page.Items[0].Enriched {
-		t.Fatalf("%+v total=%d", page.Items, page.Total)
+	if page.Total != 0 || page.OpenTotal != 0 || len(page.Items) != 0 {
+		t.Fatalf("deleted open row %+v total=%d", page.Items, page.Total)
+	}
+	var status string
+	if err := db.QueryRowContext(context.Background(), `SELECT status FROM waitlist WHERE planning_id = 15`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != confirmations.WaitlistStatusClosed {
+		t.Fatalf("status=%s", status)
+	}
+	hist, err := svc.DashboardWaitlist(context.Background(), confirmations.WaitlistListFilter{Source: "max", Page: 1, PerPage: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist.Items) != 1 || hist.Items[0].Status != confirmations.WaitlistStatusClosed || hist.Items[0].MedialogState != "запись не найдена в Медиалоге" || hist.Items[0].PatientPhone != "" {
+		t.Fatalf("history %+v", hist.Items)
 	}
 }
 
@@ -224,8 +238,8 @@ func TestSnapshot_FuturesByOrigin(t *testing.T) {
 		}
 		return pageEnrichment{
 			live: map[int64]repo.WaitlistPlanningLive{
-				10: {PlanningID: 10, PatientID: 1, BranchID: 106, PatientName: "Один", DateStart: "2026-11-06 10:00:00"},
-				11: {PlanningID: 11, PatientID: 1, BranchID: 106, PatientName: "Один", DateStart: "2026-11-06 10:00:00"},
+				10: {PlanningID: 10, PatientID: 1, BranchID: 106, PatientName: "Один", DateStart: "2099-01-01 10:00:00"},
+				11: {PlanningID: 11, PatientID: 1, BranchID: 106, PatientName: "Один", DateStart: "2099-01-01 10:00:00"},
 			},
 			byOrigin: futuresByOrigin(futures),
 		}, nil
