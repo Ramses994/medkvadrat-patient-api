@@ -112,7 +112,7 @@ func TestSnapshot_WriteFailureDoesNotRestoreOldBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	phone = "79991110000"
-	clock.Advance(31 * time.Second)
+	clock.Advance(11 * time.Second)
 	hidden, err := svc.DashboardWaitlist(kash, confirmations.WaitlistListFilter{BranchIDs: []int{106}, OpenOnly: true, Page: 1, PerPage: 50, Source: "max"})
 	if err != nil {
 		t.Fatal(err)

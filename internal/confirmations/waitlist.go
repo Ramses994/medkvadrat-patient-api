@@ -80,18 +80,18 @@ type DashboardPage struct {
 // A MAX row keeps ids, status, branch and time. The patient name and phone
 // come from the Medialog snapshot, not from this table.
 type WaitlistRow struct {
-	ID           int64
-	PlanningID   int64
-	PatientID    int64
-	ApptVersion  string
-	ApptStart    string
-	Reason       string
-	Source       string
-	Status       string
-	Outcome      string
-	CreatedAt    string
-	UpdatedAt    string
-	CreatedAtMSK string
+	ID            int64
+	PlanningID    int64
+	PatientID     int64
+	ApptVersion   string
+	ApptStart     string
+	Reason        string
+	Source        string
+	Status        string
+	Outcome       string
+	CreatedAt     string
+	UpdatedAt     string
+	CreatedAtMSK  string
 	BranchID      int
 	UpdatedBy     string
 	StaffID       int64
@@ -564,4 +564,39 @@ FROM waitlist WHERE id = ?`, id).Scan(
 		return WaitlistRow{}, ErrWaitlistNotFound
 	}
 	return row, err
+}
+
+// MisClose is one open MAX row whose Medialog planning is gone, cancelled, or overdue.
+type MisClose struct {
+	WaitlistID int64
+	PlanningID int64
+}
+
+// AutoCloseFromMIS marks new/contacted rows closed. It does not delete them and
+// does not write an outcome. Caller must already hold the snapshot write guard.
+func AutoCloseFromMIS(ctx context.Context, conn *sql.Conn, rows []MisClose, now time.Time) ([]MisClose, error) {
+	if conn == nil || len(rows) == 0 {
+		return nil, nil
+	}
+	updated := FormatWaitlistUTC(now)
+	closed := make([]MisClose, 0, len(rows))
+	for _, row := range rows {
+		if row.WaitlistID <= 0 {
+			continue
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE waitlist SET status = ?, updated_at = ?, version = version + 1
+WHERE id = ? AND status IN ('new','contacted')`, WaitlistStatusClosed, updated, row.WaitlistID)
+		if err != nil {
+			return nil, fmt.Errorf("waitlist mis close waitlist_id=%d planning_id=%d: %w", row.WaitlistID, row.PlanningID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("waitlist mis close waitlist_id=%d planning_id=%d: %w", row.WaitlistID, row.PlanningID, err)
+		}
+		if n > 0 {
+			closed = append(closed, row)
+		}
+	}
+	return closed, nil
 }

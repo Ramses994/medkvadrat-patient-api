@@ -98,8 +98,15 @@ func TestSnapshot_MaxPatientMismatchKeepsSavedBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].PatientName != "" || page.Items[0].PatientPhone != "" || page.Items[0].Enriched || page.Items[0].MedialogState != "запись не найдена в Медиалоге" {
-		t.Fatalf("%+v", page.Items)
+	if page.Total != 0 || page.OpenTotal != 0 || len(page.Items) != 0 {
+		t.Fatalf("open mismatch %+v total=%d", page.Items, page.Total)
+	}
+	hist, err := svc.DashboardWaitlist(ctx, confirmations.WaitlistListFilter{BranchIDs: []int{106}, Page: 1, PerPage: 50, Source: "max"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist.Items) != 1 || hist.Items[0].PatientName != "" || hist.Items[0].PatientPhone != "" || hist.Items[0].Enriched || hist.Items[0].MedialogState != "запись не найдена в Медиалоге" || hist.Items[0].Status != confirmations.WaitlistStatusNew {
+		t.Fatalf("%+v", hist.Items)
 	}
 	var branch int
 	if err := db.QueryRowContext(context.Background(), `SELECT branch_id FROM waitlist`).Scan(&branch); err != nil {
@@ -127,7 +134,7 @@ func TestSnapshot_ExpiredBeforeServeDropsPhone(t *testing.T) {
 			77: {PlanningID: 77, PatientID: 77, BranchID: 106, PatientName: "Макс", Phone: "79990000001"},
 		}}, nil
 	}
-	beforeDashboardServe = func() { clock.Advance(30100 * time.Millisecond) }
+	beforeDashboardServe = func() { clock.Advance(10100 * time.Millisecond) }
 	db := openWaitlistDB(t, "wl_expire_serve")
 	insertOpen(t, db, 77, 106, "new")
 	svc := &Services{SQLite: db, MSSQL: db}
@@ -159,7 +166,7 @@ func TestSnapshot_ExpiredRegistryPatchDoesNotWrite(t *testing.T) {
 			50: {PlanningID: 50, PatientID: 1, BranchID: 106, PatientName: "Реестр", Phone: "79990000050", IsWaitlist: true},
 		}}, nil
 	}
-	afterWriteLock = func() { clock.Advance(31 * time.Second) }
+	afterWriteLock = func() { clock.Advance(11 * time.Second) }
 	db := openWaitlistDB(t, "wl_expire_patch")
 	svc := &Services{SQLite: db, MSSQL: db}
 	_, err := svc.PatchRegistryWaitlist(context.Background(), 50, 1, "call_back", "", "admin")
@@ -192,7 +199,7 @@ func TestSnapshot_SweepBeforePersistDoesNotWriteBranch(t *testing.T) {
 			77: {PlanningID: 77, PatientID: 77, BranchID: 3, PatientName: "Макс", Phone: "79990000001"},
 		}}, nil
 	}
-	beforePersistBranches = func() { sweepDashboardCaches(clock.Now().Add(31 * time.Second)) }
+	beforePersistBranches = func() { sweepDashboardCaches(clock.Now().Add(11 * time.Second)) }
 	db := openWaitlistDB(t, "wl_sweep_persist")
 	insertOpen(t, db, 77, 106, "new")
 	svc := &Services{SQLite: db, MSSQL: db}
