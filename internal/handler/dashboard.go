@@ -2,12 +2,17 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/confirmations"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/response"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/staff"
@@ -17,6 +22,7 @@ const dashboardDateLayout = "2006-01-02"
 
 type DashboardService interface {
 	DashboardSchedule(ctx context.Context, date time.Time) (repo.DashboardSchedule, error)
+	ApplyScheduleCallMark(ctx context.Context, planningID int64, version int, mark, noteCode, updatedBy string) (confirmations.ScheduleCallMark, error)
 }
 
 type DashboardHandler struct {
@@ -25,16 +31,41 @@ type DashboardHandler struct {
 	Now    func() time.Time
 }
 
+type dashboardOtherAppointmentDTO struct {
+	PlanningID int64  `json:"planning_id"`
+	Time       string `json:"time"`
+	DoctorName string `json:"doctor_name"`
+	BranchID   int    `json:"branch_id"`
+}
+
+type dashboardCallMarkDTO struct {
+	Mark      string `json:"mark"`
+	NoteCode  string `json:"note_code"`
+	Version   int    `json:"version"`
+	UpdatedBy string `json:"updated_by"`
+	UpdatedAt string `json:"updated_at"`
+}
+
 type dashboardAppointmentDTO struct {
-	PlanningID       int64   `json:"planning_id"`
-	Time             string  `json:"time"`
-	PatientName      string  `json:"patient_name"`
-	DoctorName       string  `json:"doctor_name"`
-	Status           int     `json:"status"`
-	Confirmation     *string `json:"confirmation"`
-	ConfirmationHint string  `json:"confirmation_hint,omitempty"`
-	IsWaitlist       bool    `json:"is_waitlist"`
-	OnWaitlist       bool    `json:"on_waitlist,omitempty"`
+	PlanningID        int64                          `json:"planning_id"`
+	Time              string                         `json:"time"`
+	PatientName       string                         `json:"patient_name"`
+	PatientID         int64                          `json:"patient_id"`
+	PatientPhone      string                         `json:"patient_phone"`
+	DoctorName        string                         `json:"doctor_name"`
+	Status            int                            `json:"status"`
+	Confirmation      *string                        `json:"confirmation"`
+	ConfirmationHint  string                         `json:"confirmation_hint,omitempty"`
+	IsWaitlist        bool                           `json:"is_waitlist"`
+	OnWaitlist        bool                           `json:"on_waitlist,omitempty"`
+	OtherAppointments []dashboardOtherAppointmentDTO `json:"other_appointments"`
+	CallMark          *dashboardCallMarkDTO          `json:"call_mark"`
+}
+
+type callMarkPatchRequest struct {
+	Version  int    `json:"version"`
+	Mark     string `json:"mark"`
+	NoteCode string `json:"note_code"`
 }
 
 type dashboardBranchDTO struct {
@@ -98,17 +129,7 @@ func (h DashboardHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		}
 		appts := make([]dashboardAppointmentDTO, 0, len(b.Appointments))
 		for _, a := range b.Appointments {
-			appts = append(appts, dashboardAppointmentDTO{
-				PlanningID:       a.PlanningID,
-				Time:             a.Time,
-				PatientName:      a.PatientName,
-				DoctorName:       displayDoctorName(a.DoctorName),
-				Status:           a.Status,
-				Confirmation:     a.Confirmation,
-				ConfirmationHint: a.ConfirmationHint,
-				IsWaitlist:       a.IsWaitlist,
-				OnWaitlist:       a.OnWaitlist,
-			})
+			appts = append(appts, appointmentDTO(a))
 		}
 		branches = append(branches, dashboardBranchDTO{
 			BranchID:     b.BranchID,
@@ -123,6 +144,106 @@ func (h DashboardHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		Date:     sched.Date,
 		Branches: branches,
 	})
+}
+
+func appointmentDTO(a repo.DashboardAppointment) dashboardAppointmentDTO {
+	others := make([]dashboardOtherAppointmentDTO, 0, len(a.OtherAppointments))
+	for _, o := range a.OtherAppointments {
+		others = append(others, dashboardOtherAppointmentDTO{
+			PlanningID: o.PlanningID,
+			Time:       o.Time,
+			DoctorName: displayDoctorName(o.DoctorName),
+			BranchID:   o.BranchID,
+		})
+	}
+	dto := dashboardAppointmentDTO{
+		PlanningID:        a.PlanningID,
+		Time:              a.Time,
+		PatientName:       a.PatientName,
+		PatientID:         a.PatientID,
+		PatientPhone:      a.PatientPhone,
+		DoctorName:        displayDoctorName(a.DoctorName),
+		Status:            a.Status,
+		Confirmation:      a.Confirmation,
+		ConfirmationHint:  a.ConfirmationHint,
+		IsWaitlist:        a.IsWaitlist,
+		OnWaitlist:        a.OnWaitlist,
+		OtherAppointments: others,
+	}
+	if a.CallMark != nil {
+		dto.CallMark = &dashboardCallMarkDTO{
+			Mark:      a.CallMark.Mark,
+			NoteCode:  a.CallMark.NoteCode,
+			Version:   a.CallMark.Version,
+			UpdatedBy: a.CallMark.UpdatedBy,
+			UpdatedAt: a.CallMark.UpdatedAt,
+		}
+	}
+	return dto
+}
+
+func callMarkBody(mark confirmations.ScheduleCallMark) dashboardCallMarkDTO {
+	return dashboardCallMarkDTO{
+		Mark:      mark.Mark,
+		NoteCode:  mark.NoteCode,
+		Version:   mark.Version,
+		UpdatedBy: mark.AuthorDisplay(),
+		UpdatedAt: mark.UpdatedAt,
+	}
+}
+
+func (h DashboardHandler) CallMark(w http.ResponseWriter, r *http.Request) {
+	planningID, err := strconv.ParseInt(r.PathValue("planning_id"), 10, 64)
+	if err != nil || planningID <= 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "planning_id: положительное целое")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "Некорректное тело запроса")
+		return
+	}
+	var req callMarkPatchRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "Некорректный JSON")
+		return
+	}
+	if req.Version < 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "version: неотрицательное число")
+		return
+	}
+	staffID := int64(0)
+	if p, ok := staff.PrincipalFrom(r.Context()); ok {
+		staffID = p.ID
+	}
+	mark, err := h.Svc.ApplyScheduleCallMark(r.Context(), planningID, req.Version, req.Mark, req.NoteCode, middleware.StaffUpdatedBy(r))
+	if err != nil {
+		h.writeCallMarkErr(w, err, planningID, staffID, mark)
+		return
+	}
+	if h.Logger != nil {
+		h.Logger.Info("schedule call mark saved", "planning_id", planningID, "staff_id", staffID)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	response.OK(w, callMarkBody(mark))
+}
+
+func (h DashboardHandler) writeCallMarkErr(w http.ResponseWriter, err error, planningID, staffID int64, mark confirmations.ScheduleCallMark) {
+	switch {
+	case errors.Is(err, confirmations.ErrAppointmentNotFound):
+		response.Error(w, http.StatusNotFound, "NOT_FOUND", "Запись не найдена")
+	case errors.Is(err, confirmations.ErrCallMarkChanged):
+		response.ErrorWithData(w, http.StatusConflict, "CALL_MARK_CHANGED", "Отметку уже изменил другой сотрудник", callMarkBody(mark))
+	case errors.Is(err, confirmations.ErrUnknownCallMark):
+		response.Error(w, http.StatusUnprocessableEntity, "VALIDATION", "Недопустимая отметка звонка")
+	case errors.Is(err, staff.ErrBranchForbidden):
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", "Нет доступа к этому филиалу")
+	default:
+		if h.Logger != nil {
+			h.Logger.Error("schedule call mark failed", "err", err, "planning_id", planningID, "staff_id", staffID)
+		}
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
 }
 
 func scheduleBranchVisible(r *http.Request, branch int) bool {

@@ -134,8 +134,15 @@
   .pill.reschedule{background:var(--move-bg);color:var(--move)}
   .pill.pending{background:var(--wait-bg);color:var(--wait)}
   .pill.waitlist{background:var(--wait-bg);color:var(--wait)}
+  .pill.callmark{background:#F4F0FA;color:#5B3A8C;border:1px dashed #5B3A8C;border-radius:4px}
   .row.waitlist{border-left-style:dashed}
   .via{font-size:10px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
+  .phone{display:block;margin-top:2px;font-size:12px;color:var(--brand);text-decoration:none}
+  .phone:hover{text-decoration:underline}
+  .others{margin-top:2px;font-size:11px;color:var(--muted);line-height:1.3}
+  .callmark-select{font:inherit;font-size:11px;max-width:148px;padding:1px 4px;border:1px solid var(--line);border-radius:4px;background:#fff;color:var(--ink)}
+  .schedule-filters{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:8px 18px;background:var(--surface);border-bottom:1px solid var(--line-soft);font-size:13px}
+  .schedule-filters select{font:inherit;padding:4px 8px;color:var(--ink);background:#fff}
 
   /* ---------- линия «сейчас» ---------- */
   .now{display:flex;align-items:center;gap:8px;margin:10px 2px 12px}
@@ -251,7 +258,19 @@
   <button class="tab" id="tabStaff" type="button" hidden>Сотрудники</button>
   <button class="tab" id="tabPilot" type="button" hidden>Пилот</button>
 </div>
-<p class="note" id="noteSchedule">Отметки ответов пациентов из MAX. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
+<p class="note" id="noteSchedule">Ответ из MAX и отметка регистратуры — разные вещи. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
+<div class="schedule-filters" id="scheduleFilters">
+  <label>Врач
+    <select id="doctorFilter"><option value="">все</option></select>
+  </label>
+  <label>Порядок
+    <select id="scheduleSort">
+      <option value="time">по времени</option>
+      <option value="confirmed">сначала придут</option>
+      <option value="unconfirmed">сначала без подтверждения</option>
+    </select>
+  </label>
+</div>
 <p class="note" id="noteWaitlist" hidden>Отметки ответов пациентов из MAX. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
 <p class="note" id="notePilot" hidden>Участники бота MAX: привязка и напоминания. Доступ в личный кабинет настраивается отдельно (AUTH_PILOT_WHITELIST).</p>
 
@@ -417,6 +436,8 @@ let programmaticScroll = false;
 let userScrolled = new Set();
 let followedDay = '';
 let scheduleKey = '';
+let scheduleData = null;
+const callMarkPending = new Map();
 let waitlistKey = '';
 const wlWork = new Map();
 const wlDenied = new Map();
@@ -492,8 +513,10 @@ function denialCode(body) {
 function singleRowRefusal(url, opts, status, code) {
   const method = ((opts && opts.method) || 'GET').toUpperCase();
   if (method !== 'PATCH' || status !== 403) return false;
-  if (!String(url).includes('/dashboard/waitlist/')) return false;
-  return code === 'WAITLIST_MOVED' || code === 'FORBIDDEN';
+  const path = String(url);
+  if (path.includes('/dashboard/waitlist/')) return code === 'WAITLIST_MOVED' || code === 'FORBIDDEN';
+  if (path.includes('/dashboard/schedule/') && path.includes('/call-mark')) return code === 'FORBIDDEN';
+  return false;
 }
 
 function purgeScreen() {
@@ -611,6 +634,9 @@ async function loadSchedule() {
 
 function paintSchedule(data, epoch) {
   if (epoch !== viewEpoch) return;
+  keepNewerCallMarks(data);
+  scheduleData = data;
+  syncDoctorFilter(data.branches || []);
   const branches = data.branches || [];
   board.style.setProperty('--cols', String(Math.min(Math.max(branches.length, 1), 3)));
   const date = data.date || $('date').value;
@@ -663,7 +689,8 @@ function buildColumn(branch) {
 function syncColumn(branch, isToday, nowMin, auto) {
   const col = board.querySelector(`.col[data-branch="${branch.branch_id}"]`);
   if (!col) return;
-  const items = branch.appointments || [];
+  const all = branch.appointments || [];
+  const items = viewAppointments(all);
   const counts = {confirmed:0, declined:0, reschedule:0, pending:0};
   items.forEach(a => {
     if (a.is_waitlist) return;
@@ -687,7 +714,14 @@ function syncColumn(branch, isToday, nowMin, auto) {
   const keepScroll = list.scrollTop;
   if (!items.length) {
     list.querySelectorAll('.row,.now').forEach(n => n.remove());
-    if (!list.querySelector('.empty')) list.appendChild(el('div', 'empty', 'На этот день записей нет.'));
+    const emptyText = all.length ? 'Нет записей к выбранному врачу.' : 'На этот день записей нет.';
+    let empty = list.querySelector('.empty');
+    if (!empty) {
+      empty = el('div', 'empty', emptyText);
+      list.appendChild(empty);
+    } else if (empty.textContent !== emptyText) {
+      empty.textContent = emptyText;
+    }
   } else {
     const empty = list.querySelector('.empty');
     if (empty) empty.remove();
@@ -695,9 +729,10 @@ function syncColumn(branch, isToday, nowMin, auto) {
       let row = list.querySelector(`.row[data-id="${a.planning_id}"]`);
       const fp = apptFp(a);
       if (!row) {
-        row = renderRow(a);
+        row = renderRow(a, branch.branch_id);
         list.appendChild(row);
-      } else if (row.dataset.fp !== fp) {
+      } else if (row.dataset.fp !== fp && !rowHeld(row, a.planning_id)) {
+        row.dataset.branch = String(branch.branch_id);
         paintRow(row, a);
       }
       const past = isToday && toMinutes(a.time) <= nowMin;
@@ -718,7 +753,7 @@ function syncColumn(branch, isToday, nowMin, auto) {
     });
     if (savedNow) list.appendChild(savedNow);
   }
-  placeNow(list, isToday && items.length > 0, nowMin);
+  placeNow(list, isToday && items.length > 0 && scheduleSortMode() === 'time', nowMin);
   ensureScheduleEnd(list, $('date').value);
   if (auto && !userScrolled.has(String(branch.branch_id))) autoScroll(list, isToday);
   else if (same) {
@@ -728,17 +763,117 @@ function syncColumn(branch, isToday, nowMin, auto) {
   } else restoreAnchor(list, anchor);
 }
 
-function renderRow(a) {
+function renderRow(a, branchID) {
   const row = el('article', 'row');
   row.dataset.id = String(a.planning_id);
+  row.dataset.branch = String(branchID || '');
   row.appendChild(el('div', 'time'));
   const who = el('div', 'who');
   who.appendChild(el('div', 'patient'));
+  const phone = el('a', 'phone');
+  phone.hidden = true;
+  who.appendChild(phone);
+  const others = el('div', 'others');
+  others.hidden = true;
+  who.appendChild(others);
   who.appendChild(el('div', 'doctor'));
   who.appendChild(el('div', 'tagline'));
   row.appendChild(who);
   paintRow(row, a);
   return row;
+}
+
+function scheduleSortMode() {
+  const sel = $('scheduleSort');
+  return sel ? sel.value : 'time';
+}
+
+function confirmRank(a, mode) {
+  const confirmed = (a.confirmation || 'pending') === 'confirmed';
+  if (mode === 'confirmed') return confirmed ? 0 : 1;
+  if (mode === 'unconfirmed') return confirmed ? 1 : 0;
+  return 0;
+}
+
+function viewAppointments(items) {
+  const mode = scheduleSortMode();
+  const doctor = $('doctorFilter') ? $('doctorFilter').value : '';
+  const list = (items || []).filter(a => !doctor || (a.doctor_name || '') === doctor);
+  list.sort((a, b) => {
+    const rank = confirmRank(a, mode) - confirmRank(b, mode);
+    if (rank) return rank;
+    const dt = toMinutes(a.time) - toMinutes(b.time);
+    if (dt) return dt;
+    return (a.planning_id || 0) - (b.planning_id || 0);
+  });
+  return list;
+}
+
+function syncDoctorFilter(branches) {
+  const sel = $('doctorFilter');
+  if (!sel || document.activeElement === sel) return;
+  const prev = sel.value;
+  const names = [];
+  const seen = new Set();
+  (branches || []).forEach(b => (b.appointments || []).forEach(a => {
+    const name = a.doctor_name || '';
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    names.push(name);
+  }));
+  names.sort((a, b) => a.localeCompare(b, 'ru'));
+  sel.replaceChildren();
+  const all = document.createElement('option');
+  all.value = '';
+  all.textContent = 'все';
+  sel.appendChild(all);
+  names.forEach(name => {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  });
+  sel.value = names.includes(prev) ? prev : '';
+}
+
+function keepNewerCallMarks(data) {
+  const prev = new Map();
+  ((scheduleData && scheduleData.branches) || []).forEach(b => (b.appointments || []).forEach(a => {
+    if (a.call_mark && a.call_mark.version) prev.set(a.planning_id, a.call_mark);
+  }));
+  (data.branches || []).forEach(b => (b.appointments || []).forEach(a => {
+    const old = prev.get(a.planning_id);
+    const neu = a.call_mark;
+    if (old && (!neu || (old.version || 0) > (neu.version || 0))) a.call_mark = old;
+  }));
+}
+
+function phoneHref(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  return 'tel:+' + digits;
+}
+
+const BRANCH_SHORT = {106: 'Каширка', 3: 'Куркино', 496: 'Куркино 2'};
+const CALL_LABEL = {reached: 'дозвонились', no_answer: 'нет ответа', callback: 'перезвонить'};
+
+function otherLine(a, homeBranch) {
+  const list = a.other_appointments || [];
+  if (!list.length) return '';
+  const parts = list.map(o => {
+    let bit = [o.time, o.doctor_name].filter(Boolean).join(' ');
+    if (o.branch_id && String(o.branch_id) !== String(homeBranch) && BRANCH_SHORT[o.branch_id]) {
+      bit += ' (' + BRANCH_SHORT[o.branch_id] + ')';
+    }
+    return bit;
+  }).filter(Boolean);
+  return parts.length ? 'ещё: ' + parts.join(', ') : '';
+}
+
+function rowHeld(row, planningID) {
+  if (callMarkPending.has(planningID)) return true;
+  const active = document.activeElement;
+  return !!(active && row.contains(active));
 }
 
 function paintRow(row, a) {
@@ -752,6 +887,16 @@ function paintRow(row, a) {
   row.dataset.fp = apptFp(a);
   row.querySelector('.time').textContent = a.time || '--:--';
   row.querySelector('.patient').textContent = a.patient_name || 'Без имени';
+  const phone = row.querySelector('.phone');
+  const href = phoneHref(a.patient_phone);
+  phone.textContent = a.patient_phone || '';
+  phone.hidden = !href;
+  if (href) phone.href = href;
+  else phone.removeAttribute('href');
+  const others = row.querySelector('.others');
+  const extra = otherLine(a, row.dataset.branch || '');
+  others.textContent = extra;
+  others.hidden = !extra;
   const doctor = row.querySelector('.doctor');
   doctor.textContent = a.doctor_name || '';
   doctor.hidden = !a.doctor_name;
@@ -765,16 +910,104 @@ function paintRow(row, a) {
     tags.appendChild(el('span', `pill ${state}`, LABEL[state]));
     if (state !== 'pending') tags.appendChild(el('span', 'via', 'ответ из MAX'));
   }
+  const call = a.call_mark;
+  if (call && call.mark && CALL_LABEL[call.mark]) {
+    tags.appendChild(el('span', 'pill callmark', CALL_LABEL[call.mark]));
+    tags.appendChild(el('span', 'via', 'регистратура'));
+  }
+  tags.appendChild(callMarkSelect(a));
   if (a.on_waitlist && (state === 'declined' || state === 'reschedule')) {
     tags.appendChild(el('span', 'pill waitlist', 'в листе ожидания'));
   }
 }
 
+function callMarkSelect(a) {
+  const sel = document.createElement('select');
+  sel.className = 'callmark-select';
+  sel.setAttribute('aria-label', 'Отметка звонка регистратуры');
+  [['', 'звонок'], ['reached', 'дозвонились'], ['no_answer', 'нет ответа'], ['callback', 'перезвонить']].forEach(([value, label]) => {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = label;
+    sel.appendChild(opt);
+  });
+  const pending = callMarkPending.get(a.planning_id);
+  sel.value = pending ? pending.mark : ((a.call_mark && a.call_mark.mark) || '');
+  sel.addEventListener('change', () => saveCallMark(a.planning_id, sel));
+  return sel;
+}
+
+async function saveCallMark(planningID, sel) {
+  const appt = findScheduleAppt(planningID);
+  const prev = (appt && appt.call_mark && appt.call_mark.mark) || '';
+  const mark = sel.value;
+  const version = (appt && appt.call_mark && appt.call_mark.version) || 0;
+  const note = (appt && appt.call_mark && appt.call_mark.note_code) || '';
+  callMarkPending.set(planningID, {mark});
+  sel.disabled = true;
+  try {
+    const res = await api(`${CONFIG.API_BASE}/dashboard/schedule/${planningID}/call-mark`, {
+      method: 'PATCH',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-Dashboard-Request': '1'},
+      body: JSON.stringify({version, mark, note_code: note})
+    });
+    if (!res || loggingOut) return;
+    if (authStop(res)) return;
+    if (res.status === 409) {
+      showBanner('Отметку уже изменил другой сотрудник');
+      callMarkPending.delete(planningID);
+      loadSchedule();
+      return;
+    }
+    if (!res.ok || !res.body || !res.body.success) {
+      sel.value = prev;
+      const msg = (res.body && res.body.error) || `сервер ответил ${res.status}`;
+      showBanner(msg);
+      return;
+    }
+    const saved = res.body.data || {};
+    const live = findScheduleAppt(planningID);
+    if (live) {
+      live.call_mark = {
+        mark: saved.mark || '',
+        note_code: saved.note_code || '',
+        version: saved.version || 0,
+        updated_by: saved.updated_by || '',
+        updated_at: saved.updated_at || ''
+      };
+    }
+  } catch (err) {
+    sel.value = prev;
+    showBanner(`Не удалось сохранить отметку: ${err.message}`);
+  } finally {
+    callMarkPending.delete(planningID);
+    sel.disabled = false;
+    const live = findScheduleAppt(planningID);
+    const row = board.querySelector(`.row[data-id="${planningID}"]`);
+    if (live && row && !row.contains(document.activeElement)) paintRow(row, live);
+  }
+}
+
+function findScheduleAppt(planningID) {
+  const branches = (scheduleData && scheduleData.branches) || [];
+  for (const b of branches) {
+    for (const a of b.appointments || []) {
+      if (a.planning_id === planningID) return a;
+    }
+  }
+  return null;
+}
+
 function apptFp(a) {
+  const call = a.call_mark || {};
   return JSON.stringify({
     t: a.time || '', n: a.patient_name || '', d: a.doctor_name || '',
+    p: a.patient_phone || '',
+    s: (a.other_appointments || []).map(o => [o.planning_id, o.time, o.doctor_name, o.branch_id].join('|')).join(';'),
     c: a.confirmation || '', h: a.confirmation_hint || '',
-    w: !!a.is_waitlist, o: !!a.on_waitlist
+    w: !!a.is_waitlist, o: !!a.on_waitlist,
+    m: [call.mark || '', call.note_code || '', call.version || 0].join('|')
   });
 }
 
@@ -917,6 +1150,7 @@ function setTab(name) {
   $('tabPilot').classList.toggle('active', name === 'pilot');
   $('board').hidden = name !== 'schedule';
   $('noteSchedule').hidden = name !== 'schedule';
+  $('scheduleFilters').hidden = name !== 'schedule';
   $('waitlistPanel').hidden = name !== 'waitlist';
   $('noteWaitlist').hidden = name !== 'waitlist';
   $('staffPanel').hidden = name !== 'staff';
@@ -2116,6 +2350,12 @@ async function deleteStaff(id, login, tr, note) {
   }
 }
 
+$('doctorFilter').addEventListener('change', () => {
+  if (scheduleData) paintSchedule(scheduleData, viewEpoch);
+});
+$('scheduleSort').addEventListener('change', () => {
+  if (scheduleData) paintSchedule(scheduleData, viewEpoch);
+});
 $('tabSchedule').addEventListener('click', () => setTab('schedule'));
 $('tabWaitlist').addEventListener('click', () => setTab('waitlist'));
 $('tabStaff').addEventListener('click', () => setTab('staff'));

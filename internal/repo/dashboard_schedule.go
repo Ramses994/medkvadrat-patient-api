@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -13,15 +14,17 @@ var DashboardBranchOrder = []int{106, 3, 496}
 
 // DashboardPlanningRow is one appointment from Medialog for the dashboard.
 type DashboardPlanningRow struct {
-	PlanningID  int64
-	PatientName string
-	DoctorName  string
-	ApptVersion string
-	BranchID    int
-	BranchCode  string
-	Time        string // HH:MM wall-clock
-	Status      int
-	IsWaitlist  bool
+	PlanningID   int64
+	PatientID    int64
+	PatientPhone string
+	PatientName  string
+	DoctorName   string
+	ApptVersion  string
+	BranchID     int
+	BranchCode   string
+	Time         string // HH:MM wall-clock
+	Status       int
+	IsWaitlist   bool
 }
 
 func dashboardScheduleSQL(waitlistIDs []int64) (string, []any) {
@@ -30,6 +33,7 @@ func dashboardScheduleSQL(waitlistIDs []int64) (string, []any) {
 SELECT
   p.PLANNING_ID,
   p.PATIENTS_ID,
+  COALESCE(NULLIF(LTRIM(RTRIM(pt.MOBIL_TELEFON)),''), NULLIF(LTRIM(RTRIM(pt.TEL)),''), NULLIF(LTRIM(RTRIM(pt.RAB_TEL)),''), '') AS PHONE,
 ` + patientNamePartsExprs("pt") + `,
 ` + doctorNamePartsExprs("ps") + `,
 ` + examSQL + `,
@@ -68,13 +72,15 @@ func DashboardPlanningRows(ctx context.Context, db *sql.DB, date time.Time, wait
 	var out []DashboardPlanningRow
 	for rows.Next() {
 		var r DashboardPlanningRow
-		var timeRaw, dateStart, webName, examName string
+		var timeRaw, dateStart, webName, examName, phone string
 		var pNom, pPrenom, pPatronym, dNom, dPrenom, dPatronym string
 		var isWaitlist, status bitInt
 		var plSubj, plExam int64
+		var patientID sql.NullInt64
 		if err := rows.Scan(
 			&r.PlanningID,
-			new(sql.NullInt64), // PATIENTS_ID — not exposed in dashboard DTO
+			&patientID,
+			&phone,
 			&pNom, &pPrenom, &pPatronym,
 			&dNom, &dPrenom, &dPatronym,
 			&webName,
@@ -95,6 +101,10 @@ func DashboardPlanningRows(ctx context.Context, db *sql.DB, date time.Time, wait
 		r.IsWaitlist = isWaitlist != 0
 		r.Status = int(status)
 		r.Time = normalizeHHMM(timeRaw)
+		if patientID.Valid && patientID.Int64 > 0 {
+			r.PatientID = patientID.Int64
+		}
+		r.PatientPhone = strings.TrimSpace(phone)
 		r.PatientName = PatientDisplayName(pNom, pPrenom, pPatronym)
 		r.DoctorName = DoctorDisplayName(dNom, dPrenom, dPatronym)
 		r.ApptVersion = ApptVersion(dateStart, plSubj, plExam)
@@ -114,17 +124,63 @@ func normalizeHHMM(s string) string {
 	return s
 }
 
+func otherAppointments(self DashboardPlanningRow, siblings []DashboardPlanningRow) []OtherAppointment {
+	out := make([]OtherAppointment, 0)
+	if self.PatientID <= 0 {
+		return out
+	}
+	for _, sib := range siblings {
+		if sib.PlanningID == self.PlanningID || sib.PatientID != self.PatientID {
+			continue
+		}
+		out = append(out, OtherAppointment{
+			PlanningID: sib.PlanningID,
+			Time:       sib.Time,
+			DoctorName: sib.DoctorName,
+			BranchID:   sib.BranchID,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Time != out[j].Time {
+			return out[i].Time < out[j].Time
+		}
+		return out[i].PlanningID < out[j].PlanningID
+	})
+	return out
+}
+
+// OtherAppointment is another same-day visit of the same patient.
+type OtherAppointment struct {
+	PlanningID int64
+	Time       string
+	DoctorName string
+	BranchID   int
+}
+
+// DashboardCallMark is a registry call overlay. It does not change MAX confirmation.
+type DashboardCallMark struct {
+	Mark      string
+	NoteCode  string
+	Version   int
+	UpdatedBy string
+	UpdatedAt string
+}
+
 // DashboardAppointment is one slot in the dashboard response (before JSON DTO).
 type DashboardAppointment struct {
-	PlanningID       int64
-	PatientName      string
-	DoctorName       string
-	Time             string
-	Status           int
-	Confirmation     *string
-	ConfirmationHint string
-	IsWaitlist       bool
-	OnWaitlist       bool
+	PlanningID        int64
+	PatientID         int64
+	PatientPhone      string
+	PatientName       string
+	DoctorName        string
+	Time              string
+	Status            int
+	Confirmation      *string
+	ConfirmationHint  string
+	IsWaitlist        bool
+	OnWaitlist        bool
+	OtherAppointments []OtherAppointment
+	CallMark          *DashboardCallMark
 }
 
 type ConfirmationOverlay struct {
@@ -151,8 +207,12 @@ type DashboardSchedule struct {
 // BuildDashboardSchedule groups rows by branch in fixed order and merges confirmation overlay.
 func BuildDashboardSchedule(date time.Time, rows []DashboardPlanningRow, confirmations map[int64]ConfirmationOverlay) DashboardSchedule {
 	byBranch := make(map[int][]DashboardPlanningRow)
+	byPatient := make(map[int64][]DashboardPlanningRow)
 	for _, row := range rows {
 		byBranch[row.BranchID] = append(byBranch[row.BranchID], row)
+		if row.PatientID > 0 {
+			byPatient[row.PatientID] = append(byPatient[row.PatientID], row)
+		}
 	}
 
 	branches := make([]DashboardBranchSchedule, 0, len(DashboardBranchOrder))
@@ -169,12 +229,15 @@ func BuildDashboardSchedule(date time.Time, rows []DashboardPlanningRow, confirm
 				b.BranchCode = row.BranchCode
 			}
 			appt := DashboardAppointment{
-				PlanningID:  row.PlanningID,
-				PatientName: strings.TrimSpace(row.PatientName),
-				DoctorName:  row.DoctorName,
-				Time:        row.Time,
-				Status:      row.Status,
-				IsWaitlist:  row.IsWaitlist,
+				PlanningID:        row.PlanningID,
+				PatientID:         row.PatientID,
+				PatientPhone:      row.PatientPhone,
+				PatientName:       strings.TrimSpace(row.PatientName),
+				DoctorName:        row.DoctorName,
+				Time:              row.Time,
+				Status:            row.Status,
+				IsWaitlist:        row.IsWaitlist,
+				OtherAppointments: otherAppointments(row, byPatient[row.PatientID]),
 			}
 			if o, ok := confirmations[row.PlanningID]; ok && o.Status != "" {
 				if o.Version == "" || row.ApptVersion == "" || o.Version != row.ApptVersion {

@@ -8,11 +8,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/confirmations"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 )
 
 type fakeDashboardSvc struct {
 	lastDate time.Time
+}
+
+func (f *fakeDashboardSvc) ApplyScheduleCallMark(ctx context.Context, planningID int64, version int, mark, noteCode, updatedBy string) (confirmations.ScheduleCallMark, error) {
+	return confirmations.ScheduleCallMark{}, nil
 }
 
 func (f *fakeDashboardSvc) DashboardSchedule(ctx context.Context, date time.Time) (repo.DashboardSchedule, error) {
@@ -26,7 +31,11 @@ func (f *fakeDashboardSvc) DashboardSchedule(ctx context.Context, date time.Time
 				BranchCode: "Каширка",
 				Name:       "Каширка",
 				Appointments: []repo.DashboardAppointment{
-					{PlanningID: 9001, Time: "09:00", PatientName: "Иванов И.", DoctorName: "Петров Пётр", Status: 0},
+					{
+						PlanningID: 9001, Time: "09:00", PatientName: "Иванов И.", PatientID: 42, PatientPhone: "79001112233",
+						DoctorName: "Петров Пётр", Status: 0,
+						OtherAppointments: []repo.OtherAppointment{{PlanningID: 9002, Time: "15:10", DoctorName: "Сидоров Сергей", BranchID: 3}},
+					},
 				},
 			},
 			{
@@ -34,7 +43,12 @@ func (f *fakeDashboardSvc) DashboardSchedule(ctx context.Context, date time.Time
 				BranchCode: "Куркино",
 				Name:       "Куркино",
 				Appointments: []repo.DashboardAppointment{
-					{PlanningID: 11737097, Time: "19:30", PatientName: "Мартынов Дмитрий", DoctorName: "Гаевой Эдуард", Status: 0, Confirmation: &confirmed},
+					{
+						PlanningID: 11737097, Time: "19:30", PatientName: "Мартынов Дмитрий", PatientID: 7,
+						DoctorName: "Гаевой Эдуард", Status: 0, Confirmation: &confirmed,
+						OtherAppointments: []repo.OtherAppointment{},
+						CallMark:          &repo.DashboardCallMark{Mark: "reached", Version: 3, UpdatedBy: "Петрова", UpdatedAt: "2026-06-26T08:15:00Z"},
+					},
 				},
 			},
 			{
@@ -49,6 +63,10 @@ func (f *fakeDashboardSvc) DashboardSchedule(ctx context.Context, date time.Time
 
 type fakeDashboardSvcEmpty struct {
 	lastDate time.Time
+}
+
+func (f *fakeDashboardSvcEmpty) ApplyScheduleCallMark(ctx context.Context, planningID int64, version int, mark, noteCode, updatedBy string) (confirmations.ScheduleCallMark, error) {
+	return confirmations.ScheduleCallMark{}, nil
 }
 
 func (f *fakeDashboardSvcEmpty) DashboardSchedule(ctx context.Context, date time.Time) (repo.DashboardSchedule, error) {

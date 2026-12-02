@@ -165,6 +165,29 @@ CREATE TABLE IF NOT EXISTS staff_login_log (
   created_at TEXT NOT NULL
 );`,
 		`CREATE INDEX IF NOT EXISTS idx_staff_login_log_login ON staff_login_log(login, id);`,
+		`
+CREATE TABLE IF NOT EXISTS schedule_call_marks (
+  planning_id     INTEGER PRIMARY KEY,
+  mark            TEXT NOT NULL,
+  note_code       TEXT,
+  updated_by      TEXT,
+  staff_id        INTEGER,
+  updated_by_name TEXT,
+  updated_at      TEXT NOT NULL,
+  version         INTEGER NOT NULL DEFAULT 1
+);`,
+		`
+CREATE TABLE IF NOT EXISTS schedule_call_mark_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  planning_id INTEGER NOT NULL,
+  mark        TEXT NOT NULL,
+  note_code   TEXT,
+  staff_id    INTEGER,
+  staff_login TEXT,
+  staff_name  TEXT,
+  created_at  TEXT NOT NULL
+);`,
+		`CREATE INDEX IF NOT EXISTS idx_schedule_call_mark_log_planning ON schedule_call_mark_log(planning_id, id);`,
 	}
 
 	for i, s := range stmts {
