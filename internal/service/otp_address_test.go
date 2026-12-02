@@ -231,7 +231,7 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 	t.Cleanup(func() { _ = mssql.Close() })
 	if rows != nil {
 		rr := sqlmock.NewRows([]string{
-			"PATIENTS_ID", "FULL_NAME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
 		})
 		adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
 		for _, row := range rows {
@@ -241,7 +241,7 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 			} else if row.birth != nil {
 				birth = row.birth
 			}
-			rr.AddRow(row.id, "Profile", row.email, birth, 0, 0, "79990000000", "", "")
+			rr.AddRow(row.id, "Profile", "", "", row.email, birth, 0, 0, "79990000000", "", "")
 		}
 		mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
 	}

@@ -40,16 +40,19 @@ func TestWaitlistOriginals_NullCancelledAsZero(t *testing.T) {
 	}
 	defer db.Close()
 	cols := []string{
-		"PLANNING_ID", "PATIENTS_ID", "PATIENT_NAME", "PHONE", "DOB", "DATE_START",
+		"PLANNING_ID", "PATIENTS_ID", "PATIENT_NOM", "PATIENT_PRENOM", "PATIENT_PATRONYME", "PHONE", "DOB", "DATE_START",
 		"CANCELLED", "STATUS", "BRANCH_ID", "DOCTOR_NOM", "DOCTOR_PRENOM", "DOCTOR_PATRONYME", "EXAM_WEB_NAME", "EXAM_NAME", "IS_WAITLIST",
 	}
-	row := []driver.Value{int64(1), int64(20), "Иванов", "7900", "1980-01-01", "2026-10-22 10:00:00", nil, nil, int64(106), "Петров", "", "", "", "Приём", 0}
+	row := []driver.Value{int64(1), int64(20), "Иванов", "Иван", "Иванович", "7900", "1980-01-01", "2026-10-22 10:00:00", nil, nil, int64(106), "Петров", "", "", "", "Приём", 0}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(row...))
 	got, err := WaitlistOriginals(context.Background(), db, []int64{1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	live := got[1]
+	if live.PatientName != "Иванов Иван Иванович" {
+		t.Fatalf("patient_name=%q", live.PatientName)
+	}
 	if live.Cancelled != 0 || live.Status != 0 {
 		t.Fatalf("%+v", live)
 	}
@@ -84,11 +87,11 @@ func TestAuditWaitlistOriginals_NullDOBNotFatal(t *testing.T) {
 	}
 	defer db.Close()
 	cols := []string{
-		"PLANNING_ID", "PATIENTS_ID", "PATIENT_NAME", "PHONE", "DOB", "DATE_START",
+		"PLANNING_ID", "PATIENTS_ID", "PATIENT_NOM", "PATIENT_PRENOM", "PATIENT_PATRONYME", "PHONE", "DOB", "DATE_START",
 		"CANCELLED", "STATUS", "BRANCH_ID", "DOCTOR_NOM", "DOCTOR_PRENOM", "DOCTOR_PATRONYME", "EXAM_WEB_NAME", "EXAM_NAME", "IS_WAITLIST",
 	}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(1), int64(1), "", "", nil, "2026-10-23 10:00:00", int64(0), int64(0), int64(496), "", "", "", "", "", int64(0),
+		int64(1), int64(1), "", "", "", "", nil, "2026-10-23 10:00:00", int64(0), int64(0), int64(496), "", "", "", "", "", int64(0),
 	))
 	got, err := WaitlistOriginals(context.Background(), db, []int64{1}, nil)
 	if err != nil {
@@ -104,6 +107,9 @@ func TestAuditWaitlistOriginals_NullDOBNotFatal(t *testing.T) {
 
 func TestWaitlistOriginalsSQL_UsesNE_LE(t *testing.T) {
 	q, _ := waitlistOriginalSQL([]int64{1}, nil)
+	if !strings.Contains(q, "pt.PATRONYME") {
+		t.Fatal("patient name must include PATRONYME")
+	}
 	if !strings.Contains(q, "pt.NE_LE") {
 		t.Fatal("DOB must come from PATIENTS.NE_LE")
 	}
@@ -195,12 +201,12 @@ func TestWaitlistPageEnrich_OneQueryForThePage(t *testing.T) {
 	}
 	defer db.Close()
 	cols := []string{
-		"PLANNING_ID", "PATIENTS_ID", "PATIENT_NAME", "PHONE", "DOB", "DATE_START",
+		"PLANNING_ID", "PATIENTS_ID", "PATIENT_NOM", "PATIENT_PRENOM", "PATIENT_PATRONYME", "PHONE", "DOB", "DATE_START",
 		"CANCELLED", "STATUS", "BRANCH_ID", "DOCTOR_NOM", "DOCTOR_PRENOM", "DOCTOR_PATRONYME", "EXAM_WEB_NAME", "EXAM_NAME", "IS_WAITLIST",
 		"FUT_PLANNING_ID", "FUT_CREATED", "FUT_DATE", "FUT_BRANCH", "FUT_NOM", "FUT_PRENOM", "FUT_PATRONYME", "FUT_WEB", "FUT_EXAM", "FUT_WAITLIST",
 	}
 	row := []driver.Value{
-		int64(1), int64(20), "Иванов", "7900", "1980-01-01", "2026-10-22 10:00:00",
+		int64(1), int64(20), "Иванов", "Иван", "Иванович", "7900", "1980-01-01", "2026-10-22 10:00:00",
 		nil, nil, int64(106), "Петров", "", "", "", "Приём", 0,
 		int64(9), "2026-10-22 03:00:00", "2026-10-23 11:00:00", int64(3), "Врач", "", "", "", "Осмотр", 0,
 	}

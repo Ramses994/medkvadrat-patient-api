@@ -31,16 +31,16 @@ func TestPhoneSearch_ForeignCountryCodeDoesNotMatch(t *testing.T) {
 		r := &PatientRepo{db: db}
 		if search {
 			mock.ExpectQuery("PATIENTS").WillReturnRows(sqlmock.NewRows([]string{
-				"PATIENTS_ID", "FULL_NAME", "PHONE", "BIRTH_DATE", "MOBIL_TELEFON", "TEL", "RAB_TEL",
-			}).AddRow(1, "Чужой", "+47 1234 5678", nil, "+47 1234 5678", "", ""))
+				"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "PHONE", "BIRTH_DATE", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+			}).AddRow(1, "Чужой", "", "", "+47 1234 5678", nil, "+47 1234 5678", "", ""))
 			got, err := r.SearchByPhone(context.Background(), "74712345678")
 			if err != nil || len(got) != 0 {
 				t.Fatalf("search %+v err=%v", got, err)
 			}
 		} else {
 			mock.ExpectQuery("PATIENTS").WillReturnRows(sqlmock.NewRows([]string{
-				"PATIENTS_ID", "FULL_NAME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
-			}).AddRow(1, "Чужой", "", nil, 0, 0, "+47 1234 5678", "", ""))
+				"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+			}).AddRow(1, "Чужой", "", "", "", nil, 0, 0, "+47 1234 5678", "", ""))
 			got, err := r.OTPPatientsByPhone(context.Background(), "74712345678")
 			if err != nil || len(got) != 0 {
 				t.Fatalf("otp %+v err=%v", got, err)
@@ -97,11 +97,11 @@ func assertFiltered(t *testing.T, search bool) {
 	r := &PatientRepo{db: db}
 	if search {
 		mock.ExpectQuery("PATIENTS").WillReturnRows(sqlmock.NewRows([]string{
-			"PATIENTS_ID", "FULL_NAME", "PHONE", "BIRTH_DATE", "MOBIL_TELEFON", "TEL", "RAB_TEL",
-		}).AddRow(1, "Чужой", "+1 926 590-69-94", nil, "+1 926 590-69-94", "", "").
-			AddRow(2, "Скобки", "8 (926) 590-69-94", nil, "8 (926) 590-69-94", "", "").
-			AddRow(3, "Список", "89265906994, 84951234567", nil, "", "89265906994, 84951234567", "").
-			AddRow(4, "Длинный", "792659069941", nil, "792659069941", "", ""))
+			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "PHONE", "BIRTH_DATE", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+		}).AddRow(1, "Чужой", "", "", "+1 926 590-69-94", nil, "+1 926 590-69-94", "", "").
+			AddRow(2, "Скобки", "Иван", "Иванович", "8 (926) 590-69-94", nil, "8 (926) 590-69-94", "", "").
+			AddRow(3, "Список", "", "", "89265906994, 84951234567", nil, "", "89265906994, 84951234567", "").
+			AddRow(4, "Длинный", "", "", "792659069941", nil, "792659069941", "", ""))
 		got, err := r.SearchByPhone(context.Background(), "79265906994")
 		if err != nil {
 			t.Fatal(err)
@@ -112,19 +112,25 @@ func assertFiltered(t *testing.T, search bool) {
 		if got[0].Phone != "8 (926) 590-69-94" {
 			t.Fatalf("display phone=%q", got[0].Phone)
 		}
+		if got[0].FullName != "Скобки Иван Иванович" {
+			t.Fatalf("full_name=%q", got[0].FullName)
+		}
 	} else {
 		mock.ExpectQuery("PATIENTS").WillReturnRows(sqlmock.NewRows([]string{
-			"PATIENTS_ID", "FULL_NAME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
-		}).AddRow(1, "Чужой", "", nil, 0, 0, "+1 926 590-69-94", "", "").
-			AddRow(2, "Скобки", "", nil, 0, 0, "8 (926) 590-69-94", "", "").
-			AddRow(3, "Список", "", nil, 0, 0, "", "89265906994, 84951234567", "").
-			AddRow(4, "Длинный", "", nil, 0, 0, "792659069941", "", ""))
+			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+		}).AddRow(1, "Чужой", "", "", "", nil, 0, 0, "+1 926 590-69-94", "", "").
+			AddRow(2, "Скобки", "Иван", "Иванович", "", nil, 0, 0, "8 (926) 590-69-94", "", "").
+			AddRow(3, "Список", "", "", "", nil, 0, 0, "", "89265906994, 84951234567", "").
+			AddRow(4, "Длинный", "", "", "", nil, 0, 0, "792659069941", "", ""))
 		got, err := r.OTPPatientsByPhone(context.Background(), "79265906994")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(got) != 2 || got[0].PatientID != 2 || got[1].PatientID != 3 {
 			t.Fatalf("%+v", got)
+		}
+		if got[0].FullName != "Скобки Иван Иванович" {
+			t.Fatalf("otp full_name=%q", got[0].FullName)
 		}
 	}
 	if !strings.Contains(gotSQL, "),'.','')") && !strings.Contains(gotSQL, ").',''") {

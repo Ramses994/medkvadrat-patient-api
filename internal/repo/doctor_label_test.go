@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestDoctorDisplayName(t *testing.T) {
+func TestPersonDisplayName(t *testing.T) {
 	cases := []struct {
 		nom, prenom, patronyme, want string
 	}{
@@ -19,11 +19,28 @@ func TestDoctorDisplayName(t *testing.T) {
 		{"Гаевой", "Петр Петрович", "Пётрович", "Гаевой Петр Петрович"},
 		{"", "Татьяна", "Анатольевна", "Татьяна Анатольевна"},
 		{"", "", "", ""},
+		{"Иванов", "Иван", "Иванович", "Иванов Иван Иванович"},
 	}
 	for _, tc := range cases {
+		if got := PersonDisplayName(tc.nom, tc.prenom, tc.patronyme); got != tc.want {
+			t.Fatalf("PersonDisplayName(%q,%q,%q)=%q want %q", tc.nom, tc.prenom, tc.patronyme, got, tc.want)
+		}
+		if got := PatientDisplayName(tc.nom, tc.prenom, tc.patronyme); got != tc.want {
+			t.Fatalf("PatientDisplayName(%q,%q,%q)=%q want %q", tc.nom, tc.prenom, tc.patronyme, got, tc.want)
+		}
 		if got := DoctorDisplayName(tc.nom, tc.prenom, tc.patronyme); got != tc.want {
 			t.Fatalf("DoctorDisplayName(%q,%q,%q)=%q want %q", tc.nom, tc.prenom, tc.patronyme, got, tc.want)
 		}
+	}
+}
+
+func TestPatientNamePartsExprs(t *testing.T) {
+	sql := patientNamePartsExprs("pt")
+	if !strings.Contains(sql, "pt.NOM") || !strings.Contains(sql, "pt.PRENOM") || !strings.Contains(sql, "pt.PATRONYME") {
+		t.Fatalf("patient name parts must select NOM/PRENOM/PATRONYME: %s", sql)
+	}
+	if strings.Contains(sql, "+ ' ' +") || strings.Contains(sql, "+' '+") {
+		t.Fatal("patient name parts must not be concatenated in SQL")
 	}
 }
 
