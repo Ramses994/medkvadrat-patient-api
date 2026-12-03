@@ -84,6 +84,35 @@ VALUES ('79990001122', 0, '', '0', '0', ?, ?)`, s.now().Format(time.RFC3339), s.
 	}
 }
 
+func TestStore_UpsertReturnsOriginalRowID(t *testing.T) {
+	sqlDB := openPilotLKDB(t)
+	admin := seedAdmin(t, sqlDB)
+	s := New(sqlDB)
+	actor := staff.Principal{ID: admin.ID, Login: admin.Login, Role: staff.RoleAdmin, SessionVersion: admin.SessionVersion}
+	a, err := s.Add(context.Background(), "79991110001", 1, "a", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Add(context.Background(), "79991110002", 2, "b", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.Add(context.Background(), "79991110001", 3, "a2", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != a.ID || again.ID == b.ID {
+		t.Fatalf("entry_id=%d want A=%d not B=%d", again.ID, a.ID, b.ID)
+	}
+	var patientID int64
+	if err := sqlDB.QueryRow(`SELECT patient_id FROM pilot_lk_phones WHERE id = ?`, again.ID).Scan(&patientID); err != nil {
+		t.Fatal(err)
+	}
+	if patientID != 3 {
+		t.Fatalf("patient_id=%d", patientID)
+	}
+}
+
 func TestStore_AddRejectsBumpedSession(t *testing.T) {
 	sqlDB := openPilotLKDB(t)
 	admin := seedAdmin(t, sqlDB)

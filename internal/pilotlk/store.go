@@ -119,24 +119,22 @@ func (s *Store) Add(ctx context.Context, phone string, patientID int64, comment 
 		if err := staff.CheckActorAdmin(ctx, conn, actor.ID, actor.SessionVersion); err != nil {
 			return err
 		}
-		res, err := conn.ExecContext(ctx, `
+		var id int64
+		err := conn.QueryRowContext(ctx, `
 INSERT INTO pilot_lk_phones (phone, patient_id, comment, added_by, updated_by, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(phone) DO UPDATE SET
   patient_id = excluded.patient_id,
   comment = excluded.comment,
   updated_by = excluded.updated_by,
-  updated_at = excluded.updated_at`,
-			phone, patientID, comment, actorToken, actorToken, now, now)
+  updated_at = excluded.updated_at
+RETURNING id`,
+			phone, patientID, comment, actorToken, actorToken, now, now).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("pilot lk add: %w", err)
 		}
-		id, err := res.LastInsertId()
-		if err != nil || id == 0 {
-			err = conn.QueryRowContext(ctx, `SELECT id FROM pilot_lk_phones WHERE phone = ?`, phone).Scan(&id)
-			if err != nil {
-				return fmt.Errorf("pilot lk id: %w", err)
-			}
+		if id <= 0 {
+			return fmt.Errorf("pilot lk add: missing id")
 		}
 		out = Entry{
 			ID:        id,

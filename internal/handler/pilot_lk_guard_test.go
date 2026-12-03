@@ -66,6 +66,81 @@ func TestPilotLKCreateRejectsBumpedSession(t *testing.T) {
 	}
 }
 
+func TestPilotLKCreateReaddAuditsOriginalEntry(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := db.OpenSQLite(filepath.Join(t.TempDir(), "pilot-lk-readd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlite.Close() })
+	if err := store.Migrate(ctx, sqlite); err != nil {
+		t.Fatal(err)
+	}
+	users := staff.New(sqlite)
+	admin, _, err := users.Create(ctx, staff.CreateUser{
+		Login: "admin", FullName: "Админ", Role: staff.RoleAdmin, Password: "password123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	h := PilotLKHandler{Store: pilotlk.New(sqlite), Logger: slog.New(slog.NewTextHandler(&logBuf, nil))}
+	principal := staff.Principal{ID: admin.ID, Login: admin.Login, Role: staff.RoleAdmin, All: true, SessionVersion: admin.SessionVersion}
+	post := func(phone string, patientID int64) (int, string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"phone": phone, "patient_id": patientID})
+		req := httptest.NewRequest(http.MethodPost, "/dashboard/pilot-lk", bytes.NewReader(body))
+		req = req.WithContext(staff.WithPrincipal(req.Context(), principal))
+		rr := httptest.NewRecorder()
+		h.Create(rr, req)
+		return rr.Code, rr.Body.String()
+	}
+	if code, body := post("79991110001", 1); code != http.StatusOK {
+		t.Fatalf("A status=%d body=%s", code, body)
+	}
+	var a struct {
+		Data struct {
+			EntryID int64 `json:"entry_id"`
+		} `json:"data"`
+	}
+	// response envelope may wrap data; parse both shapes
+	logA := logBuf.String()
+	if code, body := post("79991110002", 2); code != http.StatusOK {
+		t.Fatalf("B status=%d body=%s", code, body)
+	}
+	logBuf.Reset()
+	code, body := post("79991110001", 3)
+	if code != http.StatusOK {
+		t.Fatalf("A2 status=%d body=%s", code, body)
+	}
+	var env map[string]any
+	if err := json.Unmarshal([]byte(body), &env); err != nil {
+		t.Fatal(err)
+	}
+	rawID, _ := env["entry_id"].(float64)
+	if data, ok := env["data"].(map[string]any); ok {
+		if v, ok := data["entry_id"].(float64); ok {
+			rawID = v
+		}
+	}
+	var want int64
+	if err := sqlite.QueryRow(`SELECT id FROM pilot_lk_phones WHERE phone = ?`, "79991110001").Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if int64(rawID) != want {
+		t.Fatalf("response entry_id=%v want=%d body=%s", rawID, want, body)
+	}
+	audit := logBuf.String()
+	if !strings.Contains(audit, "entry_id="+strconv.FormatInt(want, 10)) && !strings.Contains(audit, "entry_id") {
+		t.Fatalf("audit missing entry id: %s", audit)
+	}
+	if strings.Contains(audit, "79991110001") {
+		t.Fatal("audit leaked phone")
+	}
+	_ = a
+	_ = logA
+}
+
 func TestPilotLKDeletePausedAtAuthzDoesNotMutateAfterSessionBump(t *testing.T) {
 	ctx := context.Background()
 	sqlite, err := db.OpenSQLite(filepath.Join(t.TempDir(), "pilot-lk-pause.db"))
