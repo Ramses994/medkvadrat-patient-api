@@ -98,6 +98,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.HandleFunc("GET /api/me/profile", meH.Profile)
 	mux.HandleFunc("GET /api/me/appointments", meH.Appointments)
 	mux.HandleFunc("GET /api/me/visits", meH.Visits)
+	mux.HandleFunc("GET /api/me/visits/{planning_id}/result", meH.VisitResult)
 	bookH := handler.BookingHandler{API: svc, Actor: tokenLabel(cfg.APIToken), LAN: middleware.AllowCIDRs{Nets: cidrNetsOrDefault(cfg)}}
 	mux.HandleFunc("POST /api/me/appointments", bookH.Book)
 	mux.HandleFunc("DELETE /api/me/appointments/{planning_id}", bookH.Cancel)

@@ -42,6 +42,17 @@ func (fakeMeSvc) MeVisits(ctx context.Context, patientID int64, from, to time.Ti
 	}}, nil
 }
 
+func (fakeMeSvc) MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error) {
+	if patientID != 1548055 || planningID != 11737097 {
+		return repo.VisitResult{}, repo.ErrVisitNotFound
+	}
+	return repo.VisitResult{
+		PlanningID: planningID, StartsAt: "2026-06-26 19:30", BranchID: 3, BranchCode: "Куркино",
+		DoctorName: "Гаевой Э.", ExamName: "Приём стоматолога", Arrived: true,
+		HasProtocol: true, ProtocolLabel: "Приём завершён", SummaryText: "Рекомендации: контроль через месяц.",
+	}, nil
+}
+
 func upcomingPlanningVisits() []repo.PlanningVisit {
 	confirmed := "confirmed"
 	return []repo.PlanningVisit{
