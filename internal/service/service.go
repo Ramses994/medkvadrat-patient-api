@@ -115,6 +115,10 @@ func (s *Services) MeVisits(ctx context.Context, patientID int64, from, to time.
 	return s.attachConfirmations(ctx, rows)
 }
 
+func (s *Services) MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error) {
+	return s.Repos.Me.VisitResultByPlanningID(ctx, patientID, planningID)
+}
+
 func (s *Services) attachConfirmations(ctx context.Context, rows []repo.PlanningVisit) ([]repo.PlanningVisit, error) {
 	if len(rows) == 0 || s.SQLite == nil {
 		return rows, nil

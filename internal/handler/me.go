@@ -21,6 +21,7 @@ type MeService interface {
 	MeProfile(ctx context.Context, patientID int64) (repo.Profile, error)
 	MeAppointments(ctx context.Context, patientID int64, now time.Time, kind string) ([]repo.PlanningVisit, error)
 	MeVisits(ctx context.Context, patientID int64, from, to time.Time) ([]repo.PlanningVisit, error)
+	MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error)
 	LabPanels(ctx context.Context, patientID string, daysBack int) ([]repo.LabPanel, error)
 }
 
@@ -168,6 +169,66 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 	out := make([]mePlanningDTO, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, planningDTO(row, now, true, h.WaitlistExamIDs))
+	}
+	response.OK(w, out)
+}
+
+type meVisitResultDTO struct {
+	PlanningID    int64        `json:"planning_id"`
+	StartsAt      string       `json:"starts_at"`
+	Branch        *meBranchDTO `json:"branch,omitempty"`
+	Doctor        *meDoctorDTO `json:"doctor,omitempty"`
+	ExamName      *string      `json:"exam_name,omitempty"`
+	Arrived       bool         `json:"arrived"`
+	HasProtocol   bool         `json:"has_protocol"`
+	ProtocolLabel string       `json:"protocol_label,omitempty"`
+	SummaryText   string       `json:"summary_text,omitempty"`
+	EmptyMessage  string       `json:"empty_message,omitempty"`
+}
+
+func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	planningID, err := strconv.ParseInt(r.PathValue("planning_id"), 10, 64)
+	if err != nil || planningID <= 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "planning_id")
+		return
+	}
+	row, err := h.Svc.MeVisitResult(r.Context(), pid, planningID)
+	if err != nil {
+		if errors.Is(err, repo.ErrVisitNotFound) {
+			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Запись не найдена")
+			return
+		}
+		if h.Logger != nil {
+			h.Logger.Error("me visit result failed", "patient_id", pid, "planning_id", planningID)
+		}
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	out := meVisitResultDTO{
+		PlanningID:    row.PlanningID,
+		StartsAt:      row.StartsAt,
+		Arrived:       row.Arrived,
+		HasProtocol:   row.HasProtocol,
+		ProtocolLabel: row.ProtocolLabel,
+		SummaryText:   row.SummaryText,
+	}
+	if row.BranchID > 0 || row.BranchCode != "" {
+		out.Branch = &meBranchDTO{ID: row.BranchID, Name: row.BranchCode}
+	}
+	if row.DoctorName != "" {
+		out.Doctor = &meDoctorDTO{Name: row.DoctorName}
+	}
+	if row.ExamName != "" {
+		ex := row.ExamName
+		out.ExamName = &ex
+	}
+	if !row.HasProtocol || strings.TrimSpace(row.SummaryText) == "" {
+		out.EmptyMessage = "Результат приёма пока не заполнен в медицинской карте."
 	}
 	response.OK(w, out)
 }
