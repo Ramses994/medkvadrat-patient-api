@@ -174,6 +174,16 @@ func TestDashboardScheduleSQL_PhoneAndSelectOnly(t *testing.T) {
 	if !strings.Contains(q, want) || !strings.Contains(q, "p.PATIENTS_ID") || !strings.Contains(q, "ps.MEDECINS_ID") {
 		t.Fatalf("phone/patient/doctor columns missing: %s", q)
 	}
+	if !strings.Contains(q, "ISNULL(p.STATUS,0) = 0") {
+		t.Fatal("dashboard schedule must exclude deleted STATUS<>0 rows")
+	}
+}
+
+func TestDashboardScheduleSQL_ExcludesDeletedStatus(t *testing.T) {
+	q, _ := dashboardScheduleSQL(nil)
+	if !strings.Contains(q, "ISNULL(p.CANCELLED,0) = 0") || !strings.Contains(q, "ISNULL(p.STATUS,0) = 0") {
+		t.Fatalf("active-row predicate missing: %s", q)
+	}
 }
 
 func TestDashboardPlanningRows_ScansPhoneAndPatient(t *testing.T) {

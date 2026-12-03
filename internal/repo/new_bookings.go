@@ -199,7 +199,9 @@ JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
 LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
 LEFT JOIN DATA_W3_RASSYLKA r ON r.PATIENTS_ID = p.PATIENTS_ID
 LEFT JOIN FM_ORG o ON o.FM_ORG_ID = ps.FM_INTORG_ID
-WHERE p.PLANNING_ID = @id`, patientNamePartsExprs("pt"), doctorNamePartsExprs("ps"), examSQL)
+WHERE p.PLANNING_ID = @id
+  AND ISNULL(p.CANCELLED,0) = 0
+  AND ISNULL(p.STATUS,0) = 0`, patientNamePartsExprs("pt"), doctorNamePartsExprs("ps"), examSQL)
 
 	args := append([]any{sql.Named("id", planningID)}, examArgs...)
 	row := db.QueryRowContext(ctx, query, args...)

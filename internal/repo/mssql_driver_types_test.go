@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"database/sql/driver"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -172,9 +173,30 @@ func TestNotifySQL_CastsBitColumns(t *testing.T) {
 		"CAST(ISNULL(ex.NO_SMS_NOTIFY, 0) AS int)",
 		"CAST(r.MESSENGER_NOTIFY AS int)",
 		"CAST(ISNULL(p.STATUS,-1) AS int)",
+		"ISNULL(p.STATUS,0) = 0",
+		"ISNULL(p.CANCELLED,0) = 0",
 	} {
 		if !strings.Contains(sql, frag) {
 			t.Errorf("due reminders missing %s", frag)
 		}
+	}
+}
+
+func TestBookingByPlanningID_SQLExcludesDeleted(t *testing.T) {
+	src, err := os.ReadFile("new_bookings.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	idx := strings.Index(s, "func BookingByPlanningID")
+	if idx < 0 {
+		t.Fatal("BookingByPlanningID missing")
+	}
+	chunk := s[idx:]
+	if end := strings.Index(chunk, "\nfunc "); end > 0 {
+		chunk = chunk[:end]
+	}
+	if !strings.Contains(chunk, "ISNULL(p.STATUS,0) = 0") || !strings.Contains(chunk, "ISNULL(p.CANCELLED,0) = 0") {
+		t.Fatal("BookingByPlanningID must exclude deleted/cancelled rows")
 	}
 }
