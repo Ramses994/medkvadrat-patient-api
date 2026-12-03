@@ -326,10 +326,70 @@ CREATE TABLE IF NOT EXISTS pilot_unlink_events (
 CREATE INDEX IF NOT EXISTS idx_pilot_unlink_patient ON pilot_unlink_events(patient_id)`); err != nil {
 		return fmt.Errorf("pilot unlink index: %w", err)
 	}
+	if err := ensurePilotLKPhones(ctx, db); err != nil {
+		return err
+	}
 	if _, err := PurgeClosedWaitlist(ctx, db, time.Now().UTC()); err != nil {
 		return err
 	}
 	return nil
+}
+
+func ensurePilotLKPhones(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS pilot_lk_phones (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  phone TEXT NOT NULL UNIQUE,
+  patient_id INTEGER NOT NULL DEFAULT 0,
+  comment TEXT NOT NULL DEFAULT '',
+  added_by TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return fmt.Errorf("pilot lk phones: %w", err)
+	}
+	var hasID int
+	if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM pragma_table_info('pilot_lk_phones') WHERE name = 'id'`).Scan(&hasID); err != nil {
+		return fmt.Errorf("pilot lk phones schema: %w", err)
+	}
+	if hasID > 0 {
+		return nil
+	}
+	// Rebuild legacy phone-PK table to expose opaque numeric id in URL paths.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+CREATE TABLE pilot_lk_phones_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  phone TEXT NOT NULL UNIQUE,
+  patient_id INTEGER NOT NULL DEFAULT 0,
+  comment TEXT NOT NULL DEFAULT '',
+  added_by TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return fmt.Errorf("pilot lk rebuild: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO pilot_lk_phones_new (phone, patient_id, comment, added_by, updated_by, created_at, updated_at)
+SELECT phone, COALESCE(patient_id, 0), COALESCE(comment, ''), COALESCE(added_by, ''), COALESCE(updated_by, ''),
+       COALESCE(created_at, CURRENT_TIMESTAMP), COALESCE(updated_at, CURRENT_TIMESTAMP)
+FROM pilot_lk_phones`); err != nil {
+		return fmt.Errorf("pilot lk copy: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE pilot_lk_phones`); err != nil {
+		return fmt.Errorf("pilot lk drop: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE pilot_lk_phones_new RENAME TO pilot_lk_phones`); err != nil {
+		return fmt.Errorf("pilot lk rename: %w", err)
+	}
+	return tx.Commit()
 }
 
 // staffLoginUniqueAmongLive rebuilds an older staff_users whose login column

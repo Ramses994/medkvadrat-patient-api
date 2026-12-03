@@ -17,6 +17,26 @@ type PilotPatientCard struct {
 	BirthDate   string // YYYY-MM-DD when known
 }
 
+// PilotPhoneByPatientID returns normalized mobile/tel for one card (SELECT only).
+func (r *PatientRepo) PilotPhoneByPatientID(ctx context.Context, patientID int64) (string, error) {
+	if patientID <= 0 {
+		return "", fmt.Errorf("invalid patient_id")
+	}
+	var mobile, tel, work string
+	err := r.db.QueryRowContext(ctx, `
+SELECT ISNULL(MOBIL_TELEFON,''), ISNULL(TEL,''), ISNULL(RAB_TEL,'')
+FROM PATIENTS WHERE PATIENTS_ID = @id`, sql.Named("id", patientID)).Scan(&mobile, &tel, &work)
+	if err != nil {
+		return "", err
+	}
+	for _, raw := range []string{mobile, tel, work} {
+		if n := NormalizePhone(raw); n != "" {
+			return n, nil
+		}
+	}
+	return "", sql.ErrNoRows
+}
+
 // PilotPatientByID loads NOM/PRENOM/PATRONYME/NE_LE for one card (Medialog SELECT only).
 func (r *PatientRepo) PilotPatientByID(ctx context.Context, patientID int64) (PilotPatientCard, error) {
 	if patientID <= 0 {
