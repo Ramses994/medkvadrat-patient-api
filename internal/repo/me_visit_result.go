@@ -67,11 +67,9 @@ WHERE p.PLANNING_ID = @id
 	out.ExamName = strings.TrimSpace(exam.String)
 	out.Arrived = arrived != 0
 
-	var motID sql.NullInt64
-	var recStatus, consStatus sql.NullString
-	var motif, history, examText, napKom sql.NullString
-	err = r.db.QueryRowContext(ctx, `
-SELECT TOP 1
+	// TOP 2 detects an ambiguous visit: more than one live MOTCONSU row must not pick a protocol.
+	rows, err := r.db.QueryContext(ctx, `
+SELECT TOP 2
   m.MOTCONSU_ID,
   ISNULL(m.REC_STATUS,''),
   ISNULL(m.CONS_STATUS,''),
@@ -82,20 +80,44 @@ SELECT TOP 1
 FROM MOTCONSU m
 WHERE m.PATIENTS_ID = @pid
   AND m.PLANNING_ID = @id
-  AND ISNULL(m.REC_STATUS,'') <> 'D'
-ORDER BY m.MOTCONSU_ID DESC`,
+  AND ISNULL(m.REC_STATUS,'') <> 'D'`,
 		sql.Named("pid", patientID),
 		sql.Named("id", planningID),
-	).Scan(&motID, &recStatus, &consStatus, &motif, &history, &examText, &napKom)
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, nil
 	}
 	if err != nil {
 		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
 	}
-	if !motID.Valid || motID.Int64 <= 0 {
+	defer rows.Close()
+
+	type motHit struct {
+		id       sql.NullInt64
+		rec      sql.NullString
+		cons     sql.NullString
+		motif    sql.NullString
+		history  sql.NullString
+		examText sql.NullString
+		napKom   sql.NullString
+	}
+	var hits []motHit
+	for rows.Next() {
+		var h motHit
+		if err := rows.Scan(&h.id, &h.rec, &h.cons, &h.motif, &h.history, &h.examText, &h.napKom); err != nil {
+			return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
+	}
+	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
 		return out, nil
 	}
+	motID := hits[0].id
+	recStatus, consStatus := hits[0].rec, hits[0].cons
+	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
 	out.HasProtocol = true
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
