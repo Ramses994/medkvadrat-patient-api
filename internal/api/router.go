@@ -144,7 +144,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.Handle("DELETE /dashboard/pilot/{patient_id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Delete))))
 	mux.Handle("GET /dashboard/pilot-lk", staffMW.Wrap(http.HandlerFunc(pilotLKH.List)))
 	mux.Handle("POST /dashboard/pilot-lk", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotLKH.Create))))
-	mux.Handle("DELETE /dashboard/pilot-lk/{phone}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotLKH.Delete))))
+	mux.Handle("DELETE /dashboard/pilot-lk/{id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotLKH.Delete))))
 
 	cidrNets, err := middleware.ParseCIDRList(cfg.Dashboard.AllowedCIDRs)
 	if err != nil || len(cidrNets) == 0 {

@@ -2,41 +2,66 @@ package pilotlk
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/db"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/staff"
-	_ "modernc.org/sqlite"
-	"database/sql"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/store"
 )
 
-func TestStore_EnvProtectedDeleteAndAllows(t *testing.T) {
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "t.db"))
+func openPilotLKDB(t *testing.T) *sql.DB {
+	t.Helper()
+	sqlDB, err := db.OpenSQLite(filepath.Join(t.TempDir(), "pilot-lk.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if _, err := db.Exec(`
-CREATE TABLE pilot_lk_phones (
-  phone TEXT PRIMARY KEY,
-  patient_id INTEGER NOT NULL DEFAULT 0,
-  comment TEXT NOT NULL DEFAULT '',
-  added_by TEXT NOT NULL DEFAULT '',
-  updated_by TEXT NOT NULL DEFAULT '',
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-)`); err != nil {
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := store.Migrate(context.Background(), sqlDB); err != nil {
 		t.Fatal(err)
 	}
-	s := New(db)
-	s.now = func() time.Time { return time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC) }
-	actor := staff.Principal{Login: "admin"}
-	if err := s.Add(context.Background(), "79991112233", 42, "dash", actor); err != nil {
+	return sqlDB
+}
+
+func seedAdmin(t *testing.T, sqlDB *sql.DB) staff.User {
+	t.Helper()
+	users := staff.New(sqlDB)
+	admin, _, err := users.Create(context.Background(), staff.CreateUser{
+		Login: "admin", FullName: "Админ", Role: staff.RoleAdmin, Password: "password123",
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	return admin
+}
+
+func TestStore_EnvProtectedDeleteAndAllows(t *testing.T) {
+	sqlDB := openPilotLKDB(t)
+	admin := seedAdmin(t, sqlDB)
+	s := New(sqlDB)
+	s.now = func() time.Time { return time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC) }
+	actor := staff.Principal{ID: admin.ID, Login: admin.Login, Role: staff.RoleAdmin, SessionVersion: admin.SessionVersion}
+	entry, err := s.Add(context.Background(), "79991112233", 42, "dash", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.ID <= 0 {
+		t.Fatalf("expected opaque id, got %+v", entry)
 	}
 	env := []string{"79990001122"}
-	if err := s.Delete(context.Background(), "79990001122", env); err != ErrFromEnv {
+	// Env phone with no row: delete by fake id after inserting env overlay is not applicable —
+	// from_env block happens when the sqlite phone matches env.
+	if _, err := sqlDB.Exec(`INSERT INTO pilot_lk_phones(phone, patient_id, comment, added_by, updated_by, created_at, updated_at)
+VALUES ('79990001122', 0, '', '0', '0', ?, ?)`, s.now().Format(time.RFC3339), s.now().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	var envID int64
+	if err := sqlDB.QueryRow(`SELECT id FROM pilot_lk_phones WHERE phone = '79990001122'`).Scan(&envID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(context.Background(), envID, env, actor); err != ErrFromEnv {
 		t.Fatalf("env delete: %v", err)
 	}
 	ok, err := s.Allows(context.Background(), env, "79990001122")
@@ -47,7 +72,7 @@ CREATE TABLE pilot_lk_phones (
 	if err != nil || !ok {
 		t.Fatalf("dash allow=%v err=%v", ok, err)
 	}
-	if err := s.Delete(context.Background(), "79991112233", env); err != nil {
+	if err := s.Delete(context.Background(), entry.ID, env, actor); err != nil {
 		t.Fatal(err)
 	}
 	list, err := s.ListMerged(context.Background(), env)
@@ -56,5 +81,44 @@ CREATE TABLE pilot_lk_phones (
 	}
 	if len(list) != 1 || !list[0].FromEnv || list[0].Phone != "79990001122" {
 		t.Fatalf("%+v", list)
+	}
+}
+
+func TestStore_AddRejectsBumpedSession(t *testing.T) {
+	sqlDB := openPilotLKDB(t)
+	admin := seedAdmin(t, sqlDB)
+	s := New(sqlDB)
+	actor := staff.Principal{ID: admin.ID, Login: admin.Login, Role: staff.RoleAdmin, SessionVersion: admin.SessionVersion}
+	if _, err := sqlDB.Exec(`UPDATE staff_users SET session_version = session_version + 1 WHERE id = ?`, admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Add(context.Background(), "79991112233", 1, "", actor)
+	if err != staff.ErrSessionInvalid {
+		t.Fatalf("err=%v", err)
+	}
+	var n int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pilot_lk_phones`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+}
+
+func TestStore_DeleteRejectsDemotedAdmin(t *testing.T) {
+	sqlDB := openPilotLKDB(t)
+	admin := seedAdmin(t, sqlDB)
+	s := New(sqlDB)
+	actor := staff.Principal{ID: admin.ID, Login: admin.Login, Role: staff.RoleAdmin, SessionVersion: admin.SessionVersion}
+	entry, err := s.Add(context.Background(), "79991112233", 1, "", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.Exec(`UPDATE staff_users SET role = ? WHERE id = ?`, staff.RoleRegistrar, admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(context.Background(), entry.ID, nil, actor); err != staff.ErrNotAdmin {
+		t.Fatalf("err=%v", err)
+	}
+	var n int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pilot_lk_phones WHERE id = ?`, entry.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("row removed: n=%d err=%v", n, err)
 	}
 }

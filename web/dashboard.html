@@ -541,6 +541,7 @@ function purgeScreen() {
   accessEpoch++;
   scheduleFlight++;
   waitlistFlight++;
+  pilotLkFlight++;
   scheduleBusy = false;
   waitlistBusy = false;
   scheduleQueued = false;
@@ -561,6 +562,10 @@ function purgeScreen() {
   if (active && active !== document.body && active.blur) active.blur();
   document.querySelectorAll('#board .list .row').forEach(node => node.remove());
   document.querySelectorAll('#board .list .now').forEach(node => node.remove());
+  $('pilotLkTable').replaceChildren();
+  $('pilotLkSearchHits').replaceChildren();
+  $('pilotLkStatus').textContent = '';
+  $('pilotLkQuery').value = '';
   hideStaffSecret();
   closeStaffDelete();
   showBanner('Проверка доступа…');
@@ -2069,6 +2074,14 @@ function applyMe(me, epoch) {
   $('staffForm').hidden = me.role !== 'admin';
   $('tabPilot').hidden = me.role !== 'admin';
   $('tabPilotLk').hidden = me.role !== 'admin';
+  if (me.role !== 'admin') {
+    pilotLkFlight++;
+    $('pilotLkTable').replaceChildren();
+    $('pilotLkSearchHits').replaceChildren();
+    $('pilotLkStatus').textContent = '';
+    $('pilotLkQuery').value = '';
+    if (activeTab === 'pilot-lk') setTab('schedule');
+  }
 }
 
 async function loadMe() {
@@ -2366,8 +2379,10 @@ async function loadPilotLk(q) {
       if (p.from_env) {
         rem.disabled = true;
         rem.title = 'Запись из AUTH_PILOT_WHITELIST — удаление только в .env';
+      } else if (p.id) {
+        rem.addEventListener('click', () => removePilotLk(p.id));
       } else {
-        rem.addEventListener('click', () => removePilotLk(p.phone));
+        rem.disabled = true;
       }
       actions.appendChild(rem);
       tr.appendChild(actions);
@@ -2401,11 +2416,12 @@ async function addPilotLk(patientId, phone) {
   }
 }
 
-async function removePilotLk(phone) {
+async function removePilotLk(entryId) {
+  if (!entryId) return;
   if (!window.confirm('Убрать номер из допуска к веб-ЛК?')) return;
   $('pilotLkStatus').textContent = '';
   try {
-    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT_LK}/${encodeURIComponent(phone)}`, {
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT_LK}/${encodeURIComponent(String(entryId))}`, {
       method: 'DELETE',
       credentials: 'same-origin',
       headers: {'X-Dashboard-Request': '1'}
