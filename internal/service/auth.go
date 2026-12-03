@@ -35,7 +35,16 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 
 	pilot := s.Config.Auth.Mode == "pilot"
 	if s.Config.Auth.WhitelistRequired() {
-		if len(s.Config.Auth.PilotWhitelist) == 0 || !inList(s.Config.Auth.PilotWhitelist, phone) {
+		allowed := inList(s.Config.Auth.PilotWhitelist, phone)
+		if !allowed && s.LKWhitelist != nil {
+			ok, err := s.LKWhitelist.Allows(ctx, s.Config.Auth.PilotWhitelist, phone)
+			if err != nil {
+				s.Logger.Error("lk whitelist lookup failed", "class", "pilot_lk_allow_failed")
+				return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+			}
+			allowed = ok
+		}
+		if !allowed {
 			return handler.OTPRequestResult{}, apperr.New(http.StatusForbidden, "PILOT_ONLY", "Личный кабинет пока недоступен")
 		}
 	}

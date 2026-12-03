@@ -258,6 +258,7 @@
   <button class="tab" id="tabWaitlist" type="button">Лист ожидания <span class="count" id="waitlistCount">0</span></button>
   <button class="tab" id="tabStaff" type="button" hidden>Сотрудники</button>
   <button class="tab" id="tabPilot" type="button" hidden>Пилот</button>
+  <button class="tab" id="tabPilotLk" type="button" hidden>Пилот ЛК</button>
 </div>
 <p class="note" id="noteSchedule">Ответ из MAX и отметка регистратуры — разные вещи. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
 <div class="schedule-filters" id="scheduleFilters">
@@ -273,7 +274,8 @@
   </label>
 </div>
 <p class="note" id="noteWaitlist" hidden>Отметки ответов пациентов из MAX. Запись в Медиалоге не меняется — отмену или перенос делайте в клиенте</p>
-<p class="note" id="notePilot" hidden>Участники бота MAX: привязка и напоминания. Доступ в личный кабинет настраивается отдельно (AUTH_PILOT_WHITELIST).</p>
+<p class="note" id="notePilot" hidden>Участники бота MAX: привязка и напоминания. Доступ в личный кабинет — вкладка «Пилот ЛК».</p>
+<p class="note" id="notePilotLk" hidden>Допуск к веб-ЛК (:8083). Записи из AUTH_PILOT_WHITELIST нельзя удалить из UI.</p>
 
 <div class="banner" id="banner" role="status"></div>
 
@@ -353,6 +355,19 @@
   <div id="pilotStatus" class="wl-saved"></div>
   <div id="pilotTable"></div>
 </section>
+<section class="pilot-panel" id="pilotLkPanel" hidden>
+  <h2>Пилот ЛК (веб-кабинет)</h2>
+  <p class="pilot-hint" id="pilotLkNote">Управление AUTH_PILOT_WHITELIST + динамический список в SQLite. Записи «из настроек сервера» нельзя убрать кнопкой.</p>
+  <div class="pilot-search">
+    <label>Поиск карточки
+      <input id="pilotLkQuery" autocomplete="off" placeholder="patient_id или телефон" maxlength="32">
+    </label>
+    <button class="btn" type="button" id="pilotLkSearchBtn" style="color:var(--ink);border-color:var(--line)">Найти</button>
+  </div>
+  <div class="pilot-search-hits" id="pilotLkSearchHits"></div>
+  <div id="pilotLkStatus" class="wl-saved"></div>
+  <div id="pilotLkTable"></div>
+</section>
 <div class="modal" id="confirmModal" hidden>
   <div class="modal-card">
     <p id="confirmText"></p>
@@ -380,6 +395,7 @@ const CONFIG = {
   ENDPOINT: '/dashboard/data',
   WAITLIST: '/dashboard/waitlist',
   PILOT: '/dashboard/pilot',
+  PILOT_LK: '/dashboard/pilot-lk',
   POLL_MS: 10000,     // как часто опрашиваем расписание (около 10 с)
   FRESH_MS: 6000,     // сколько подсвечивать изменившуюся запись
   STALE_MS: 15000     // после этого данные считаем устаревшими
@@ -1163,6 +1179,7 @@ function setTab(name) {
   $('tabWaitlist').classList.toggle('active', name === 'waitlist');
   $('tabStaff').classList.toggle('active', name === 'staff');
   $('tabPilot').classList.toggle('active', name === 'pilot');
+  $('tabPilotLk').classList.toggle('active', name === 'pilot-lk');
   $('board').hidden = name !== 'schedule';
   $('noteSchedule').hidden = name !== 'schedule';
   $('scheduleFilters').hidden = name !== 'schedule';
@@ -1171,6 +1188,8 @@ function setTab(name) {
   $('staffPanel').hidden = name !== 'staff';
   $('pilotPanel').hidden = name !== 'pilot';
   $('notePilot').hidden = name !== 'pilot';
+  $('pilotLkPanel').hidden = name !== 'pilot-lk';
+  $('notePilotLk').hidden = name !== 'pilot-lk';
   if (name === 'schedule') {
     document.querySelectorAll('#board .list').forEach(list => {
       const branch = list.closest('.col') && list.closest('.col').dataset.branch;
@@ -1189,6 +1208,10 @@ function setTab(name) {
   }
   if (name === 'pilot') {
     if (dashMe && dashMe.role === 'admin') loadPilot();
+    return;
+  }
+  if (name === 'pilot-lk') {
+    if (dashMe && dashMe.role === 'admin') loadPilotLk();
     return;
   }
   load();
@@ -2045,6 +2068,7 @@ function applyMe(me, epoch) {
   $('adsExport').hidden = !staffTab;
   $('staffForm').hidden = me.role !== 'admin';
   $('tabPilot').hidden = me.role !== 'admin';
+  $('tabPilotLk').hidden = me.role !== 'admin';
 }
 
 async function loadMe() {
@@ -2280,6 +2304,123 @@ async function removePilot(patientId) {
   }
 }
 
+let pilotLkFlight = 0;
+async function loadPilotLk(q) {
+  if (loggingOut) return;
+  pilotLkFlight++;
+  const flight = pilotLkFlight;
+  const epoch = viewEpoch;
+  const box = $('pilotLkTable');
+  const hits = $('pilotLkSearchHits');
+  const status = $('pilotLkStatus');
+  box.replaceChildren();
+  hits.replaceChildren();
+  status.textContent = '';
+  try {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT_LK}${qs}`, {credentials: 'same-origin'});
+    if (flight !== pilotLkFlight || loggingOut) return;
+    if (authStop(res)) return;
+    if (flight !== pilotLkFlight || epoch !== viewEpoch || activeTab !== 'pilot-lk') return;
+    if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
+    const body = res.body;
+    if (!body || !body.success) throw new Error((body && body.error) || 'сервер вернул ошибку');
+    const data = body.data || {};
+    if (data.note) $('pilotLkNote').textContent = data.note;
+    const search = data.search || [];
+    if (q) {
+      if (!search.length) hits.appendChild(el('div', 'empty', 'Ничего не найдено'));
+      search.forEach(card => {
+        const row = el('div', '');
+        row.textContent = `${card.patient_id || '—'} · ${card.full_name || '—'}${card.phone ? ' · ' + card.phone : ''}`;
+        const add = el('button', 'btn');
+        add.type = 'button';
+        add.textContent = 'В ЛК';
+        add.addEventListener('click', () => addPilotLk(card.patient_id, card.phone || q));
+        row.appendChild(add);
+        hits.appendChild(row);
+      });
+    }
+    const parts = data.participants || [];
+    if (!parts.length) {
+      box.appendChild(el('div', 'empty', 'Пока нет допущенных номеров'));
+      return;
+    }
+    const table = el('table', '');
+    const th = el('thead', '');
+    const hr = el('tr', '');
+    ['Телефон', 'patient_id', 'ФИО', 'Источник', ''].forEach(t => hr.appendChild(el('th', '', t)));
+    th.appendChild(hr);
+    table.appendChild(th);
+    const tb = el('tbody', '');
+    parts.forEach(p => {
+      const tr = el('tr', '');
+      tr.appendChild(el('td', '', p.phone || '—'));
+      tr.appendChild(el('td', '', p.patient_id ? String(p.patient_id) : '—'));
+      tr.appendChild(el('td', '', p.full_name || '—'));
+      tr.appendChild(el('td', '', p.from_env ? 'из настроек сервера' : 'из дашборда'));
+      const actions = el('td', '');
+      const rem = el('button', 'btn light');
+      rem.type = 'button';
+      rem.textContent = 'Убрать';
+      if (p.from_env) {
+        rem.disabled = true;
+        rem.title = 'Запись из AUTH_PILOT_WHITELIST — удаление только в .env';
+      } else {
+        rem.addEventListener('click', () => removePilotLk(p.phone));
+      }
+      actions.appendChild(rem);
+      tr.appendChild(actions);
+      tb.appendChild(tr);
+    });
+    table.appendChild(tb);
+    box.appendChild(table);
+  } catch (err) {
+    if (flight !== pilotLkFlight || epoch !== viewEpoch || activeTab !== 'pilot-lk') return;
+    box.appendChild(el('div', 'empty', err.message));
+  }
+}
+
+async function addPilotLk(patientId, phone) {
+  $('pilotLkStatus').textContent = '';
+  try {
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT_LK}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-Dashboard-Request': '1'},
+      body: JSON.stringify({patient_id: patientId || 0, phone: phone || ''})
+    });
+    if (!res || loggingOut) return;
+    if (authStop(res)) return;
+    const body = res.body || {};
+    if (!res.ok || !body.success) throw new Error(body.error || `сервер ответил ${res.status}`);
+    $('pilotLkStatus').textContent = 'Добавлено';
+    loadPilotLk($('pilotLkQuery').value.trim());
+  } catch (err) {
+    $('pilotLkStatus').textContent = err.message;
+  }
+}
+
+async function removePilotLk(phone) {
+  if (!window.confirm('Убрать номер из допуска к веб-ЛК?')) return;
+  $('pilotLkStatus').textContent = '';
+  try {
+    const res = await api(`${CONFIG.API_BASE}${CONFIG.PILOT_LK}/${encodeURIComponent(phone)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: {'X-Dashboard-Request': '1'}
+    });
+    if (!res || loggingOut) return;
+    if (authStop(res)) return;
+    const body = res.body || {};
+    if (!res.ok || !body.success) throw new Error(body.error || `сервер ответил ${res.status}`);
+    $('pilotLkStatus').textContent = 'Убрано';
+    loadPilotLk($('pilotLkQuery').value.trim());
+  } catch (err) {
+    $('pilotLkStatus').textContent = err.message;
+  }
+}
+
 async function updateStaff(id, login, payload) {
   const visit = staffVisit;
   try {
@@ -2378,7 +2519,9 @@ $('tabSchedule').addEventListener('click', () => setTab('schedule'));
 $('tabWaitlist').addEventListener('click', () => setTab('waitlist'));
 $('tabStaff').addEventListener('click', () => setTab('staff'));
 $('tabPilot').addEventListener('click', () => setTab('pilot'));
+$('tabPilotLk').addEventListener('click', () => setTab('pilot-lk'));
 $('pilotSearchBtn').addEventListener('click', () => loadPilot($('pilotQuery').value.trim()));
+$('pilotLkSearchBtn').addEventListener('click', () => loadPilotLk($('pilotLkQuery').value.trim()));
 $('pilotQuery').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); loadPilot($('pilotQuery').value.trim()); }
 });

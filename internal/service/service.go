@@ -44,7 +44,11 @@ type Services struct {
 	WriteLog        *medialogwrite.LogRepo
 	MaxOTP          MaxOTPDeliverer
 	// RateGate overrides SQLite-backed limits in tests; nil → ratelimit.NewStore(SQLite).
-	RateGate  OTPRateGate
+	RateGate OTPRateGate
+	// LKWhitelist optionally extends AUTH_PILOT_WHITELIST with dashboard phones.
+	LKWhitelist interface {
+		Allows(ctx context.Context, envPhones []string, phone string) (bool, error)
+	}
 	book      *bookingState
 	eng       *BookingEngine
 	engOnce   sync.Once

@@ -14,6 +14,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/handler"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/pilot"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/pilotlk"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/ratelimit"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/service"
@@ -68,6 +69,14 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 			Reminder: append([]int64(nil), cfg.ReminderAllowlistPatients...),
 			LinkAll:  cfg.BotLinkAllowAll,
 		},
+	}
+	pilotLKStore := pilotlk.New(svc.SQLite)
+	svc.LKWhitelist = pilotLKStore
+	pilotLKH := handler.PilotLKHandler{
+		Store:     pilotLKStore,
+		EnvPhones: append([]string(nil), cfg.Auth.PilotWhitelist...),
+		Patient:   svc.Repos.Patient,
+		Logger:    logger,
 	}
 
 	// Public
@@ -133,6 +142,9 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.Handle("POST /dashboard/pilot", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Create))))
 	mux.Handle("PATCH /dashboard/pilot/{patient_id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Patch))))
 	mux.Handle("DELETE /dashboard/pilot/{patient_id}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotH.Delete))))
+	mux.Handle("GET /dashboard/pilot-lk", staffMW.Wrap(http.HandlerFunc(pilotLKH.List)))
+	mux.Handle("POST /dashboard/pilot-lk", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotLKH.Create))))
+	mux.Handle("DELETE /dashboard/pilot-lk/{phone}", staffMW.Wrap(middleware.RequireDashboardMutation(http.HandlerFunc(pilotLKH.Delete))))
 
 	cidrNets, err := middleware.ParseCIDRList(cfg.Dashboard.AllowedCIDRs)
 	if err != nil || len(cidrNets) == 0 {

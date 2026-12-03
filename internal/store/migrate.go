@@ -326,6 +326,18 @@ CREATE TABLE IF NOT EXISTS pilot_unlink_events (
 CREATE INDEX IF NOT EXISTS idx_pilot_unlink_patient ON pilot_unlink_events(patient_id)`); err != nil {
 		return fmt.Errorf("pilot unlink index: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS pilot_lk_phones (
+  phone TEXT PRIMARY KEY,
+  patient_id INTEGER NOT NULL DEFAULT 0,
+  comment TEXT NOT NULL DEFAULT '',
+  added_by TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return fmt.Errorf("pilot lk phones: %w", err)
+	}
 	if _, err := PurgeClosedWaitlist(ctx, db, time.Now().UTC()); err != nil {
 		return err
 	}
