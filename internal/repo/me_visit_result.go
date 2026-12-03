@@ -13,19 +13,20 @@ var ErrVisitNotFound = errors.New("visit not found")
 
 // VisitResult is a patient-safe summary of an EMR visit linked to a PLANNING row.
 type VisitResult struct {
-	PlanningID   int64
-	StartsAt     string
-	BranchID     int
-	BranchCode   string
-	DoctorName   string
-	ExamName     string
-	Arrived      bool
-	HasProtocol  bool
+	PlanningID    int64
+	StartsAt      string
+	BranchID      int
+	BranchCode    string
+	DoctorName    string
+	ExamName      string
+	Arrived       bool
+	HasProtocol   bool
 	ProtocolLabel string // human-readable EMR status; empty when unknown
-	SummaryText  string // conclusion / recommendations / description; empty → UI placeholder
+	SummaryText   string // conclusion / recommendations / description; empty → UI placeholder
 }
 
 // VisitResultByPlanningID loads PLANNING (owner-checked) and optional MOTCONSU/DATA22/DATA24 texts (read-only).
+// MOTCONSU is matched only by PLANNING_ID — never by date — so another visit the same day cannot leak text.
 func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, planningID int64) (VisitResult, error) {
 	if patientID <= 0 || planningID <= 0 {
 		return VisitResult{}, ErrVisitNotFound
@@ -80,18 +81,11 @@ SELECT TOP 1
   m.NAPRAV_KOMMENT
 FROM MOTCONSU m
 WHERE m.PATIENTS_ID = @pid
+  AND m.PLANNING_ID = @id
   AND ISNULL(m.REC_STATUS,'') <> 'D'
-  AND (
-    m.PLANNING_ID = @id
-    OR (
-      m.PLANNING_ID IS NULL
-      AND CONVERT(date, m.DATE_CONSULTATION) = CONVERT(date, CONVERT(datetime, @starts, 120))
-    )
-  )
-ORDER BY CASE WHEN m.PLANNING_ID = @id THEN 0 ELSE 1 END, m.MOTCONSU_ID DESC`,
+ORDER BY m.MOTCONSU_ID DESC`,
 		sql.Named("pid", patientID),
 		sql.Named("id", planningID),
-		sql.Named("starts", out.StartsAt),
 	).Scan(&motID, &recStatus, &consStatus, &motif, &history, &examText, &napKom)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, nil
@@ -113,20 +107,30 @@ ORDER BY CASE WHEN m.PLANNING_ID = @id THEN 0 ELSE 1 END, m.MOTCONSU_ID DESC`,
 	}
 
 	var diag, diagComment, itog sql.NullString
-	_ = r.db.QueryRowContext(ctx, `
+	err = r.db.QueryRowContext(ctx, `
 SELECT TOP 1 DIAGNOZ, KOMMENTARIJ, ITOG_ZABOLEVANIQ
 FROM DATA22 WHERE MOTCONSU_ID = @mid`,
 		sql.Named("mid", motID.Int64),
 	).Scan(&diag, &diagComment, &itog)
-	parts = append(parts, trimText(diag), trimText(diagComment), trimText(itog))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return VisitResult{}, fmt.Errorf("visit data22: %w", err)
+	}
+	if err == nil {
+		parts = append(parts, trimText(diag), trimText(diagComment), trimText(itog))
+	}
 
 	var recom, nazn, plan, yavka sql.NullString
-	_ = r.db.QueryRowContext(ctx, `
+	err = r.db.QueryRowContext(ctx, `
 SELECT TOP 1 REKOMENDACII, NAZNAHENIQ_I_REKOMENDACII, PLAN_LEHENIQ, KOMMENTARIY_K_YAVKE2
 FROM DATA24 WHERE MOTCONSU_ID = @mid`,
 		sql.Named("mid", motID.Int64),
 	).Scan(&recom, &nazn, &plan, &yavka)
-	parts = append(parts, trimText(recom), trimText(nazn), trimText(plan), trimText(yavka))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return VisitResult{}, fmt.Errorf("visit data24: %w", err)
+	}
+	if err == nil {
+		parts = append(parts, trimText(recom), trimText(nazn), trimText(plan), trimText(yavka))
+	}
 
 	out.SummaryText = joinNonEmpty(parts)
 	return out, nil
