@@ -19,7 +19,7 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT"}).
 		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf").
-		AddRow(int64(5), "анализ крови.pdf", "PDF").
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf").
 		AddRow(int64(6), "снимок.jpg", "jpg"))
 	r := &MeRepo{db: db}
 	got, err := r.StudiesByPatient(context.Background(), 7)
@@ -106,6 +106,59 @@ func TestStudiesSQL_BindsPatient(t *testing.T) {
 	}
 	if strings.Contains(body, "%q") || strings.Contains(body, "%v") {
 		t.Fatal("study repo must not format raw values")
+	}
+	if !strings.Contains(body, "DATALENGTH(IMAGE)") || !strings.Contains(body, "@max") || !strings.Contains(body, "studyPDFMaxBytes") {
+		t.Fatal("pdf bytes must be capped in SQL before the blob is read")
+	}
+	listEnd := strings.Index(body, "func (r *MeRepo) StudyPDF")
+	list := body
+	if listEnd > 0 {
+		list = body[:listEnd]
+	}
+	if !strings.Contains(list, "SELECT TOP 100") || !strings.Contains(list, "= 'pdf'") {
+		t.Fatal("pdf filter must apply before TOP 100")
+	}
+	if studyPDFMaxBytes != 12<<20 {
+		t.Fatalf("cap=%d", studyPDFMaxBytes)
+	}
+}
+
+func TestStudyPDF_RejectsFalseHeader(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)DATALENGTH\(IMAGE\)`).WillReturnRows(
+		sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte("%PDF_NOT_A_DOCUMENT")),
+	)
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_OversizedSQLNull(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)DATALENGTH\(IMAGE\) BETWEEN 1 AND @max`).WillReturnRows(
+		sqlmock.NewRows([]string{"IMAGE"}).AddRow(nil),
+	)
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestClassifyStudy_KDL(t *testing.T) {
+	kind, title := classifyStudy("КДЛ (Результат исследования).pdf")
+	if kind != "lab" || title != "Лабораторное исследование" {
+		t.Fatalf("%s %s", kind, title)
 	}
 }
 

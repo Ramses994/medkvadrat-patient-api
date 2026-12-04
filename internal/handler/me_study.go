@@ -53,7 +53,7 @@ func (h MeHandler) StudyFile(w http.ResponseWriter, r *http.Request) {
 	blob, err := h.Svc.MeStudyPDF(r.Context(), pid, studyID)
 	if err != nil {
 		if errors.Is(err, repo.ErrStudyNotFound) {
-			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Обследование недоступно")
+			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Файл обследования недоступен.")
 			return
 		}
 		if h.Logger != nil {

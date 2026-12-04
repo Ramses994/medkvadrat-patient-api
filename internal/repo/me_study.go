@@ -32,6 +32,10 @@ SELECT TOP 100
   ISNULL(CAST(EXT AS varchar(16)), '')
 FROM IMAGES
 WHERE PATIENTS_ID = @pid
+  AND (
+    LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'
+    OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'
+  )
 ORDER BY IMAGES_ID DESC`,
 		sql.Named("pid", patientID),
 	)
@@ -66,10 +70,14 @@ func (r *MeRepo) StudyPDF(ctx context.Context, patientID, studyID int64) ([]byte
 	}
 	var blob []byte
 	err := r.db.QueryRowContext(ctx, `
-SELECT IMAGE
+SELECT CASE
+  WHEN DATALENGTH(IMAGE) BETWEEN 1 AND @max THEN IMAGE
+  ELSE NULL
+END
 FROM IMAGES
 WHERE IMAGES_ID = @id
   AND PATIENTS_ID = @pid`,
+		sql.Named("max", studyPDFMaxBytes),
 		sql.Named("id", studyID),
 		sql.Named("pid", patientID),
 	).Scan(&blob)
@@ -79,7 +87,7 @@ WHERE IMAGES_ID = @id
 	if err != nil {
 		return nil, fmt.Errorf("visit study pdf: %w", err)
 	}
-	if len(blob) == 0 || len(blob) > studyPDFMaxBytes || !bytesLookLikePDF(blob) {
+	if !bytesLookLikePDF(blob) {
 		return nil, ErrStudyNotFound
 	}
 	return blob, nil
@@ -98,13 +106,19 @@ func classifyStudy(name string) (kind, title string) {
 	switch {
 	case strings.Contains(n, "экг") || strings.Contains(n, "ecg"):
 		return "ecg", "ЭКГ"
-	case strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
+	case strings.Contains(n, "кдл") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
 		return "lab", "Лабораторное исследование"
 	default:
 		return "study", "Обследование"
 	}
 }
 
+// bytesLookLikePDF accepts only a real header "%PDF-M.m".
+// A prefix such as "%PDF_NOT_A_DOCUMENT" is rejected.
 func bytesLookLikePDF(b []byte) bool {
-	return len(b) >= 4 && string(b[:4]) == "%PDF"
+	if len(b) < 8 || string(b[:5]) != "%PDF-" {
+		return false
+	}
+	major, minor := b[5], b[7]
+	return major >= '0' && major <= '9' && b[6] == '.' && minor >= '0' && minor <= '9'
 }

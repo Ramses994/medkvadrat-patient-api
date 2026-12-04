@@ -60,6 +60,12 @@ func TestStudyFile_ForeignAndMissing(t *testing.T) {
 	if strings.Contains(w.Body.String(), "IMAGES") || strings.Contains(w.Body.String(), ".pdf") {
 		t.Fatalf("body %s", w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), "Файл обследования недоступен.") {
+		t.Fatalf("body %s", w.Body.String())
+	}
+	if strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "application/pdf") {
+		t.Fatal("missing file must not be served as pdf")
+	}
 }
 
 func TestStudyFile_DBErrorLogHasNoRaw(t *testing.T) {
