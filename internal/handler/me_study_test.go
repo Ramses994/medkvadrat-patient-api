@@ -1,0 +1,85 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
+)
+
+type studyErrSvc struct{ fakeMeSvc }
+
+func (studyErrSvc) MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {
+	return nil, errors.New("dial tcp 10.1.1.9:1433 login failed for user sa password secret")
+}
+
+func TestStudyFile_InlineNoStore(t *testing.T) {
+	h := MeHandler{Svc: fakeMeSvc{}}
+	r := httptest.NewRequest(http.MethodGet, "/api/me/studies/7/file?path=/etc/passwd", nil)
+	r.SetPathValue("study_id", "7")
+	r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+	w := httptest.NewRecorder()
+	h.StudyFile(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("content-type %q", ct)
+	}
+	if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("cache %q", cc)
+	}
+	disp := strings.ToLower(w.Header().Get("Content-Disposition"))
+	if strings.Contains(disp, "attachment") || strings.Contains(disp, "filename") {
+		t.Fatalf("disposition %q", disp)
+	}
+	if !bytes.HasPrefix(w.Body.Bytes(), []byte("%PDF")) {
+		t.Fatalf("body %q", w.Body.Bytes())
+	}
+	if strings.Contains(w.Body.String(), "/etc/passwd") {
+		t.Fatal("client path leaked into body")
+	}
+}
+
+func TestStudyFile_ForeignAndMissing(t *testing.T) {
+	h := MeHandler{Svc: fakeMeSvc{}}
+	r := httptest.NewRequest(http.MethodGet, "/api/me/studies/9/file", nil)
+	r.SetPathValue("study_id", "9")
+	r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+	w := httptest.NewRecorder()
+	h.StudyFile(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("code=%d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "IMAGES") || strings.Contains(w.Body.String(), ".pdf") {
+		t.Fatalf("body %s", w.Body.String())
+	}
+}
+
+func TestStudyFile_DBErrorLogHasNoRaw(t *testing.T) {
+	var buf bytes.Buffer
+	h := MeHandler{Svc: studyErrSvc{}, Logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	r := httptest.NewRequest(http.MethodGet, "/api/me/studies/7/file", nil)
+	r.SetPathValue("study_id", "7")
+	r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+	w := httptest.NewRecorder()
+	h.StudyFile(w, r)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("code=%d", w.Code)
+	}
+	logText := buf.String()
+	for _, leak := range []string{"secret", "10.1.1.9", "password", "%v", "dial tcp"} {
+		if strings.Contains(logText, leak) || strings.Contains(w.Body.String(), leak) {
+			t.Fatalf("leak %q log=%s body=%s", leak, logText, w.Body.String())
+		}
+	}
+	if !strings.Contains(logText, "study_read") || !strings.Contains(logText, "patient_id=1548055") {
+		t.Fatalf("log %s", logText)
+	}
+}

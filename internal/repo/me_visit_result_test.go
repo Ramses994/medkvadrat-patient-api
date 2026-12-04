@@ -96,6 +96,22 @@ func TestVisitResultByPlanningID_WithTexts(t *testing.T) {
 			t.Fatalf("summary missing %q: %q", need, got.SummaryText)
 		}
 	}
+	keys := map[string]string{}
+	for _, section := range got.Sections {
+		keys[section.Key] = section.Text
+		if strings.TrimSpace(section.Title) == "" || strings.TrimSpace(section.Text) == "" {
+			t.Fatalf("empty section %+v", section)
+		}
+	}
+	if keys["complaints"] != "Жалоба" || keys["exam"] != "Осмотр ок" {
+		t.Fatalf("sections %+v", got.Sections)
+	}
+	if !strings.Contains(keys["diagnosis"], "Итог") || keys["recommendations"] != "Пить воду" {
+		t.Fatalf("sections %+v", got.Sections)
+	}
+	if _, ok := keys["history"]; ok {
+		t.Fatal("empty history must be omitted")
+	}
 }
 
 func TestVisitResultByPlanningID_Data22Error(t *testing.T) {
@@ -160,7 +176,7 @@ func TestVisitResultByPlanningID_AmbiguousMotconsuEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.HasProtocol || got.SummaryText != "" || got.ProtocolLabel != "" || got.PlanningID != 55 {
+	if got.HasProtocol || got.SummaryText != "" || got.ProtocolLabel != "" || got.PlanningID != 55 || len(got.Sections) != 0 {
 		t.Fatalf("ambiguous motconsu must not pick a protocol: %+v", got)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

@@ -22,6 +22,8 @@ type MeService interface {
 	MeAppointments(ctx context.Context, patientID int64, now time.Time, kind string) ([]repo.PlanningVisit, error)
 	MeVisits(ctx context.Context, patientID int64, from, to time.Time) ([]repo.PlanningVisit, error)
 	MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error)
+	MeStudies(ctx context.Context, patientID int64) ([]repo.Study, error)
+	MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error)
 	LabPanels(ctx context.Context, patientID string, daysBack int) ([]repo.LabPanel, error)
 }
 
@@ -173,17 +175,24 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, out)
 }
 
+type meVisitSectionDTO struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+	Text  string `json:"text"`
+}
+
 type meVisitResultDTO struct {
-	PlanningID    int64        `json:"planning_id"`
-	StartsAt      string       `json:"starts_at"`
-	Branch        *meBranchDTO `json:"branch,omitempty"`
-	Doctor        *meDoctorDTO `json:"doctor,omitempty"`
-	ExamName      *string      `json:"exam_name,omitempty"`
-	Arrived       bool         `json:"arrived"`
-	HasProtocol   bool         `json:"has_protocol"`
-	ProtocolLabel string       `json:"protocol_label,omitempty"`
-	SummaryText   string       `json:"summary_text,omitempty"`
-	EmptyMessage  string       `json:"empty_message,omitempty"`
+	PlanningID    int64               `json:"planning_id"`
+	StartsAt      string              `json:"starts_at"`
+	Branch        *meBranchDTO        `json:"branch,omitempty"`
+	Doctor        *meDoctorDTO        `json:"doctor,omitempty"`
+	ExamName      *string             `json:"exam_name,omitempty"`
+	Arrived       bool                `json:"arrived"`
+	HasProtocol   bool                `json:"has_protocol"`
+	ProtocolLabel string              `json:"protocol_label,omitempty"`
+	SummaryText   string              `json:"summary_text,omitempty"`
+	Sections      []meVisitSectionDTO `json:"sections,omitempty"`
+	EmptyMessage  string              `json:"empty_message,omitempty"`
 }
 
 func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
@@ -227,8 +236,23 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 		ex := row.ExamName
 		out.ExamName = &ex
 	}
-	if !row.HasProtocol || strings.TrimSpace(row.SummaryText) == "" {
+	if len(row.Sections) > 0 {
+		out.Sections = make([]meVisitSectionDTO, 0, len(row.Sections))
+		for _, section := range row.Sections {
+			text := strings.TrimSpace(section.Text)
+			if text == "" {
+				continue
+			}
+			out.Sections = append(out.Sections, meVisitSectionDTO{
+				Key:   section.Key,
+				Title: section.Title,
+				Text:  text,
+			})
+		}
+	}
+	if !row.HasProtocol || strings.TrimSpace(row.SummaryText) == "" || len(out.Sections) == 0 {
 		out.EmptyMessage = "Результат приёма пока не заполнен в медицинской карте."
+		out.Sections = nil
 	}
 	response.OK(w, out)
 }

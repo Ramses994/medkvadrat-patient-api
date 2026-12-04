@@ -1,0 +1,94 @@
+package handler
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/response"
+)
+
+type meStudyDTO struct {
+	ID    int64  `json:"study_id"`
+	Kind  string `json:"kind"`
+	Title string `json:"title"`
+}
+
+func (h MeHandler) Studies(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	rows, err := h.Svc.MeStudies(r.Context(), pid)
+	if err != nil {
+		if h.Logger != nil {
+			h.Logger.Error("me studies failed", "patient_id", pid, "class", "study_read")
+		}
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	out := make([]meStudyDTO, 0, len(rows))
+	for _, row := range rows {
+		title := studyTitle(row.Kind, row.Title)
+		out = append(out, meStudyDTO{ID: row.ID, Kind: studyKind(row.Kind), Title: title})
+	}
+	response.OK(w, out)
+}
+
+func (h MeHandler) StudyFile(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	studyID, err := strconv.ParseInt(r.PathValue("study_id"), 10, 64)
+	if err != nil || studyID <= 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "study_id")
+		return
+	}
+	blob, err := h.Svc.MeStudyPDF(r.Context(), pid, studyID)
+	if err != nil {
+		if errors.Is(err, repo.ErrStudyNotFound) {
+			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Обследование недоступно")
+			return
+		}
+		if h.Logger != nil {
+			h.Logger.Error("me study file failed", "patient_id", pid, "study_id", studyID, "class", "study_read")
+		}
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(blob)
+}
+
+func studyKind(kind string) string {
+	switch kind {
+	case "ecg", "lab", "study":
+		return kind
+	default:
+		return "study"
+	}
+}
+
+func studyTitle(kind, title string) string {
+	switch studyKind(kind) {
+	case "ecg":
+		return "ЭКГ"
+	case "lab":
+		return "Лабораторное исследование"
+	default:
+		if strings.TrimSpace(title) == "Обследование" {
+			return "Обследование"
+		}
+		return "Обследование"
+	}
+}
