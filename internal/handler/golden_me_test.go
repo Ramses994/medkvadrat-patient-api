@@ -50,7 +50,24 @@ func (fakeMeSvc) MeVisitResult(ctx context.Context, patientID, planningID int64)
 		PlanningID: planningID, StartsAt: "2026-06-26 19:30", BranchID: 3, BranchCode: "Куркино",
 		DoctorName: "Гаевой Э.", ExamName: "Приём стоматолога", Arrived: true,
 		HasProtocol: true, ProtocolLabel: "Приём завершён", SummaryText: "Рекомендации: контроль через месяц.",
+		Sections: []repo.VisitSection{{
+			Key: "recommendations", Title: "Рекомендации", Text: "Рекомендации: контроль через месяц.",
+		}},
 	}, nil
+}
+
+func (fakeMeSvc) MeStudies(ctx context.Context, patientID int64) ([]repo.Study, error) {
+	if patientID != 1548055 {
+		return nil, repo.ErrStudyNotFound
+	}
+	return []repo.Study{{ID: 7, Kind: "ecg", Title: "ЭКГ"}}, nil
+}
+
+func (fakeMeSvc) MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {
+	if patientID != 1548055 || studyID != 7 {
+		return nil, repo.ErrStudyNotFound
+	}
+	return []byte("%PDF-1.4\n%owned"), nil
 }
 
 func upcomingPlanningVisits() []repo.PlanningVisit {

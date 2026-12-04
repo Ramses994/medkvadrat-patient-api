@@ -22,7 +22,27 @@ type VisitResult struct {
 	Arrived       bool
 	HasProtocol   bool
 	ProtocolLabel string // human-readable EMR status; empty when unknown
-	SummaryText   string // conclusion / recommendations / description; empty → UI placeholder
+	SummaryText   string // joined non-empty sections; empty → UI placeholder
+	Sections      []VisitSection
+}
+
+// VisitSection is one non-empty block of a visit protocol (complaints, exam, orders, …).
+type VisitSection struct {
+	Key   string
+	Title string
+	Text  string
+}
+
+type visitProtocolTexts struct {
+	Complaints      string
+	History         string
+	Exam            string
+	Diagnosis       string
+	Therapy         string
+	Regimen         string
+	Recommendations string
+	FollowUp        string
+	Referral        string
 }
 
 // VisitResultByPlanningID loads PLANNING (owner-checked) and optional MOTCONSU/DATA22/DATA24 texts (read-only).
@@ -121,41 +141,113 @@ WHERE m.PATIENTS_ID = @pid
 	out.HasProtocol = true
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
-	parts := []string{
-		trimText(motif),
-		trimText(history),
-		trimText(examText),
-		trimText(napKom),
+	data22, err := r.loadVisitColumns(ctx, `
+SELECT DIAGNOZ, KOMMENTARIJ, ITOG_ZABOLEVANIQ
+FROM DATA22 WHERE MOTCONSU_ID = @mid`, motID.Int64, 3, "visit data22")
+	if err != nil {
+		return VisitResult{}, err
+	}
+	data24, err := r.loadVisitColumns(ctx, `
+SELECT REKOMENDACII, NAZNAHENIQ_I_REKOMENDACII, PLAN_LEHENIQ, KOMMENTARIY_K_YAVKE2
+FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
+	if err != nil {
+		return VisitResult{}, err
 	}
 
-	var diag, diagComment, itog sql.NullString
-	err = r.db.QueryRowContext(ctx, `
-SELECT TOP 1 DIAGNOZ, KOMMENTARIJ, ITOG_ZABOLEVANIQ
-FROM DATA22 WHERE MOTCONSU_ID = @mid`,
-		sql.Named("mid", motID.Int64),
-	).Scan(&diag, &diagComment, &itog)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return VisitResult{}, fmt.Errorf("visit data22: %w", err)
-	}
-	if err == nil {
-		parts = append(parts, trimText(diag), trimText(diagComment), trimText(itog))
-	}
-
-	var recom, nazn, plan, yavka sql.NullString
-	err = r.db.QueryRowContext(ctx, `
-SELECT TOP 1 REKOMENDACII, NAZNAHENIQ_I_REKOMENDACII, PLAN_LEHENIQ, KOMMENTARIY_K_YAVKE2
-FROM DATA24 WHERE MOTCONSU_ID = @mid`,
-		sql.Named("mid", motID.Int64),
-	).Scan(&recom, &nazn, &plan, &yavka)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return VisitResult{}, fmt.Errorf("visit data24: %w", err)
-	}
-	if err == nil {
-		parts = append(parts, trimText(recom), trimText(nazn), trimText(plan), trimText(yavka))
-	}
-
-	out.SummaryText = joinNonEmpty(parts)
+	out.Sections = assembleVisitSections(visitProtocolTexts{
+		Complaints:      trimText(motif),
+		History:         trimText(history),
+		Exam:            trimText(examText),
+		Diagnosis:       joinColumn(data22, 0, 1, 2),
+		Therapy:         joinColumn(data24, 1),
+		Regimen:         joinColumn(data24, 2),
+		Recommendations: joinColumn(data24, 0),
+		FollowUp:        joinColumn(data24, 3),
+		Referral:        trimText(napKom),
+	})
+	out.SummaryText = joinSectionText(out.Sections)
 	return out, nil
+}
+
+func (r *MeRepo) loadVisitColumns(ctx context.Context, query string, motID int64, n int, label string) ([][]string, error) {
+	rows, err := r.db.QueryContext(ctx, query, sql.Named("mid", motID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	defer rows.Close()
+	var out [][]string
+	for rows.Next() {
+		vals := make([]sql.NullString, n)
+		dest := make([]any, n)
+		for i := range vals {
+			dest[i] = &vals[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("%s: %w", label, err)
+		}
+		line := make([]string, n)
+		for i := range vals {
+			line[i] = trimText(vals[i])
+		}
+		out = append(out, line)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	return out, nil
+}
+
+func assembleVisitSections(t visitProtocolTexts) []VisitSection {
+	specs := []struct {
+		key   string
+		title string
+		text  string
+	}{
+		{"complaints", "Жалобы", t.Complaints},
+		{"history", "Анамнез", t.History},
+		{"exam", "Осмотр", t.Exam},
+		{"diagnosis", "Диагноз", t.Diagnosis},
+		{"therapy", "Медикаментозная терапия", t.Therapy},
+		{"regimen", "Режим", t.Regimen},
+		{"recommendations", "Рекомендации", t.Recommendations},
+		{"follow_up", "Комментарий к явке", t.FollowUp},
+		{"referral", "Направления", t.Referral},
+	}
+	out := make([]VisitSection, 0, len(specs))
+	for _, spec := range specs {
+		text := strings.TrimSpace(spec.text)
+		if text == "" {
+			continue
+		}
+		out = append(out, VisitSection{Key: spec.key, Title: spec.title, Text: text})
+	}
+	return out
+}
+
+func joinColumn(rows [][]string, indexes ...int) string {
+	var parts []string
+	for _, row := range rows {
+		for _, idx := range indexes {
+			if idx < 0 || idx >= len(row) {
+				continue
+			}
+			if text := strings.TrimSpace(row[idx]); text != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	return joinNonEmpty(parts)
+}
+
+func joinSectionText(sections []VisitSection) string {
+	parts := make([]string, 0, len(sections))
+	for _, section := range sections {
+		parts = append(parts, section.Text)
+	}
+	return joinNonEmpty(parts)
 }
 
 func trimText(ns sql.NullString) string {
