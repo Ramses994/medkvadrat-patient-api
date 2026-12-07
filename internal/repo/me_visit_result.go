@@ -177,6 +177,7 @@ WHERE m.PATIENTS_ID = @pid
     )
   )`,
 			sql.Named("pid", patientID),
+			sql.Named("id", planningID),
 			sql.Named("start", out.StartsAt),
 		)
 		if errors.Is(err, sql.ErrNoRows) {

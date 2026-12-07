@@ -275,7 +275,11 @@ func TestVisitResultByPlanningID_UnlinkedWithinMinutes(t *testing.T) {
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}))
-	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL`).WillReturnRows(sqlmock.NewRows([]string{
+	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL[\s\S]*m\.PLANNING_ID = 0`).WithArgs(
+		sql.Named("pid", int64(7)),
+		sql.Named("id", int64(55)),
+		sql.Named("start", "2026-06-01 10:00"),
+	).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", "Жалоба без связи", "", "", ""))
 	mock.ExpectQuery(`(?s)ps\.MEDECINS_ID = m\.MEDECINS_ID`).WillReturnRows(sqlmock.NewRows([]string{"PLANNING_ID"}).AddRow(int64(55)))
@@ -288,6 +292,9 @@ func TestVisitResultByPlanningID_UnlinkedWithinMinutes(t *testing.T) {
 	}
 	if !got.HasProtocol || !strings.Contains(got.SummaryText, "Жалоба без связи") {
 		t.Fatalf("%+v", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -304,7 +311,11 @@ func TestVisitResultByPlanningID_UnlinkedAmbiguous(t *testing.T) {
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}))
-	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL`).WillReturnRows(sqlmock.NewRows([]string{
+	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL[\s\S]*m\.PLANNING_ID = 0`).WithArgs(
+		sql.Named("pid", int64(7)),
+		sql.Named("id", int64(55)),
+		sql.Named("start", "2026-06-01 10:00"),
+	).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(1), "A", "C", "one", "", "", "").AddRow(int64(2), "A", "C", "two", "", "", ""))
 	r := &MeRepo{db: db}
@@ -314,6 +325,9 @@ func TestVisitResultByPlanningID_UnlinkedAmbiguous(t *testing.T) {
 	}
 	if got.HasProtocol || got.SummaryText != "" {
 		t.Fatalf("ambiguous unlinked charts must not be shown: %+v", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -330,7 +344,11 @@ func TestVisitResultByPlanningID_CompetingBookings(t *testing.T) {
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}))
-	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL`).WillReturnRows(sqlmock.NewRows([]string{
+	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL[\s\S]*m\.PLANNING_ID = 0`).WithArgs(
+		sql.Named("pid", int64(7)),
+		sql.Named("id", int64(55)),
+		sql.Named("start", "2026-06-01 10:00"),
+	).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", "shared", "", "", ""))
 	mock.ExpectQuery(`(?s)ps\.MEDECINS_ID = m\.MEDECINS_ID`).WillReturnRows(sqlmock.NewRows([]string{"PLANNING_ID"}).
@@ -507,5 +525,55 @@ func TestConsultationInPlanningWindow_HalfHour(t *testing.T) {
 	evening := time.Date(2026, 7, 27, 19, 30, 0, 0, time.UTC)
 	if !consultationInPlanningWindow(evening, evening.Add(5*time.Minute)) {
 		t.Fatal("19:30 slot includes a chart five minutes later")
+	}
+}
+
+func TestVisitResultFallback_BindsPlanningID(t *testing.T) {
+	const fallback = `(?s)m\.PLANNING_ID IS NULL[\s\S]*m\.PLANNING_ID = 0[\s\S]*DATEADD\(minute, -10[\s\S]*m\.DATE_CONSULTATION < DATEADD\(minute, 10`
+	cases := []struct {
+		name  string
+		start string
+		id    int64
+	}{
+		{name: "half-hour 15:30", start: "2026-07-27 15:30", id: 30},
+		{name: "half-hour 19:30", start: "2026-07-27 19:30", id: 19},
+		{name: "far edge anchor", start: "2026-07-27 15:40:00", id: 40},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+			mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
+				tc.id, tc.start, int64(106), "К", "П", "П", "", "X", int64(1),
+			))
+			mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
+				"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
+			}))
+			mock.ExpectQuery(fallback).WithArgs(
+				sql.Named("pid", int64(7)),
+				sql.Named("id", tc.id),
+				sql.Named("start", tc.start),
+			).WillReturnRows(sqlmock.NewRows([]string{
+				"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
+			}).AddRow(int64(77), "A", "C", "слот", "", "", ""))
+			mock.ExpectQuery(`(?s)ps\.MEDECINS_ID = m\.MEDECINS_ID`).WillReturnRows(sqlmock.NewRows([]string{"PLANNING_ID"}).AddRow(tc.id))
+			mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnError(sql.ErrNoRows)
+			mock.ExpectQuery(`(?s)FROM DATA24`).WillReturnError(sql.ErrNoRows)
+			r := &MeRepo{db: db}
+			got, err := r.VisitResultByPlanningID(context.Background(), 7, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.HasProtocol || !strings.Contains(got.SummaryText, "слот") {
+				t.Fatalf("%+v", got)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
