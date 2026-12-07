@@ -1,0 +1,177 @@
+package repo
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+)
+
+func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT"}).
+		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf").
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf").
+		AddRow(int64(6), "снимок.jpg", "jpg"))
+	r := &MeRepo{db: db}
+	got, err := r.StudiesByPatient(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("%+v", got)
+	}
+	if got[0].Kind != "ecg" || got[0].Title != "ЭКГ" || strings.Contains(got[0].Title, "pdf") {
+		t.Fatalf("%+v", got[0])
+	}
+	if got[1].Kind != "lab" || got[1].Title != "Лабораторное исследование" {
+		t.Fatalf("%+v", got[1])
+	}
+}
+
+func TestStudyPDF_OwnerAndMagic(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(
+		sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte("%PDF-1.4\nok")),
+	)
+	r := &MeRepo{db: db}
+	got, err := r.StudyPDF(context.Background(), 7, 4)
+	if err != nil || string(got) != "%PDF-1.4\nok" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestStudyPDF_EmptyIsNotFound(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM IMAGES`).WillReturnRows(sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte{}))
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_ForeignMissing(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnError(sql.ErrNoRows)
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 99)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_DBError(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM IMAGES`).WillReturnError(errors.New("driver boom"))
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if err == nil || errors.Is(err, ErrStudyNotFound) || !strings.Contains(err.Error(), "visit study pdf") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudiesSQL_BindsPatient(t *testing.T) {
+	src, err := os.ReadFile("me_study.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	if strings.Count(body, "PATIENTS_ID = @pid") < 2 {
+		t.Fatal("list and pdf must filter by patient")
+	}
+	if strings.Contains(body, "%q") || strings.Contains(body, "%v") {
+		t.Fatal("study repo must not format raw values")
+	}
+	if !strings.Contains(body, "DATALENGTH(IMAGE)") || !strings.Contains(body, "@max") || !strings.Contains(body, "studyPDFMaxBytes") {
+		t.Fatal("pdf bytes must be capped in SQL before the blob is read")
+	}
+	listEnd := strings.Index(body, "func (r *MeRepo) StudyPDF")
+	list := body
+	if listEnd > 0 {
+		list = body[:listEnd]
+	}
+	if !strings.Contains(list, "SELECT TOP 100") || !strings.Contains(list, "= 'pdf'") {
+		t.Fatal("pdf filter must apply before TOP 100")
+	}
+	if studyPDFMaxBytes != 12<<20 {
+		t.Fatalf("cap=%d", studyPDFMaxBytes)
+	}
+}
+
+func TestStudyPDF_RejectsFalseHeader(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)DATALENGTH\(IMAGE\)`).WillReturnRows(
+		sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte("%PDF_NOT_A_DOCUMENT")),
+	)
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_OversizedSQLNull(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)DATALENGTH\(IMAGE\) BETWEEN 1 AND @max`).WillReturnRows(
+		sqlmock.NewRows([]string{"IMAGE"}).AddRow(nil),
+	)
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestClassifyStudy_KDL(t *testing.T) {
+	kind, title := classifyStudy("КДЛ (Результат исследования).pdf")
+	if kind != "lab" || title != "Лабораторное исследование" {
+		t.Fatalf("%s %s", kind, title)
+	}
+}
+
+func TestAssembleVisitSections_SkipsEmpty(t *testing.T) {
+	got := assembleVisitSections(visitProtocolTexts{
+		Complaints: "боль",
+		Regimen:    "постельный",
+		FollowUp:   "через 2 недели",
+	})
+	if len(got) != 3 {
+		t.Fatalf("%+v", got)
+	}
+	if got[0].Key != "complaints" || got[1].Key != "regimen" || got[2].Key != "follow_up" {
+		t.Fatalf("%+v", got)
+	}
+}
