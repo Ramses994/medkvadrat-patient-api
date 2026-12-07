@@ -349,11 +349,11 @@ func TestOTP_Max_CancelCleansOTP(t *testing.T) {
 
 func expectOTPPatients(mock sqlmock.Sqlmock, rows []otpRow) {
 	rr := sqlmock.NewRows([]string{
-		"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+		"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "POCHTA", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
 	})
 	adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, row := range rows {
-		rr.AddRow(row.id, "Profile", "", "", row.email, adultBirth, 0, 0, "79990000000", "", "")
+		rr.AddRow(row.id, "Profile", "", "", row.pochta, row.email, adultBirth, 0, 0, "79990000000", "", "")
 	}
 	mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
 }
@@ -377,4 +377,3 @@ func TestOTP_Max_HTTPHandlerChannel(t *testing.T) {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }
-

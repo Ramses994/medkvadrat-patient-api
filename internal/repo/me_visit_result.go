@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -114,10 +113,10 @@ WHERE m.PATIENTS_ID = @pid
 		id       sql.NullInt64
 		rec      sql.NullString
 		cons     sql.NullString
-		motif    sql.NullString
-		history  sql.NullString
-		examText sql.NullString
-		napKom   sql.NullString
+		motif    textValue
+		history  textValue
+		examText textValue
+		napKom   textValue
 	}
 	loadHits := func(query string, args ...any) ([]motHit, error) {
 		rows, qerr := r.db.QueryContext(ctx, query, args...)
@@ -309,7 +308,7 @@ func (r *MeRepo) loadVisitColumns(ctx context.Context, query string, motID int64
 	defer rows.Close()
 	var out [][]string
 	for rows.Next() {
-		vals := make([]sql.NullString, n)
+		vals := make([]textValue, n)
 		dest := make([]any, n)
 		for i := range vals {
 			dest[i] = &vals[i]
@@ -382,7 +381,31 @@ func joinSectionText(sections []VisitSection) string {
 	return joinNonEmpty(parts)
 }
 
-func trimText(ns sql.NullString) string {
+var errVisitText = errors.New("visit text")
+
+// textValue accepts the string and byte forms the SQL driver returns for nvarchar(max).
+type textValue struct {
+	Valid  bool
+	String string
+}
+
+func (t *textValue) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		*t = textValue{}
+		return nil
+	case string:
+		*t = textValue{Valid: true, String: v}
+		return nil
+	case []byte:
+		*t = textValue{Valid: true, String: string(v)}
+		return nil
+	default:
+		return errVisitText
+	}
+}
+
+func trimText(ns textValue) string {
 	if !ns.Valid {
 		return ""
 	}
@@ -411,98 +434,32 @@ type chartExtra struct {
 	Procedures       string
 }
 
-// loadChartExtra reads allowlisted MOTCONSU columns after a catalog check.
-// A column the catalog does not list is skipped. A failed catalog or column read fails the visit.
+// loadChartExtra reads the confirmed anamnesis columns. A failed read fails the visit.
 var loadChartExtra = loadVisitChartExtra
 
-var motconsuExtraColumns = []string{"OBHIJ_ANAMNEZ", "EPIDANAMNEZ", "MANIPULQCII"}
-
 func loadVisitChartExtra(ctx context.Context, db *sql.DB, patientID, motID int64) (chartExtra, error) {
-	cols, err := motconsuExtraColumnsPresent(ctx, db)
+	var general, epidemic, procedures textValue
+	err := db.QueryRowContext(ctx, `
+SELECT
+  CAST(OBHIJ_ANAMNEZ AS nvarchar(max)),
+  CAST(EPIDANAMNEZ AS nvarchar(max)),
+  CAST(MANIPULQCII AS nvarchar(max))
+FROM MOTCONSU
+WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	).Scan(&general, &epidemic, &procedures)
+	if errors.Is(err, sql.ErrNoRows) {
+		return chartExtra{}, nil
+	}
 	if err != nil {
 		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", errors.Join(ErrVisitSchema, err))
 	}
-	if len(cols) == 0 {
-		return chartExtra{}, nil
-	}
-	selects := make([]string, len(cols))
-	for i, col := range cols {
-		selects[i] = "CAST(" + col + " AS nvarchar(max))"
-	}
-	row := db.QueryRowContext(ctx,
-		"SELECT "+strings.Join(selects, ", ")+" FROM MOTCONSU WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'",
-		sql.Named("mid", motID),
-		sql.Named("pid", patientID),
-	)
-	vals := make([]sql.NullString, len(cols))
-	dest := make([]any, len(cols))
-	for i := range vals {
-		dest[i] = &vals[i]
-	}
-	if err := row.Scan(dest...); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return chartExtra{}, nil
-		}
-		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", err)
-	}
-	var extra chartExtra
-	for i, col := range cols {
-		text := trimText(vals[i])
-		switch col {
-		case "OBHIJ_ANAMNEZ":
-			extra.GeneralAnamnesis = text
-		case "EPIDANAMNEZ":
-			extra.Epidemic = text
-		case "MANIPULQCII":
-			extra.Procedures = text
-		default:
-			return chartExtra{}, fmt.Errorf("visit anamnesis: %w", ErrVisitSchema)
-		}
-	}
-	return extra, nil
-}
-
-var (
-	extraColMu    sync.Mutex
-	extraColReady bool
-	extraColNames []string
-)
-
-func motconsuExtraColumnsPresent(ctx context.Context, db *sql.DB) ([]string, error) {
-	extraColMu.Lock()
-	defer extraColMu.Unlock()
-	if extraColReady {
-		return extraColNames, nil
-	}
-	rows, err := db.QueryContext(ctx, `
-SELECT COLUMN_NAME
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'MOTCONSU'
-  AND COLUMN_NAME IN (N'OBHIJ_ANAMNEZ', N'EPIDANAMNEZ', N'MANIPULQCII')`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	found := map[string]struct{}{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		found[strings.ToUpper(strings.TrimSpace(name))] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	present := make([]string, 0, len(motconsuExtraColumns))
-	for _, candidate := range motconsuExtraColumns {
-		if _, ok := found[candidate]; ok {
-			present = append(present, candidate)
-		}
-	}
-	extraColNames = present
-	extraColReady = true
-	return extraColNames, nil
+	return chartExtra{
+		GeneralAnamnesis: trimText(general),
+		Epidemic:         trimText(epidemic),
+		Procedures:       trimText(procedures),
+	}, nil
 }
 
 func protocolLabel(recStatus, consStatus string) string {

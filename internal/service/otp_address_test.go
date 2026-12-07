@@ -209,6 +209,7 @@ func pilotMode(s *Services) {
 type otpRow struct {
 	id        int64
 	email     string
+	pochta    string
 	birth     any // time.Time or nil; empty means adult default for fixtures
 	noDefault bool
 }
@@ -231,7 +232,7 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 	t.Cleanup(func() { _ = mssql.Close() })
 	if rows != nil {
 		rr := sqlmock.NewRows([]string{
-			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "POCHTA", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
 		})
 		adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
 		for _, row := range rows {
@@ -241,7 +242,7 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 			} else if row.birth != nil {
 				birth = row.birth
 			}
-			rr.AddRow(row.id, "Profile", "", "", row.email, birth, 0, 0, "79990000000", "", "")
+			rr.AddRow(row.id, "Profile", "", "", row.pochta, row.email, birth, 0, 0, "79990000000", "", "")
 		}
 		mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
 	}
@@ -288,6 +289,20 @@ func requestOTP(s *Services) (handler.OTPRequestResult, error) {
 }
 
 func waitOTPMail(s *Services) { s.otpMail().pending.Wait() }
+
+func TestOTP_ChartMailboxIsUsedWhenLegacyIsEmpty(t *testing.T) {
+	s, _, sent := otpService(t, []otpRow{{id: 11, pochta: "card@example.test"}})
+	res, err := requestOTP(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Delivery != "email" || sent["card@example.test"] == "" {
+		t.Fatal("a chart mailbox must receive the code when the legacy column is empty")
+	}
+	if _, ok := sent[""]; ok {
+		t.Fatal("empty address was mailed")
+	}
+}
 
 func tokenPatient(t *testing.T, db *sql.DB) int64 {
 	t.Helper()

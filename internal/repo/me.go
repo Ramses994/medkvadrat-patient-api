@@ -28,22 +28,24 @@ func (r *MeRepo) Profile(ctx context.Context, patientID int64) (Profile, error) 
 	p.PatientID = patientID
 	var birthText sql.NullString
 	var neLe sql.NullTime
-	var nom, prenom, patronyme string
+	var nom, prenom, patronyme, pochta, legacy string
 	err := r.db.QueryRowContext(ctx, `
 SELECT
   ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,''),
   ISNULL(MOBIL_TELEFON, ISNULL(TEL, ISNULL(RAB_TEL,''))) AS PHONE,
   NE_LE,
   GOD_ROGDENIQ AS BIRTH_TEXT,
+  ISNULL(ELEKTRONNAYA_POCHTA,'') AS POCHTA,
   ISNULL(EMAIL,'') AS EMAIL
 FROM PATIENTS
 WHERE PATIENTS_ID = @id`,
 		sql.Named("id", patientID),
-	).Scan(&nom, &prenom, &patronyme, &p.Phone, &neLe, &birthText, &p.Email)
+	).Scan(&nom, &prenom, &patronyme, &p.Phone, &neLe, &birthText, &pochta, &legacy)
 	if err != nil {
 		return Profile{}, err
 	}
 	p.FullName = PatientDisplayName(nom, prenom, patronyme)
+	p.Email = ChartEmail(pochta, legacy)
 	if neLe.Valid {
 		t := neLe.Time
 		if y := t.Year(); y >= 1800 && y <= 2200 {
