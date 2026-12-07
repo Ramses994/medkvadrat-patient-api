@@ -11,6 +11,45 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func init() {
+	loadStudySQL = func(context.Context, *sql.DB) (studySQL, error) {
+		return defaultStudySQL(), nil
+	}
+}
+
+func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
+	})
+	if !ok || plan.list != studyListSQL || plan.pdf != studyPDFSQL {
+		t.Fatal("classic IMAGES columns must keep the capped PDF query")
+	}
+}
+
+func TestBuildStudySQL_NameWithoutExt(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "PICTURE": "varbinary",
+	})
+	if !ok {
+		t.Fatal("expected a plan")
+	}
+	if strings.Contains(plan.list, "EXT") {
+		t.Fatal("missing EXT must not be selected")
+	}
+	if !strings.Contains(plan.list, "LIKE '%.pdf'") || !strings.Contains(plan.pdf, "DATALENGTH(PICTURE)") {
+		t.Fatalf("plan=%+v", plan)
+	}
+	if strings.Contains(plan.pdf, "PATH") {
+		t.Fatal("a path column must not be read")
+	}
+}
+
+func TestBuildStudySQL_RejectsUnknownTable(t *testing.T) {
+	if _, ok := buildStudySQL(map[string]string{"NAME": "varchar"}); ok {
+		t.Fatal("IMAGES_ID and PATIENTS_ID are required")
+	}
+}
+
 func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {

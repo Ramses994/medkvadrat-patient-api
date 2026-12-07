@@ -92,7 +92,16 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 		}
 	}
 
-	client, err := smtp.NewClient(conn, host)
+	var nc net.Conn = conn
+	if c.cfg.TLSMode == "tls" {
+		tc := tls.Client(nc, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		if err := tc.HandshakeContext(ctx); err != nil {
+			return fmt.Errorf("smtp tls: %w", err)
+		}
+		nc = tc
+	}
+
+	client, err := smtp.NewClient(nc, host)
 	if err != nil {
 		return fmt.Errorf("smtp client: %w", err)
 	}
@@ -100,13 +109,10 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 
 	if c.cfg.TLSMode == "starttls" {
 		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
 				return fmt.Errorf("smtp starttls: %w", err)
 			}
 		}
-	} else if c.cfg.TLSMode == "tls" {
-		// For implicit TLS we'd need to dial with tls; not implemented in MVP.
-		return fmt.Errorf("smtp tls mode not supported: %s", c.cfg.TLSMode)
 	}
 
 	if c.cfg.User != "" {

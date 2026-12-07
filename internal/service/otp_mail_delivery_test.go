@@ -122,23 +122,32 @@ func TestOTPMail_ExpiredBeforeSendCleans(t *testing.T) {
 	_ = s.enqueueOTPMail(otpMailJob{requestID: "pad1", recipients: []otpMailRecipient{{email: "p@example.com", code: "1"}}, expiresAt: start.Add(time.Hour)})
 	_ = s.enqueueOTPMail(otpMailJob{requestID: "pad2", recipients: []otpMailRecipient{{email: "p@example.com", code: "2"}}, expiresAt: start.Add(time.Hour)})
 
-	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.9", "email")
-	if err != nil {
-		t.Fatal(err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.9", "email")
+		done <- err
+	}()
+	deadlineQueued := time.Now().Add(2 * time.Second)
+	for otpRowCount(t, lite) == 0 {
+		if time.Now().After(deadlineQueued) {
+			t.Fatal("otp was not queued")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	// Expire the real job while it waits behind pads (OTP TTL is 300s by default).
 	offset.Store(int64(10 * time.Minute))
 	close(release)
+	if err := <-done; !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
+		t.Fatalf("err=%v", err)
+	}
 	waitOTPMail(s)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		var n int
-		_ = lite.QueryRow(`SELECT COUNT(*) FROM otp_requests WHERE request_id=?`, res.RequestID).Scan(&n)
-		if n == 0 {
+		if otpRowCount(t, lite) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("otp %s still present", res.RequestID)
+			t.Fatal("otp still present")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -148,7 +157,7 @@ func TestOTPMail_ExpiredBeforeSendCleans(t *testing.T) {
 		t.Fatalf("reservations=%d", reserved)
 	}
 	log := out.String()
-	if !strings.Contains(log, "reason=expired") || !strings.Contains(log, res.RequestID) {
+	if !strings.Contains(log, "reason=expired") {
 		t.Fatalf("log:\n%s", log)
 	}
 	assertLogNoPII(t, log)
@@ -171,10 +180,9 @@ func TestOTPMail_SMTPFailCleansAndFreesQuota(t *testing.T) {
 		expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
 	}
 	for i := 0; i < 5; i++ {
-		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.10", "email"); err != nil {
+		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.10", "email"); !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
 			t.Fatalf("req #%d: %v", i, err)
 		}
-		waitOTPMail(s)
 	}
 	if n := otpRowCount(t, lite); n != 0 {
 		t.Fatalf("otp rows=%d", n)
@@ -211,11 +219,10 @@ func TestOTPMail_AllRecipientsFailCleans(t *testing.T) {
 		return errors.New("smtp down")
 	}
 
-	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.11", "email")
-	if err != nil {
-		t.Fatal(err)
+	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.11", "email")
+	if !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
+		t.Fatalf("err=%v", err)
 	}
-	waitOTPMail(s)
 	if calls.Load() != 2 {
 		t.Fatalf("smtp calls=%d", calls.Load())
 	}
@@ -226,7 +233,6 @@ func TestOTPMail_AllRecipientsFailCleans(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	_ = res
 	assertLogNoPII(t, out.String())
 }
 
@@ -319,10 +325,9 @@ func TestOTPMail_SMTPFailThenMaxUsesFreedSlot(t *testing.T) {
 	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
 
 	sendOTPMail = func(context.Context, *Services, string, string) error { return errors.New("smtp down") }
-	if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.14", "email"); err != nil {
-		t.Fatal(err)
+	if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.14", "email"); !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
+		t.Fatalf("err=%v", err)
 	}
-	waitOTPMail(s)
 
 	s.MaxOTP = &mockMaxOTP{}
 	if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.14", "max"); err != nil {

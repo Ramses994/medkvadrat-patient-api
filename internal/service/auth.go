@@ -132,7 +132,7 @@ func normalizeOTPChannel(raw string) (string, error) {
 func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.Time, pilot bool, window time.Duration, phoneLimit int, rl OTPRateGate) (handler.OTPRequestResult, error) {
 	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
 	if err != nil {
-		s.Logger.Error("otp patients query failed", "err", err)
+		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", otpChannelEmail)
 		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
 	}
 	pats = repo.FilterAdultOTPPatients(pats, now)
@@ -211,17 +211,19 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 			}
 			recipients = append(recipients, otpMailRecipient{email: g.email, code: codes[i]})
 		}
-		if len(recipients) > 0 {
-			if err := s.enqueueOTPMail(otpMailJob{
-				requestID:     reqID,
-				reservationID: reservationID,
-				recipients:    recipients,
-				expiresAt:     expiresAt,
-			}); err != nil {
+		if len(recipients) == 0 {
+			if len(pats) > 0 {
 				s.cleanupEmailDelivery(ctx, reqID, reservationID)
-				s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "queue_failed", "request_id", reqID)
-				return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "INTERNAL", "Не получилось отправить код, попробуйте позже")
+				s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "email_missing", "request_id", reqID)
+				return handler.OTPRequestResult{}, apperr.New(http.StatusUnprocessableEntity, "EMAIL_MISSING", "В медицинской карте не указан e-mail. Выберите вход через MAX.")
 			}
+		} else if err := s.deliverOTPMail(ctx, otpMailJob{
+			requestID:     reqID,
+			reservationID: reservationID,
+			recipients:    recipients,
+			expiresAt:     expiresAt,
+		}); err != nil {
+			return handler.OTPRequestResult{}, err
 		}
 	}
 
@@ -1000,6 +1002,27 @@ func addressHasPatient(groups []otp.AddressGroup, patientID int64) bool {
 		}
 	}
 	return false
+}
+
+// deliverOTPMail queues the letters and waits until the worker accepts at least one.
+// A queue rejection or a send that delivers nothing is an error the caller can show;
+// the worker already removes the code when nothing was delivered.
+func (s *Services) deliverOTPMail(ctx context.Context, job otpMailJob) error {
+	job.result = make(chan int, 1)
+	if err := s.enqueueOTPMail(job); err != nil {
+		s.cleanupEmailDelivery(ctx, job.requestID, job.reservationID)
+		s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "queue_failed", "request_id", job.requestID)
+		return apperr.New(http.StatusServiceUnavailable, "INTERNAL", "Не получилось отправить код, попробуйте позже")
+	}
+	select {
+	case n := <-job.result:
+		if n > 0 {
+			return nil
+		}
+	case <-ctx.Done():
+	}
+	s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "not_delivered", "request_id", job.requestID)
+	return apperr.New(http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE", "Не получилось отправить код на e-mail. Попробуйте позже или выберите вход через MAX.")
 }
 
 func codeHashes(groups []otp.AddressGroup) []string {
