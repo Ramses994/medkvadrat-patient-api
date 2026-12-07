@@ -20,15 +20,71 @@ func init() {
 func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
 	plan, ok := buildStudySQL(map[string]string{
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
+		"PUBLISHED": "bit", "EXTERNALFILE": "bit",
 	})
 	if !ok || plan.list != studyListSQL || plan.pdf != studyPDFSQL {
 		t.Fatal("classic IMAGES columns must keep the capped PDF query")
 	}
 }
 
+func TestBuildStudySQL_MissingPublishedStaysClosed(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
+		"EXTERNALFILE": "bit",
+	})
+	if !ok {
+		t.Fatal("a readable catalog without PUBLISHED is a closed plan, not a schema error")
+	}
+	if strings.Contains(plan.list, "PUBLISHED") || strings.Contains(plan.pdf, "PUBLISHED") ||
+		strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.pdf, "ExternalFile") ||
+		strings.Contains(plan.list, "IMAGE") || strings.Contains(plan.pdf, "IMAGE") {
+		t.Fatal("publication that cannot be checked must not query the table columns")
+	}
+	if !strings.Contains(plan.list, "1 = 0") || !strings.Contains(plan.pdf, "1 = 0") {
+		t.Fatal("an unverified publication flag must match nothing")
+	}
+}
+
+func TestBuildStudySQL_MissingExternalFileKeepsPublished(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
+		"PUBLISHED": "bit",
+	})
+	if !ok || !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(plan.pdf, "ISNULL(PUBLISHED, 0) = 1") {
+		t.Fatal("PUBLISHED must stay in the query when the catalog lists it")
+	}
+	if strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.pdf, "ExternalFile") {
+		t.Fatal("ExternalFile must not be queried when the catalog does not list it")
+	}
+	if !strings.Contains(plan.pdf, "DATALENGTH(IMAGE)") || !strings.Contains(plan.pdf, "@max") {
+		t.Fatal("the blob cap stays when the binary column exists")
+	}
+}
+
+func TestBuildStudySQL_MissingName(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "EXT": "varchar", "IMAGE": "image", "PUBLISHED": "bit",
+	})
+	if !ok || strings.Contains(plan.list, "NAME") || !strings.Contains(plan.list, "= 'pdf'") {
+		t.Fatal("a missing NAME column must not be selected")
+	}
+}
+
+func TestBuildStudySQL_MissingImage(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "PUBLISHED": "bit",
+	})
+	if !ok || strings.Contains(plan.pdf, "DATALENGTH") || !strings.Contains(plan.pdf, "1 = 0") {
+		t.Fatal("without a binary column the PDF read must match nothing")
+	}
+	if !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
+		t.Fatal("the list still requires the publication flag")
+	}
+}
+
 func TestBuildStudySQL_NameWithoutExt(t *testing.T) {
 	plan, ok := buildStudySQL(map[string]string{
-		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "PICTURE": "varbinary",
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "PICTURE": "varbinary", "PUBLISHED": "bit",
 	})
 	if !ok {
 		t.Fatal("expected a plan")
@@ -39,8 +95,30 @@ func TestBuildStudySQL_NameWithoutExt(t *testing.T) {
 	if !strings.Contains(plan.list, "LIKE '%.pdf'") || !strings.Contains(plan.pdf, "DATALENGTH(PICTURE)") {
 		t.Fatalf("plan=%+v", plan)
 	}
-	if strings.Contains(plan.pdf, "PATH") {
+	if strings.Contains(plan.pdf, "PATH") || strings.Contains(plan.list, "ExternalFile") {
 		t.Fatal("a path column must not be read")
+	}
+	if !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
+		t.Fatal("PUBLISHED must stay in the query when the catalog lists it")
+	}
+}
+
+func TestDiscoverStudySQL_CatalogErrorIsUnavailable(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)sys\.columns`).WillReturnError(errors.New("catalog down"))
+	plan, cache := discoverStudySQL(context.Background(), db)
+	if cache {
+		t.Fatal("a failed catalog read must be tried again")
+	}
+	if strings.Contains(plan.list, "PUBLISHED") || strings.Contains(plan.pdf, "ExternalFile") || !strings.Contains(plan.list, "1 = 0") {
+		t.Fatal("an unverified catalog must not query publication columns")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -159,6 +237,12 @@ func TestStudiesSQL_BindsPatient(t *testing.T) {
 	}
 	if !strings.Contains(list, "SELECT TOP 100") || !strings.Contains(list, "= 'pdf'") {
 		t.Fatal("pdf filter must apply before TOP 100")
+	}
+	if !strings.Contains(body, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(body, "ISNULL(ExternalFile, 0) = 0") {
+		t.Fatal("published in-database images are the attachments the cabinet can show")
+	}
+	if !strings.Contains(body, "0x255044462D") {
+		t.Fatal("a PDF header must qualify an attachment whose name has no extension")
 	}
 	if studyPDFMaxBytes != 12<<20 {
 		t.Fatalf("cap=%d", studyPDFMaxBytes)

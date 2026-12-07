@@ -18,12 +18,18 @@ const studyListSQL = `
 SELECT TOP 100
   IMAGES_ID,
   ISNULL(CAST(NAME AS varchar(200)), ''),
-  ISNULL(CAST(EXT AS varchar(16)), '')
+  CASE
+    WHEN SUBSTRING(IMAGE, 1, 5) = 0x255044462D THEN 'pdf'
+    ELSE ISNULL(CAST(EXT AS varchar(16)), '')
+  END
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
+  AND ISNULL(PUBLISHED, 0) = 1
+  AND ISNULL(ExternalFile, 0) = 0
   AND (
     LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'
     OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'
+    OR SUBSTRING(IMAGE, 1, 5) = 0x255044462D
   )
 ORDER BY IMAGES_ID DESC`
 
@@ -34,7 +40,9 @@ SELECT CASE
 END
 FROM dbo.IMAGES
 WHERE IMAGES_ID = @id
-  AND PATIENTS_ID = @pid`
+  AND PATIENTS_ID = @pid
+  AND ISNULL(PUBLISHED, 0) = 1
+  AND ISNULL(ExternalFile, 0) = 0`
 
 type studySQL struct {
 	list string
@@ -157,40 +165,50 @@ var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
 	if studySQLReady {
 		return studySQLPlan, nil
 	}
-	plan, err := discoverStudySQL(ctx, db)
-	if err != nil {
-		return studySQL{}, err
+	plan, cache := discoverStudySQL(ctx, db)
+	if cache {
+		studySQLPlan = plan
+		studySQLReady = true
 	}
-	studySQLPlan = plan
-	studySQLReady = true
 	return plan, nil
 }
 
-func discoverStudySQL(ctx context.Context, db *sql.DB) (studySQL, error) {
+// unavailableStudySQL matches nothing. It is used when publication cannot be
+// checked, so the list and the PDF stay empty instead of failing the request.
+func unavailableStudySQL() studySQL {
+	return studySQL{
+		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)) WHERE 1 = 0",
+		pdf:  "SELECT CAST(NULL AS varbinary(8)) WHERE 1 = 0",
+	}
+}
+
+// discoverStudySQL returns whether the catalog read itself succeeded.
+// A failed catalog read is not cached: the next call tries again.
+func discoverStudySQL(ctx context.Context, db *sql.DB) (studySQL, bool) {
 	rows, err := db.QueryContext(ctx, `
 SELECT c.name, TYPE_NAME(c.system_type_id)
 FROM sys.columns c
 WHERE c.object_id = OBJECT_ID(N'dbo.IMAGES')`)
 	if err != nil {
-		return studySQL{}, err
+		return unavailableStudySQL(), false
 	}
 	defer rows.Close()
 	cols := map[string]string{}
 	for rows.Next() {
 		var name, typ string
 		if err := rows.Scan(&name, &typ); err != nil {
-			return studySQL{}, err
+			return unavailableStudySQL(), false
 		}
 		cols[strings.ToUpper(strings.TrimSpace(name))] = strings.ToLower(strings.TrimSpace(typ))
 	}
 	if err := rows.Err(); err != nil {
-		return studySQL{}, err
+		return unavailableStudySQL(), false
 	}
 	plan, ok := buildStudySQL(cols)
 	if !ok {
-		return studySQL{}, errors.New("visit studies schema")
+		return unavailableStudySQL(), true
 	}
-	return plan, nil
+	return plan, true
 }
 
 func buildStudySQL(cols map[string]string) (studySQL, bool) {
@@ -200,8 +218,12 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	if _, ok := cols["PATIENTS_ID"]; !ok {
 		return studySQL{}, false
 	}
+	if _, ok := cols["PUBLISHED"]; !ok {
+		return unavailableStudySQL(), true
+	}
 	_, nameOK := cols["NAME"]
 	_, extOK := cols["EXT"]
+	_, externalOK := cols["EXTERNALFILE"]
 	blob := ""
 	for _, candidate := range []string{"IMAGE", "PICTURE", "IMAGE_DATA", "FILE_DATA", "CONTENT"} {
 		switch cols[candidate] {
@@ -212,27 +234,42 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 			break
 		}
 	}
-	if nameOK && extOK && blob == "IMAGE" {
+	if nameOK && extOK && blob == "IMAGE" && externalOK {
 		return defaultStudySQL(), true
 	}
 	nameExpr := "CAST('' AS varchar(200))"
 	extExpr := "CAST('' AS varchar(16))"
-	pred := "1 = 0"
+	var preds []string
 	if nameOK && extOK {
 		nameExpr = "ISNULL(CAST(NAME AS varchar(200)), '')"
 		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
-		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf' OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'"
+		preds = append(preds,
+			"LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'",
+			"LOWER(ISNULL(NAME, '')) LIKE '%.pdf'",
+		)
 	} else if nameOK {
 		nameExpr = "ISNULL(CAST(NAME AS varchar(200)), '')"
-		pred = "LOWER(ISNULL(NAME, '')) LIKE '%.pdf'"
+		preds = append(preds, "LOWER(ISNULL(NAME, '')) LIKE '%.pdf'")
 	} else if extOK {
 		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
-		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'"
+		preds = append(preds, "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'")
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE PATIENTS_ID = @pid AND (" + pred + ") ORDER BY IMAGES_ID DESC"
+	if blob != "" {
+		preds = append(preds, "SUBSTRING("+blob+", 1, 5) = 0x255044462D")
+		extExpr = "CASE WHEN SUBSTRING(" + blob + ", 1, 5) = 0x255044462D THEN 'pdf' ELSE " + extExpr + " END"
+	}
+	pred := "1 = 0"
+	if len(preds) > 0 {
+		pred = strings.Join(preds, " OR ")
+	}
+	where := "PATIENTS_ID = @pid AND (" + pred + ") AND ISNULL(PUBLISHED, 0) = 1"
+	if externalOK {
+		where += " AND ISNULL(ExternalFile, 0) = 0"
+	}
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
 	pdf := "SELECT CAST(NULL AS varbinary(8)) FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid AND 1 = 0"
 	if blob != "" {
-		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid"
+		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
 	}
 	return studySQL{list: list, pdf: pdf}, true
 }

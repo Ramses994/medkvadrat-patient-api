@@ -213,7 +213,11 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if h.Logger != nil {
-			h.Logger.Error("me visit result failed", "patient_id", pid, "planning_id", planningID)
+			class := "visit_read"
+			if errors.Is(err, repo.ErrVisitSchema) {
+				class = "schema_read"
+			}
+			h.Logger.Error("me visit result failed", "class", class, "patient_id", pid, "planning_id", planningID)
 		}
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
@@ -303,7 +307,7 @@ func (h MeHandler) LabPanels(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := h.Svc.LabPanels(r.Context(), strconv.FormatInt(pid, 10), daysBack)
 	if err != nil {
-		h.Logger.Error("me lab panels failed", "err", err)
+		h.Logger.Error("me lab panels failed", "class", "lab_read", "patient_id", pid)
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
