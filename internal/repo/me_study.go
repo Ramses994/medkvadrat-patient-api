@@ -18,12 +18,18 @@ const studyListSQL = `
 SELECT TOP 100
   IMAGES_ID,
   ISNULL(CAST(NAME AS varchar(200)), ''),
-  ISNULL(CAST(EXT AS varchar(16)), '')
+  CASE
+    WHEN SUBSTRING(IMAGE, 1, 5) = 0x255044462D THEN 'pdf'
+    ELSE ISNULL(CAST(EXT AS varchar(16)), '')
+  END
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
+  AND ISNULL(PUBLISHED, 0) = 1
+  AND ISNULL(ExternalFile, 0) = 0
   AND (
     LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'
     OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'
+    OR SUBSTRING(IMAGE, 1, 5) = 0x255044462D
   )
 ORDER BY IMAGES_ID DESC`
 
@@ -34,7 +40,9 @@ SELECT CASE
 END
 FROM dbo.IMAGES
 WHERE IMAGES_ID = @id
-  AND PATIENTS_ID = @pid`
+  AND PATIENTS_ID = @pid
+  AND ISNULL(PUBLISHED, 0) = 1
+  AND ISNULL(ExternalFile, 0) = 0`
 
 type studySQL struct {
 	list string
@@ -217,22 +225,40 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	}
 	nameExpr := "CAST('' AS varchar(200))"
 	extExpr := "CAST('' AS varchar(16))"
-	pred := "1 = 0"
+	var preds []string
 	if nameOK && extOK {
 		nameExpr = "ISNULL(CAST(NAME AS varchar(200)), '')"
 		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
-		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf' OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'"
+		preds = append(preds,
+			"LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'",
+			"LOWER(ISNULL(NAME, '')) LIKE '%.pdf'",
+		)
 	} else if nameOK {
 		nameExpr = "ISNULL(CAST(NAME AS varchar(200)), '')"
-		pred = "LOWER(ISNULL(NAME, '')) LIKE '%.pdf'"
+		preds = append(preds, "LOWER(ISNULL(NAME, '')) LIKE '%.pdf'")
 	} else if extOK {
 		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
-		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'"
+		preds = append(preds, "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'")
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE PATIENTS_ID = @pid AND (" + pred + ") ORDER BY IMAGES_ID DESC"
+	if blob != "" {
+		preds = append(preds, "SUBSTRING("+blob+", 1, 5) = 0x255044462D")
+		extExpr = "CASE WHEN SUBSTRING(" + blob + ", 1, 5) = 0x255044462D THEN 'pdf' ELSE " + extExpr + " END"
+	}
+	pred := "1 = 0"
+	if len(preds) > 0 {
+		pred = strings.Join(preds, " OR ")
+	}
+	where := "PATIENTS_ID = @pid AND (" + pred + ")"
+	if _, ok := cols["PUBLISHED"]; ok {
+		where += " AND ISNULL(PUBLISHED, 0) = 1"
+	}
+	if _, ok := cols["EXTERNALFILE"]; ok {
+		where += " AND ISNULL(ExternalFile, 0) = 0"
+	}
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
 	pdf := "SELECT CAST(NULL AS varbinary(8)) FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid AND 1 = 0"
 	if blob != "" {
-		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid"
+		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
 	}
 	return studySQL{list: list, pdf: pdf}, true
 }

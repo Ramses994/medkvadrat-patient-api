@@ -13,6 +13,9 @@ import (
 // ErrVisitNotFound means the planning row is missing or not owned by the patient.
 var ErrVisitNotFound = errors.New("visit not found")
 
+// ErrVisitSchema means the column catalog could not be read. The visit stays an error.
+var ErrVisitSchema = errors.New("visit schema")
+
 // VisitResult is a patient-safe summary of an EMR visit linked to a PLANNING row.
 type VisitResult struct {
 	PlanningID    int64
@@ -36,16 +39,18 @@ type VisitSection struct {
 }
 
 type visitProtocolTexts struct {
-	Complaints      string
-	History         string
-	Exam            string
-	Diagnosis       string
-	Therapy         string
-	Regimen         string
-	Recommendations string
-	FollowUp        string
-	Referral        string
-	LifeHistory     string
+	Complaints       string
+	History          string
+	Exam             string
+	Diagnosis        string
+	Therapy          string
+	Regimen          string
+	Recommendations  string
+	FollowUp         string
+	Referral         string
+	GeneralAnamnesis string
+	Epidemic         string
+	Procedures       string
 }
 
 // VisitResultByPlanningID loads PLANNING (owner-checked) and optional MOTCONSU/DATA22/DATA24 texts (read-only).
@@ -62,7 +67,7 @@ func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, plannin
 	err := r.db.QueryRowContext(ctx, `
 SELECT
   p.PLANNING_ID,
-  CONVERT(varchar(16), p.DATE_START, 120),
+  CONVERT(varchar(19), p.DATE_START, 120),
   ISNULL(o.FM_ORG_ID, 0),
   ISNULL(o.CODE, ''),
   ISNULL(m.NOM,''), ISNULL(m.PRENOM,''), ISNULL(m.PATRONYME,''),
@@ -98,10 +103,10 @@ SELECT TOP 2
   m.MOTCONSU_ID,
   ISNULL(m.REC_STATUS,''),
   ISNULL(m.CONS_STATUS,''),
-  m.MOTIF_DE_CONSULTATION,
-  m.ISTORIQ_ZABOLEVANIQ,
-  m.OBHIJ_OSMOTR,
-  m.NAPRAV_KOMMENT
+  CAST(m.MOTIF_DE_CONSULTATION AS nvarchar(max)),
+  CAST(m.ISTORIQ_ZABOLEVANIQ AS nvarchar(max)),
+  CAST(m.OBHIJ_OSMOTR AS nvarchar(max)),
+  CAST(m.NAPRAV_KOMMENT AS nvarchar(max))
 FROM MOTCONSU m
 WHERE m.PATIENTS_ID = @pid
   AND ISNULL(m.REC_STATUS,'') <> 'D'`
@@ -143,12 +148,34 @@ WHERE m.PATIENTS_ID = @pid
 	}
 	usedFallback := false
 	if len(hits) == 0 && strings.TrimSpace(out.StartsAt) != "" {
-		// PLANNING_ID is often empty. The window is [start-10min, start+10min): the far edge is excluded.
+		// PLANNING_ID is often NULL or 0. Match the booking clock and the HEURE wall clock.
+		// Each window is [anchor-10min, anchor+10min): the far edge is excluded. Same doctor only.
 		hits, err = loadHits(motSelect+`
-  AND m.PLANNING_ID IS NULL
-  AND TRY_CONVERT(datetime, @start) IS NOT NULL
-  AND m.DATE_CONSULTATION >= DATEADD(minute, -10, TRY_CONVERT(datetime, @start))
-  AND m.DATE_CONSULTATION < DATEADD(minute, 10, TRY_CONVERT(datetime, @start))`,
+  AND (m.PLANNING_ID IS NULL OR m.PLANNING_ID = 0)
+  AND m.MEDECINS_ID = (
+    SELECT ps.MEDECINS_ID
+    FROM PLANNING p
+    INNER JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
+    WHERE p.PLANNING_ID = @id AND p.PATIENTS_ID = @pid
+  )
+  AND (
+    (
+      TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120) IS NOT NULL
+      AND m.DATE_CONSULTATION >= DATEADD(minute, -10, TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120))
+      AND m.DATE_CONSULTATION < DATEADD(minute, 10, TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120))
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM PLANNING p
+      WHERE p.PLANNING_ID = @id
+        AND p.PATIENTS_ID = @pid
+        AND p.HEURE IS NOT NULL
+        AND p.HEURE <> 0
+        AND p.DATE_CONS IS NOT NULL
+        AND m.DATE_CONSULTATION >= DATEADD(minute, -10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
+        AND m.DATE_CONSULTATION < DATEADD(minute, 10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
+    )
+  )`,
 			sql.Named("pid", patientID),
 			sql.Named("start", out.StartsAt),
 		)
@@ -175,7 +202,7 @@ WHERE m.PATIENTS_ID = @pid
 	motID := hits[0].id
 	recStatus, consStatus := hits[0].rec, hits[0].cons
 	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
-	lifeHistory, err := visitLifeHistory(ctx, r.db, patientID, hits[0].id.Int64)
+	extra, err := loadChartExtra(ctx, r.db, patientID, hits[0].id.Int64)
 	if err != nil {
 		return VisitResult{}, err
 	}
@@ -183,29 +210,31 @@ WHERE m.PATIENTS_ID = @pid
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
 	data22, err := r.loadVisitColumns(ctx, `
-SELECT DIAGNOZ, KOMMENTARIJ, ITOG_ZABOLEVANIQ
+SELECT CAST(DIAGNOZ AS nvarchar(max)), CAST(KOMMENTARIJ AS nvarchar(max)), CAST(ITOG_ZABOLEVANIQ AS nvarchar(max))
 FROM DATA22 WHERE MOTCONSU_ID = @mid`, motID.Int64, 3, "visit data22")
 	if err != nil {
 		return VisitResult{}, err
 	}
 	data24, err := r.loadVisitColumns(ctx, `
-SELECT REKOMENDACII, NAZNAHENIQ_I_REKOMENDACII, PLAN_LEHENIQ, KOMMENTARIY_K_YAVKE2
+SELECT CAST(REKOMENDACII AS nvarchar(max)), CAST(NAZNAHENIQ_I_REKOMENDACII AS nvarchar(max)), CAST(PLAN_LEHENIQ AS nvarchar(max)), CAST(KOMMENTARIY_K_YAVKE2 AS nvarchar(max))
 FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 	if err != nil {
 		return VisitResult{}, err
 	}
 
 	out.Sections = assembleVisitSections(visitProtocolTexts{
-		Complaints:      trimText(motif),
-		History:         trimText(history),
-		LifeHistory:     lifeHistory,
-		Exam:            trimText(examText),
-		Diagnosis:       joinColumn(data22, 0, 1, 2),
-		Therapy:         joinColumn(data24, 1),
-		Regimen:         joinColumn(data24, 2),
-		Recommendations: joinColumn(data24, 0),
-		FollowUp:        joinColumn(data24, 3),
-		Referral:        trimText(napKom),
+		Complaints:       trimText(motif),
+		History:          trimText(history),
+		Exam:             trimText(examText),
+		Diagnosis:        joinColumn(data22, 0, 1, 2),
+		Therapy:          joinColumn(data24, 1),
+		Regimen:          joinColumn(data24, 2),
+		Recommendations:  joinColumn(data24, 0),
+		FollowUp:         joinColumn(data24, 3),
+		Referral:         trimText(napKom),
+		GeneralAnamnesis: extra.GeneralAnamnesis,
+		Epidemic:         extra.Epidemic,
+		Procedures:       extra.Procedures,
 	})
 	out.SummaryText = joinSectionText(out.Sections)
 	return out, nil
@@ -236,8 +265,17 @@ INNER JOIN MOTCONSU m ON m.MOTCONSU_ID = @mid AND m.PATIENTS_ID = p.PATIENTS_ID
 WHERE p.PATIENTS_ID = @pid
   AND ISNULL(p.STATUS, 0) = 0
   AND ps.MEDECINS_ID = m.MEDECINS_ID
-  AND p.DATE_START > DATEADD(minute, -10, m.DATE_CONSULTATION)
-  AND p.DATE_START <= DATEADD(minute, 10, m.DATE_CONSULTATION)`,
+  AND (
+    (
+      p.DATE_START > DATEADD(minute, -10, m.DATE_CONSULTATION)
+      AND p.DATE_START <= DATEADD(minute, 10, m.DATE_CONSULTATION)
+    )
+    OR (
+      p.HEURE IS NOT NULL AND p.HEURE <> 0 AND p.DATE_CONS IS NOT NULL
+      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) > DATEADD(minute, -10, m.DATE_CONSULTATION)
+      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) <= DATEADD(minute, 10, m.DATE_CONSULTATION)
+    )
+  )`,
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
 	)
@@ -298,8 +336,10 @@ func assembleVisitSections(t visitProtocolTexts) []VisitSection {
 	}{
 		{"complaints", "Жалобы", t.Complaints},
 		{"history", "Анамнез заболевания", t.History},
-		{"life_history", "Анамнез жизни", t.LifeHistory},
+		{"general_anamnesis", "Общий анамнез", t.GeneralAnamnesis},
+		{"epidemic", "Эпидемиологический анамнез", t.Epidemic},
 		{"exam", "Осмотр", t.Exam},
+		{"procedures", "Манипуляции", t.Procedures},
 		{"diagnosis", "Диагноз", t.Diagnosis},
 		{"therapy", "Медикаментозная терапия", t.Therapy},
 		{"regimen", "Режим", t.Regimen},
@@ -363,72 +403,105 @@ func joinNonEmpty(parts []string) string {
 	return b.String()
 }
 
-// visitLifeHistory loads an allowlisted life-history column when the chart has one.
-// A missing column is an empty section. A failed read of a column that does exist fails the visit.
-var visitLifeHistory = loadVisitLifeHistory
+// chartExtra is the anamnesis text that exists on this MOTCONSU, never a guessed ZHIZN column.
+type chartExtra struct {
+	GeneralAnamnesis string
+	Epidemic         string
+	Procedures       string
+}
 
-func loadVisitLifeHistory(ctx context.Context, db *sql.DB, patientID, motID int64) (string, error) {
-	col, err := lifeHistoryColumn(ctx, db)
+// loadChartExtra reads allowlisted MOTCONSU columns after a catalog check.
+// A column the catalog does not list is skipped. A failed catalog or column read fails the visit.
+var loadChartExtra = loadVisitChartExtra
+
+var motconsuExtraColumns = []string{"OBHIJ_ANAMNEZ", "EPIDANAMNEZ", "MANIPULQCII"}
+
+func loadVisitChartExtra(ctx context.Context, db *sql.DB, patientID, motID int64) (chartExtra, error) {
+	cols, err := motconsuExtraColumnsPresent(ctx, db)
 	if err != nil {
-		return "", fmt.Errorf("visit life history: %w", err)
+		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", errors.Join(ErrVisitSchema, err))
 	}
-	if col == "" {
-		return "", nil
+	if len(cols) == 0 {
+		return chartExtra{}, nil
 	}
-	var text sql.NullString
-	err = db.QueryRowContext(ctx,
-		"SELECT "+col+" FROM MOTCONSU WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'",
+	selects := make([]string, len(cols))
+	for i, col := range cols {
+		selects[i] = "CAST(" + col + " AS nvarchar(max))"
+	}
+	row := db.QueryRowContext(ctx,
+		"SELECT "+strings.Join(selects, ", ")+" FROM MOTCONSU WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'",
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
-	).Scan(&text)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	)
+	vals := make([]sql.NullString, len(cols))
+	dest := make([]any, len(cols))
+	for i := range vals {
+		dest[i] = &vals[i]
 	}
-	if err != nil {
-		return "", fmt.Errorf("visit life history: %w", err)
+	if err := row.Scan(dest...); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return chartExtra{}, nil
+		}
+		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", err)
 	}
-	return trimText(text), nil
+	var extra chartExtra
+	for i, col := range cols {
+		text := trimText(vals[i])
+		switch col {
+		case "OBHIJ_ANAMNEZ":
+			extra.GeneralAnamnesis = text
+		case "EPIDANAMNEZ":
+			extra.Epidemic = text
+		case "MANIPULQCII":
+			extra.Procedures = text
+		default:
+			return chartExtra{}, fmt.Errorf("visit anamnesis: %w", ErrVisitSchema)
+		}
+	}
+	return extra, nil
 }
 
 var (
-	lifeColMu    sync.Mutex
-	lifeColReady bool
-	lifeColName  string
+	extraColMu    sync.Mutex
+	extraColReady bool
+	extraColNames []string
 )
 
-func lifeHistoryColumn(ctx context.Context, db *sql.DB) (string, error) {
-	lifeColMu.Lock()
-	defer lifeColMu.Unlock()
-	if lifeColReady {
-		return lifeColName, nil
+func motconsuExtraColumnsPresent(ctx context.Context, db *sql.DB) ([]string, error) {
+	extraColMu.Lock()
+	defer extraColMu.Unlock()
+	if extraColReady {
+		return extraColNames, nil
 	}
 	rows, err := db.QueryContext(ctx, `
 SELECT COLUMN_NAME
 FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'MOTCONSU'`)
+WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'MOTCONSU'
+  AND COLUMN_NAME IN (N'OBHIJ_ANAMNEZ', N'EPIDANAMNEZ', N'MANIPULQCII')`)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer rows.Close()
 	found := map[string]struct{}{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return "", err
+			return nil, err
 		}
 		found[strings.ToUpper(strings.TrimSpace(name))] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
-	for _, candidate := range []string{"ISTORIQ_ZHIZNI", "ANAMNEZ_ZHIZNI", "ISTORIQ_ZHIZN"} {
+	present := make([]string, 0, len(motconsuExtraColumns))
+	for _, candidate := range motconsuExtraColumns {
 		if _, ok := found[candidate]; ok {
-			lifeColName = candidate
-			break
+			present = append(present, candidate)
 		}
 	}
-	lifeColReady = true
-	return lifeColName, nil
+	extraColNames = present
+	extraColReady = true
+	return extraColNames, nil
 }
 
 func protocolLabel(recStatus, consStatus string) string {

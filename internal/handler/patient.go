@@ -140,7 +140,7 @@ func (h PatientHandler) LabPanels(w http.ResponseWriter, r *http.Request) {
 
 	panels, err := h.Svc.LabPanels(r.Context(), patientID, daysBack)
 	if err != nil {
-		h.Logger.Error("lab panels failed", "err", err)
+		h.Logger.Error("lab panels failed", "class", "lab_read")
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}

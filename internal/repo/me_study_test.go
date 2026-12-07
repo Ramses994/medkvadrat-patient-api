@@ -160,6 +160,12 @@ func TestStudiesSQL_BindsPatient(t *testing.T) {
 	if !strings.Contains(list, "SELECT TOP 100") || !strings.Contains(list, "= 'pdf'") {
 		t.Fatal("pdf filter must apply before TOP 100")
 	}
+	if !strings.Contains(body, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(body, "ISNULL(ExternalFile, 0) = 0") {
+		t.Fatal("published in-database images are the attachments the cabinet can show")
+	}
+	if !strings.Contains(body, "0x255044462D") {
+		t.Fatal("a PDF header must qualify an attachment whose name has no extension")
+	}
 	if studyPDFMaxBytes != 12<<20 {
 		t.Fatalf("cap=%d", studyPDFMaxBytes)
 	}
