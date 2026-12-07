@@ -385,17 +385,7 @@ func TestConsultationInPlanningWindow_Boundary(t *testing.T) {
 func TestVisitResult_AnamnesisSchemaError(t *testing.T) {
 	prev := loadChartExtra
 	loadChartExtra = loadVisitChartExtra
-	t.Cleanup(func() {
-		loadChartExtra = prev
-		extraColMu.Lock()
-		extraColReady = false
-		extraColNames = nil
-		extraColMu.Unlock()
-	})
-	extraColMu.Lock()
-	extraColReady = false
-	extraColNames = nil
-	extraColMu.Unlock()
+	t.Cleanup(func() { loadChartExtra = prev })
 
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
@@ -409,7 +399,7 @@ func TestVisitResult_AnamnesisSchemaError(t *testing.T) {
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", "Жалоба", "", "", ""))
-	mock.ExpectQuery(`(?s)TABLE_NAME = 'MOTCONSU'`).WillReturnError(errors.New("schema down"))
+	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnError(errors.New("schema down"))
 	r := &MeRepo{db: db}
 	_, err = r.VisitResultByPlanningID(context.Background(), 7, 55)
 	if err == nil || !errors.Is(err, ErrVisitSchema) || !strings.Contains(err.Error(), "visit anamnesis") {
@@ -423,17 +413,7 @@ func TestVisitResult_AnamnesisSchemaError(t *testing.T) {
 func TestVisitResult_AnamnesisColumnAbsent(t *testing.T) {
 	prev := loadChartExtra
 	loadChartExtra = loadVisitChartExtra
-	t.Cleanup(func() {
-		loadChartExtra = prev
-		extraColMu.Lock()
-		extraColReady = false
-		extraColNames = nil
-		extraColMu.Unlock()
-	})
-	extraColMu.Lock()
-	extraColReady = false
-	extraColNames = nil
-	extraColMu.Unlock()
+	t.Cleanup(func() { loadChartExtra = prev })
 
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
@@ -447,7 +427,8 @@ func TestVisitResult_AnamnesisColumnAbsent(t *testing.T) {
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", "Жалоба", "", "", ""))
-	mock.ExpectQuery(`(?s)TABLE_NAME = 'MOTCONSU'`).WillReturnRows(sqlmock.NewRows([]string{"COLUMN_NAME"}))
+	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnRows(sqlmock.NewRows([]string{"A", "E", "M"}).
+		AddRow("", "", ""))
 	mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`(?s)FROM DATA24`).WillReturnError(sql.ErrNoRows)
 	r := &MeRepo{db: db}
@@ -465,20 +446,20 @@ func TestVisitResult_AnamnesisColumnAbsent(t *testing.T) {
 	}
 }
 
+func TestVisitText_AcceptsBytes(t *testing.T) {
+	var got textValue
+	if err := got.Scan([]byte("осмотр")); err != nil || got.String != "осмотр" {
+		t.Fatalf("scan bytes: %q %v", got.String, err)
+	}
+	if err := got.Scan(struct{}{}); err == nil {
+		t.Fatal("an unknown driver value must fail closed")
+	}
+}
+
 func TestVisitResult_AnamnesisColumnsPresent(t *testing.T) {
 	prev := loadChartExtra
 	loadChartExtra = loadVisitChartExtra
-	t.Cleanup(func() {
-		loadChartExtra = prev
-		extraColMu.Lock()
-		extraColReady = false
-		extraColNames = nil
-		extraColMu.Unlock()
-	})
-	extraColMu.Lock()
-	extraColReady = false
-	extraColNames = nil
-	extraColMu.Unlock()
+	t.Cleanup(func() { loadChartExtra = prev })
 
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
@@ -492,8 +473,6 @@ func TestVisitResult_AnamnesisColumnsPresent(t *testing.T) {
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", "Жалоба", "", "", ""))
-	mock.ExpectQuery(`(?s)TABLE_NAME = 'MOTCONSU'`).WillReturnRows(sqlmock.NewRows([]string{"COLUMN_NAME"}).
-		AddRow("OBHIJ_ANAMNEZ").AddRow("EPIDANAMNEZ").AddRow("MANIPULQCII"))
 	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnRows(sqlmock.NewRows([]string{"A", "E", "M"}).
 		AddRow("общий", "контакт", "перевязка"))
 	mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnError(sql.ErrNoRows)

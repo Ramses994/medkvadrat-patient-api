@@ -19,6 +19,7 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 		SELECT
 			PATIENTS_ID,
 			ISNULL(NOM,''), ISNULL(PRENOM,''), ISNULL(PATRONYME,''),
+			ISNULL(ELEKTRONNAYA_POCHTA,'') AS POCHTA,
 			ISNULL(EMAIL,'') AS EMAIL,
 			NE_LE AS BIRTH_DATE,
 			CAST(ISNULL(NOT_SEND_MAILING_SMS,0) AS int) AS NOT_SEND_MAILING_SMS,
@@ -40,11 +41,12 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 	for rows.Next() {
 		var p OTPPatient
 		var notSend, sendAuto bitInt
-		var nom, prenom, patronyme, mobile, tel, work string
+		var nom, prenom, patronyme, pochta, legacy, mobile, tel, work string
 		var bd sql.NullTime
-		if err := rows.Scan(&p.PatientID, &nom, &prenom, &patronyme, &p.Email, &bd, &notSend, &sendAuto, &mobile, &tel, &work); err != nil {
+		if err := rows.Scan(&p.PatientID, &nom, &prenom, &patronyme, &pochta, &legacy, &bd, &notSend, &sendAuto, &mobile, &tel, &work); err != nil {
 			return nil, fmt.Errorf("scan otp patients: %w", err)
 		}
+		p.Email = ChartEmail(pochta, legacy)
 		p.FullName = PatientDisplayName(nom, prenom, patronyme)
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue
