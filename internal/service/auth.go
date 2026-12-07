@@ -245,7 +245,7 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Time, window time.Duration, phoneLimit int, rl OTPRateGate) (handler.OTPRequestResult, error) {
 	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
 	if err != nil {
-		s.Logger.Error("otp patients query failed", "err", err)
+		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", otpChannelMax)
 		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
 	}
 	pats = repo.FilterAdultOTPPatients(pats, now)

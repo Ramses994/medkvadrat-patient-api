@@ -56,7 +56,7 @@ func (h MeHandler) Profile(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Пациент не найден")
 			return
 		}
-		h.Logger.Error("me profile failed", "err", err)
+		h.Logger.Error("me profile failed", "class", "profile_read", "patient_id", pid)
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
