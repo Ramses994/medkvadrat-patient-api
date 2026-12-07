@@ -80,7 +80,7 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		}
 		ok, err := rl.Allow(ctx, "otp_ip", ipKey, window, ipLimit, now)
 		if err != nil {
-			s.Logger.Error("rate limit ip failed", "channel", channel, "err", err.Error())
+			s.Logger.Error("otp rate store failed", "channel", channel, "class", "rate_store")
 			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !ok {
@@ -90,7 +90,7 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		if channel == otpChannelMax {
 			ok, err = rl.Allow(ctx, "otp_max_attempt", phone, window, maxAttemptLimit, now)
 			if err != nil {
-				s.Logger.Error("rate limit max attempt failed", "channel", channel, "err", err.Error())
+				s.Logger.Error("otp rate store failed", "channel", channel, "class", "rate_store")
 				return handler.OTPRequestResult{}, errRateLimitStore()
 			}
 			if !ok {
@@ -186,7 +186,7 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 	if s.Config.Auth.Mode != "dev" && rl != nil {
 		id, allowed, rerr := rl.Reserve(ctx, "otp_phone", phone, window, phoneLimit, now)
 		if rerr != nil {
-			s.Logger.Error("rate reserve phone failed", "channel", otpChannelEmail, "err", rerr.Error())
+			s.Logger.Error("otp rate store failed", "channel", otpChannelEmail, "class", "rate_store")
 			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !allowed {
@@ -282,7 +282,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	if s.Config.Auth.Mode != "dev" && rl != nil {
 		id, ok, rerr := rl.Reserve(ctx, "otp_phone", phone, window, phoneLimit, now)
 		if rerr != nil {
-			s.Logger.Error("rate reserve phone failed", "channel", otpChannelMax, "err", rerr.Error())
+			s.Logger.Error("otp rate store failed", "channel", otpChannelMax, "class", "rate_store")
 			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !ok {
@@ -361,7 +361,7 @@ func (s *Services) deleteOTPRequestBestEffort(parent context.Context, requestID,
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	if err := otp.NewRepo(s.SQLite).Delete(cleanCtx, requestID); err != nil {
-		s.Logger.Error("otp request cleanup failed", "request_id", requestID, "channel", channel, "err", err.Error())
+		s.Logger.Error("otp request cleanup failed", "request_id", requestID, "channel", channel, "class", "rate_store")
 	}
 }
 
@@ -372,7 +372,7 @@ func (s *Services) releaseReservationBestEffort(parent context.Context, reservat
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	if err := s.rateGate().Release(cleanCtx, reservationID); err != nil {
-		s.Logger.Error("otp reservation release failed", "request_id", requestID, "channel", channel, "err", err.Error())
+		s.Logger.Error("otp reservation release failed", "request_id", requestID, "channel", channel, "class", "rate_store")
 	}
 }
 

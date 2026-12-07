@@ -140,7 +140,9 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("smtp close: %w", err)
 	}
-	return client.Quit()
+	// 250 on DATA means the gateway accepted the letter. A later QUIT/EOF must not undo that.
+	_ = client.Quit()
+	return nil
 }
 
 var errSMTPAuth = errors.New("smtp auth")

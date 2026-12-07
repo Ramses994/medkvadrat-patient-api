@@ -19,7 +19,7 @@ SELECT TOP 100
   IMAGES_ID,
   ISNULL(CAST(NAME AS varchar(200)), ''),
   ISNULL(CAST(EXT AS varchar(16)), '')
-FROM IMAGES
+FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND (
     LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'
@@ -32,7 +32,7 @@ SELECT CASE
   WHEN DATALENGTH(IMAGE) BETWEEN 1 AND @max THEN IMAGE
   ELSE NULL
 END
-FROM IMAGES
+FROM dbo.IMAGES
 WHERE IMAGES_ID = @id
   AND PATIENTS_ID = @pid`
 
@@ -168,9 +168,9 @@ var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
 
 func discoverStudySQL(ctx context.Context, db *sql.DB) (studySQL, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT COLUMN_NAME, DATA_TYPE
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'IMAGES'`)
+SELECT c.name, TYPE_NAME(c.system_type_id)
+FROM sys.columns c
+WHERE c.object_id = OBJECT_ID(N'dbo.IMAGES')`)
 	if err != nil {
 		return studySQL{}, err
 	}
@@ -229,10 +229,10 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
 		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'"
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM IMAGES WHERE PATIENTS_ID = @pid AND (" + pred + ") ORDER BY IMAGES_ID DESC"
-	pdf := "SELECT CAST(NULL AS varbinary(8)) FROM IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid AND 1 = 0"
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE PATIENTS_ID = @pid AND (" + pred + ") ORDER BY IMAGES_ID DESC"
+	pdf := "SELECT CAST(NULL AS varbinary(8)) FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid AND 1 = 0"
 	if blob != "" {
-		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid"
+		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid"
 	}
 	return studySQL{list: list, pdf: pdf}, true
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ErrVisitNotFound means the planning row is missing or not owned by the patient.
@@ -48,8 +49,9 @@ type visitProtocolTexts struct {
 }
 
 // VisitResultByPlanningID loads PLANNING (owner-checked) and optional MOTCONSU/DATA22/DATA24 texts (read-only).
-// A live MOTCONSU with this PLANNING_ID wins. When that id is empty, one chart in a ±10 minute
-// window of the booking may be used. Two or more matches stay without a protocol.
+// A live MOTCONSU with this PLANNING_ID wins. When that id is empty, one chart in the half-open
+// window [booking-10min, booking+10min) may be used, and only when that chart matches this booking
+// alone for the same doctor. Any tie stays without a protocol.
 func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, planningID int64) (VisitResult, error) {
 	if patientID <= 0 || planningID <= 0 {
 		return VisitResult{}, ErrVisitNotFound
@@ -139,9 +141,9 @@ WHERE m.PATIENTS_ID = @pid
 	if err != nil {
 		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
 	}
+	usedFallback := false
 	if len(hits) == 0 && strings.TrimSpace(out.StartsAt) != "" {
-		// PLANNING_ID is often empty. Accept one chart of this patient whose consultation
-		// time is within ten minutes of the booking, and refuse when more than one matches.
+		// PLANNING_ID is often empty. The window is [start-10min, start+10min): the far edge is excluded.
 		hits, err = loadHits(motSelect+`
   AND m.PLANNING_ID IS NULL
   AND TRY_CONVERT(datetime, @start) IS NOT NULL
@@ -156,9 +158,19 @@ WHERE m.PATIENTS_ID = @pid
 		if err != nil {
 			return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
 		}
+		usedFallback = true
 	}
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
 		return out, nil
+	}
+	if usedFallback {
+		unique, err := r.unlinkedChartMatchesOnlyThisPlanning(ctx, patientID, planningID, hits[0].id.Int64)
+		if err != nil {
+			return VisitResult{}, err
+		}
+		if !unique {
+			return out, nil
+		}
 	}
 	motID := hits[0].id
 	recStatus, consStatus := hits[0].rec, hits[0].cons
@@ -197,6 +209,54 @@ FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 	})
 	out.SummaryText = joinSectionText(out.Sections)
 	return out, nil
+}
+
+// visitMatchWindow is the half-open consultation window [start-10min, start+10min).
+const visitMatchWindow = 10 * time.Minute
+
+// consultationInPlanningWindow reports whether a chart time belongs to one booking.
+// A consultation exactly ten minutes after the booking is outside the window.
+func consultationInPlanningWindow(start, consultation time.Time) bool {
+	if start.IsZero() || consultation.IsZero() {
+		return false
+	}
+	from := start.Add(-visitMatchWindow)
+	until := start.Add(visitMatchWindow)
+	return !consultation.Before(from) && consultation.Before(until)
+}
+
+// unlinkedChartMatchesOnlyThisPlanning is the reverse of the time window: the chart is kept
+// only when this booking is the single same-doctor appointment that window contains.
+func (r *MeRepo) unlinkedChartMatchesOnlyThisPlanning(ctx context.Context, patientID, planningID, motID int64) (bool, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT TOP 2 p.PLANNING_ID
+FROM PLANNING p
+INNER JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
+INNER JOIN MOTCONSU m ON m.MOTCONSU_ID = @mid AND m.PATIENTS_ID = p.PATIENTS_ID
+WHERE p.PATIENTS_ID = @pid
+  AND ISNULL(p.STATUS, 0) = 0
+  AND ps.MEDECINS_ID = m.MEDECINS_ID
+  AND p.DATE_START > DATEADD(minute, -10, m.DATE_CONSULTATION)
+  AND p.DATE_START <= DATEADD(minute, 10, m.DATE_CONSULTATION)`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	)
+	if err != nil {
+		return false, fmt.Errorf("visit planning match: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return false, fmt.Errorf("visit planning match: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("visit planning match: %w", err)
+	}
+	return len(ids) == 1 && ids[0] == planningID, nil
 }
 
 func (r *MeRepo) loadVisitColumns(ctx context.Context, query string, motID int64, n int, label string) ([][]string, error) {
@@ -305,9 +365,14 @@ func joinNonEmpty(parts []string) string {
 
 // visitLifeHistory loads an allowlisted life-history column when the chart has one.
 // A missing column is an empty section. A failed read of a column that does exist fails the visit.
-var visitLifeHistory = func(ctx context.Context, db *sql.DB, patientID, motID int64) (string, error) {
+var visitLifeHistory = loadVisitLifeHistory
+
+func loadVisitLifeHistory(ctx context.Context, db *sql.DB, patientID, motID int64) (string, error) {
 	col, err := lifeHistoryColumn(ctx, db)
-	if err != nil || col == "" {
+	if err != nil {
+		return "", fmt.Errorf("visit life history: %w", err)
+	}
+	if col == "" {
 		return "", nil
 	}
 	var text sql.NullString
