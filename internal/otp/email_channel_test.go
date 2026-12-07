@@ -1,6 +1,7 @@
 package otp
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/textproto"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,5 +70,58 @@ func TestEmailChannel_SendStopsOnCancel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Send did not return after cancel")
+	}
+}
+
+func TestEmailChannel_QuitEOFAfterDataAccepted(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, err := c.Write([]byte("220 ready\r\n")); err != nil {
+			return
+		}
+		br := bufio.NewReader(c)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			cmd := strings.ToUpper(strings.TrimSpace(line))
+			switch {
+			case strings.HasPrefix(cmd, "DATA"):
+				if _, err := c.Write([]byte("354 go\r\n")); err != nil {
+					return
+				}
+				for {
+					body, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if strings.TrimRight(body, "\r\n") == "." {
+						break
+					}
+				}
+				_, _ = c.Write([]byte("250 accepted\r\n"))
+				return
+			default:
+				if _, err := c.Write([]byte("250 ok\r\n")); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	ch := NewEmailChannel(config.SMTPConfig{Host: host, Port: port, FromEmail: "from@example.test", TLSMode: "none"})
+	if err := ch.Send(context.Background(), Patient{Email: "user@example.test"}, "123456"); err != nil {
+		t.Fatal(err)
 	}
 }

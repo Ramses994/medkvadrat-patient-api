@@ -144,8 +144,8 @@ func TestOTPMail_RequestExpiresAtCodeTTL(t *testing.T) {
 	}
 	otpMailNow = func() time.Time { return time.Now().Add(301 * time.Second) }
 	t.Cleanup(func() { otpMailNow = time.Now })
-	if _, err := requestOTP(s); err != nil {
-		t.Fatal(err)
+	if _, err := requestOTP(s); !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
+		t.Fatalf("err=%v", err)
 	}
 	if sentN != 0 {
 		t.Fatalf("letter sent after the code TTL: %d", sentN)

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ErrVisitNotFound means the planning row is missing or not owned by the patient.
@@ -43,10 +45,13 @@ type visitProtocolTexts struct {
 	Recommendations string
 	FollowUp        string
 	Referral        string
+	LifeHistory     string
 }
 
 // VisitResultByPlanningID loads PLANNING (owner-checked) and optional MOTCONSU/DATA22/DATA24 texts (read-only).
-// MOTCONSU is matched only by PLANNING_ID — never by date — so another visit the same day cannot leak text.
+// A live MOTCONSU with this PLANNING_ID wins. When that id is empty, one chart in the half-open
+// window [booking-10min, booking+10min) may be used, and only when that chart matches this booking
+// alone for the same doctor. Any tie stays without a protocol.
 func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, planningID int64) (VisitResult, error) {
 	if patientID <= 0 || planningID <= 0 {
 		return VisitResult{}, ErrVisitNotFound
@@ -88,7 +93,7 @@ WHERE p.PLANNING_ID = @id
 	out.Arrived = arrived != 0
 
 	// TOP 2 detects an ambiguous visit: more than one live MOTCONSU row must not pick a protocol.
-	rows, err := r.db.QueryContext(ctx, `
+	const motSelect = `
 SELECT TOP 2
   m.MOTCONSU_ID,
   ISNULL(m.REC_STATUS,''),
@@ -99,19 +104,7 @@ SELECT TOP 2
   m.NAPRAV_KOMMENT
 FROM MOTCONSU m
 WHERE m.PATIENTS_ID = @pid
-  AND m.PLANNING_ID = @id
-  AND ISNULL(m.REC_STATUS,'') <> 'D'`,
-		sql.Named("pid", patientID),
-		sql.Named("id", planningID),
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
-	}
-	if err != nil {
-		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
-	}
-	defer rows.Close()
-
+  AND ISNULL(m.REC_STATUS,'') <> 'D'`
 	type motHit struct {
 		id       sql.NullInt64
 		rec      sql.NullString
@@ -121,23 +114,71 @@ WHERE m.PATIENTS_ID = @pid
 		examText sql.NullString
 		napKom   sql.NullString
 	}
-	var hits []motHit
-	for rows.Next() {
-		var h motHit
-		if err := rows.Scan(&h.id, &h.rec, &h.cons, &h.motif, &h.history, &h.examText, &h.napKom); err != nil {
+	loadHits := func(query string, args ...any) ([]motHit, error) {
+		rows, qerr := r.db.QueryContext(ctx, query, args...)
+		if qerr != nil {
+			return nil, qerr
+		}
+		defer rows.Close()
+		var got []motHit
+		for rows.Next() {
+			var h motHit
+			if qerr = rows.Scan(&h.id, &h.rec, &h.cons, &h.motif, &h.history, &h.examText, &h.napKom); qerr != nil {
+				return nil, qerr
+			}
+			got = append(got, h)
+		}
+		return got, rows.Err()
+	}
+	hits, err := loadHits(motSelect+`
+  AND m.PLANNING_ID = @id`,
+		sql.Named("pid", patientID),
+		sql.Named("id", planningID),
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err != nil {
+		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
+	}
+	usedFallback := false
+	if len(hits) == 0 && strings.TrimSpace(out.StartsAt) != "" {
+		// PLANNING_ID is often empty. The window is [start-10min, start+10min): the far edge is excluded.
+		hits, err = loadHits(motSelect+`
+  AND m.PLANNING_ID IS NULL
+  AND TRY_CONVERT(datetime, @start) IS NOT NULL
+  AND m.DATE_CONSULTATION >= DATEADD(minute, -10, TRY_CONVERT(datetime, @start))
+  AND m.DATE_CONSULTATION < DATEADD(minute, 10, TRY_CONVERT(datetime, @start))`,
+			sql.Named("pid", patientID),
+			sql.Named("start", out.StartsAt),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, nil
+		}
+		if err != nil {
 			return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
 		}
-		hits = append(hits, h)
-	}
-	if err := rows.Err(); err != nil {
-		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
+		usedFallback = true
 	}
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
 		return out, nil
 	}
+	if usedFallback {
+		unique, err := r.unlinkedChartMatchesOnlyThisPlanning(ctx, patientID, planningID, hits[0].id.Int64)
+		if err != nil {
+			return VisitResult{}, err
+		}
+		if !unique {
+			return out, nil
+		}
+	}
 	motID := hits[0].id
 	recStatus, consStatus := hits[0].rec, hits[0].cons
 	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
+	lifeHistory, err := visitLifeHistory(ctx, r.db, patientID, hits[0].id.Int64)
+	if err != nil {
+		return VisitResult{}, err
+	}
 	out.HasProtocol = true
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
@@ -157,6 +198,7 @@ FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 	out.Sections = assembleVisitSections(visitProtocolTexts{
 		Complaints:      trimText(motif),
 		History:         trimText(history),
+		LifeHistory:     lifeHistory,
 		Exam:            trimText(examText),
 		Diagnosis:       joinColumn(data22, 0, 1, 2),
 		Therapy:         joinColumn(data24, 1),
@@ -167,6 +209,54 @@ FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 	})
 	out.SummaryText = joinSectionText(out.Sections)
 	return out, nil
+}
+
+// visitMatchWindow is the half-open consultation window [start-10min, start+10min).
+const visitMatchWindow = 10 * time.Minute
+
+// consultationInPlanningWindow reports whether a chart time belongs to one booking.
+// A consultation exactly ten minutes after the booking is outside the window.
+func consultationInPlanningWindow(start, consultation time.Time) bool {
+	if start.IsZero() || consultation.IsZero() {
+		return false
+	}
+	from := start.Add(-visitMatchWindow)
+	until := start.Add(visitMatchWindow)
+	return !consultation.Before(from) && consultation.Before(until)
+}
+
+// unlinkedChartMatchesOnlyThisPlanning is the reverse of the time window: the chart is kept
+// only when this booking is the single same-doctor appointment that window contains.
+func (r *MeRepo) unlinkedChartMatchesOnlyThisPlanning(ctx context.Context, patientID, planningID, motID int64) (bool, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT TOP 2 p.PLANNING_ID
+FROM PLANNING p
+INNER JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
+INNER JOIN MOTCONSU m ON m.MOTCONSU_ID = @mid AND m.PATIENTS_ID = p.PATIENTS_ID
+WHERE p.PATIENTS_ID = @pid
+  AND ISNULL(p.STATUS, 0) = 0
+  AND ps.MEDECINS_ID = m.MEDECINS_ID
+  AND p.DATE_START > DATEADD(minute, -10, m.DATE_CONSULTATION)
+  AND p.DATE_START <= DATEADD(minute, 10, m.DATE_CONSULTATION)`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	)
+	if err != nil {
+		return false, fmt.Errorf("visit planning match: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return false, fmt.Errorf("visit planning match: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("visit planning match: %w", err)
+	}
+	return len(ids) == 1 && ids[0] == planningID, nil
 }
 
 func (r *MeRepo) loadVisitColumns(ctx context.Context, query string, motID int64, n int, label string) ([][]string, error) {
@@ -207,7 +297,8 @@ func assembleVisitSections(t visitProtocolTexts) []VisitSection {
 		text  string
 	}{
 		{"complaints", "Жалобы", t.Complaints},
-		{"history", "Анамнез", t.History},
+		{"history", "Анамнез заболевания", t.History},
+		{"life_history", "Анамнез жизни", t.LifeHistory},
 		{"exam", "Осмотр", t.Exam},
 		{"diagnosis", "Диагноз", t.Diagnosis},
 		{"therapy", "Медикаментозная терапия", t.Therapy},
@@ -270,6 +361,74 @@ func joinNonEmpty(parts []string) string {
 		b.WriteString(p)
 	}
 	return b.String()
+}
+
+// visitLifeHistory loads an allowlisted life-history column when the chart has one.
+// A missing column is an empty section. A failed read of a column that does exist fails the visit.
+var visitLifeHistory = loadVisitLifeHistory
+
+func loadVisitLifeHistory(ctx context.Context, db *sql.DB, patientID, motID int64) (string, error) {
+	col, err := lifeHistoryColumn(ctx, db)
+	if err != nil {
+		return "", fmt.Errorf("visit life history: %w", err)
+	}
+	if col == "" {
+		return "", nil
+	}
+	var text sql.NullString
+	err = db.QueryRowContext(ctx,
+		"SELECT "+col+" FROM MOTCONSU WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'",
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("visit life history: %w", err)
+	}
+	return trimText(text), nil
+}
+
+var (
+	lifeColMu    sync.Mutex
+	lifeColReady bool
+	lifeColName  string
+)
+
+func lifeHistoryColumn(ctx context.Context, db *sql.DB) (string, error) {
+	lifeColMu.Lock()
+	defer lifeColMu.Unlock()
+	if lifeColReady {
+		return lifeColName, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT COLUMN_NAME
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'MOTCONSU'`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	found := map[string]struct{}{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return "", err
+		}
+		found[strings.ToUpper(strings.TrimSpace(name))] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for _, candidate := range []string{"ISTORIQ_ZHIZNI", "ANAMNEZ_ZHIZNI", "ISTORIQ_ZHIZN"} {
+		if _, ok := found[candidate]; ok {
+			lifeColName = candidate
+			break
+		}
+	}
+	lifeColReady = true
+	return lifeColName, nil
 }
 
 func protocolLabel(recStatus, consStatus string) string {

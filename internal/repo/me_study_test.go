@@ -11,13 +11,52 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func init() {
+	loadStudySQL = func(context.Context, *sql.DB) (studySQL, error) {
+		return defaultStudySQL(), nil
+	}
+}
+
+func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
+	})
+	if !ok || plan.list != studyListSQL || plan.pdf != studyPDFSQL {
+		t.Fatal("classic IMAGES columns must keep the capped PDF query")
+	}
+}
+
+func TestBuildStudySQL_NameWithoutExt(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "PICTURE": "varbinary",
+	})
+	if !ok {
+		t.Fatal("expected a plan")
+	}
+	if strings.Contains(plan.list, "EXT") {
+		t.Fatal("missing EXT must not be selected")
+	}
+	if !strings.Contains(plan.list, "LIKE '%.pdf'") || !strings.Contains(plan.pdf, "DATALENGTH(PICTURE)") {
+		t.Fatalf("plan=%+v", plan)
+	}
+	if strings.Contains(plan.pdf, "PATH") {
+		t.Fatal("a path column must not be read")
+	}
+}
+
+func TestBuildStudySQL_RejectsUnknownTable(t *testing.T) {
+	if _, ok := buildStudySQL(map[string]string{"NAME": "varchar"}); ok {
+		t.Fatal("IMAGES_ID and PATIENTS_ID are required")
+	}
+}
+
 func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT"}).
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT"}).
 		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf").
 		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf").
 		AddRow(int64(6), "снимок.jpg", "jpg"))
@@ -43,7 +82,7 @@ func TestStudyPDF_OwnerAndMagic(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(
 		sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte("%PDF-1.4\nok")),
 	)
 	r := &MeRepo{db: db}
@@ -59,7 +98,7 @@ func TestStudyPDF_EmptyIsNotFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM IMAGES`).WillReturnRows(sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte{}))
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte{}))
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyNotFound) {
@@ -73,7 +112,7 @@ func TestStudyPDF_ForeignMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnError(sql.ErrNoRows)
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 99)
 	if !errors.Is(err, ErrStudyNotFound) {
@@ -87,7 +126,7 @@ func TestStudyPDF_DBError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM IMAGES`).WillReturnError(errors.New("driver boom"))
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnError(errors.New("driver boom"))
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if err == nil || errors.Is(err, ErrStudyNotFound) || !strings.Contains(err.Error(), "visit study pdf") {
@@ -106,6 +145,9 @@ func TestStudiesSQL_BindsPatient(t *testing.T) {
 	}
 	if strings.Contains(body, "%q") || strings.Contains(body, "%v") {
 		t.Fatal("study repo must not format raw values")
+	}
+	if strings.Count(body, "dbo.IMAGES") < 2 {
+		t.Fatal("metadata and reads must name dbo.IMAGES")
 	}
 	if !strings.Contains(body, "DATALENGTH(IMAGE)") || !strings.Contains(body, "@max") || !strings.Contains(body, "studyPDFMaxBytes") {
 		t.Fatal("pdf bytes must be capped in SQL before the blob is read")

@@ -39,6 +39,9 @@ type otpMailJob struct {
 	// expiresAt is the code request's expiry; a letter still queued after it is not sent.
 	expiresAt time.Time
 	state     *mailDeliveryState
+	// result receives the delivered count once, after the worker has finished this job.
+	// A nil channel keeps shutdown and queue tests from observing the request path.
+	result chan int
 }
 
 type mailDeliveryState struct {
@@ -179,6 +182,15 @@ func (s *Services) enqueueOTPMail(job otpMailJob) error {
 }
 
 func (s *Services) sendQueuedOTPMail(q *otpMailQueue, workerCtx context.Context, job *otpMailJob) {
+	defer func() {
+		if job.result == nil {
+			return
+		}
+		select {
+		case job.result <- job.deliveredCount():
+		default:
+		}
+	}()
 	if job.isSettled() {
 		return
 	}

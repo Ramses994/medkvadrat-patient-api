@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -258,3 +260,39 @@ func TestOTP_RateStoreFailClosed(t *testing.T) {
 		t.Fatalf("email allow fail: %v", err)
 	}
 }
+
+func TestOTP_RateStoreErrorHidesSecrets(t *testing.T) {
+	s, _, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	s.Config.Auth.Mode = "prod"
+	const secret = "patient@secret.test code 654321"
+	s.RateGate = leakyReserveGate{secret: secret}
+	var out strings.Builder
+	s.Logger = slog.New(slog.NewTextHandler(&out, nil))
+
+	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.7", "email")
+	if !isCode(err, http.StatusInternalServerError, "INTERNAL") {
+		t.Fatalf("err=%v", err)
+	}
+	if strings.Contains(err.Error(), "secret.test") || strings.Contains(err.Error(), "654321") {
+		t.Fatalf("response repeats the store error: %v", err)
+	}
+	log := out.String()
+	if strings.Contains(log, "secret.test") || strings.Contains(log, "654321") || !strings.Contains(log, "class=rate_store") {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+type leakyReserveGate struct {
+	secret string
+}
+
+func (leakyReserveGate) Allow(context.Context, string, string, time.Duration, int, time.Time) (bool, error) {
+	return true, nil
+}
+
+func (g leakyReserveGate) Reserve(context.Context, string, string, time.Duration, int, time.Time) (int64, bool, error) {
+	return 0, false, errors.New("store " + g.secret)
+}
+
+func (leakyReserveGate) Release(context.Context, int64) error { return nil }

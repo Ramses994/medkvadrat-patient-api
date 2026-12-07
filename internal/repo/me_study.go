@@ -6,12 +6,44 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // ErrStudyNotFound means the attachment is missing, empty, or not owned by the patient.
 var ErrStudyNotFound = errors.New("study not found")
 
 const studyPDFMaxBytes = 12 << 20
+
+const studyListSQL = `
+SELECT TOP 100
+  IMAGES_ID,
+  ISNULL(CAST(NAME AS varchar(200)), ''),
+  ISNULL(CAST(EXT AS varchar(16)), '')
+FROM dbo.IMAGES
+WHERE PATIENTS_ID = @pid
+  AND (
+    LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'
+    OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'
+  )
+ORDER BY IMAGES_ID DESC`
+
+const studyPDFSQL = `
+SELECT CASE
+  WHEN DATALENGTH(IMAGE) BETWEEN 1 AND @max THEN IMAGE
+  ELSE NULL
+END
+FROM dbo.IMAGES
+WHERE IMAGES_ID = @id
+  AND PATIENTS_ID = @pid`
+
+type studySQL struct {
+	list string
+	pdf  string
+}
+
+func defaultStudySQL() studySQL {
+	return studySQL{list: studyListSQL, pdf: studyPDFSQL}
+}
 
 // Study is a patient-owned PDF attachment. Title is a fixed label, never a filename.
 type Study struct {
@@ -25,20 +57,11 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	if patientID <= 0 {
 		return nil, ErrStudyNotFound
 	}
-	rows, err := r.db.QueryContext(ctx, `
-SELECT TOP 100
-  IMAGES_ID,
-  ISNULL(CAST(NAME AS varchar(200)), ''),
-  ISNULL(CAST(EXT AS varchar(16)), '')
-FROM IMAGES
-WHERE PATIENTS_ID = @pid
-  AND (
-    LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'
-    OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'
-  )
-ORDER BY IMAGES_ID DESC`,
-		sql.Named("pid", patientID),
-	)
+	plan, err := loadStudySQL(ctx, r.db)
+	if err != nil {
+		return nil, fmt.Errorf("visit studies: %w", err)
+	}
+	rows, err := r.db.QueryContext(ctx, plan.list, sql.Named("pid", patientID))
 	if err != nil {
 		return nil, fmt.Errorf("visit studies: %w", err)
 	}
@@ -68,15 +91,12 @@ func (r *MeRepo) StudyPDF(ctx context.Context, patientID, studyID int64) ([]byte
 	if patientID <= 0 || studyID <= 0 {
 		return nil, ErrStudyNotFound
 	}
+	plan, err := loadStudySQL(ctx, r.db)
+	if err != nil {
+		return nil, fmt.Errorf("visit study pdf: %w", err)
+	}
 	var blob []byte
-	err := r.db.QueryRowContext(ctx, `
-SELECT CASE
-  WHEN DATALENGTH(IMAGE) BETWEEN 1 AND @max THEN IMAGE
-  ELSE NULL
-END
-FROM IMAGES
-WHERE IMAGES_ID = @id
-  AND PATIENTS_ID = @pid`,
+	err = r.db.QueryRowContext(ctx, plan.pdf,
 		sql.Named("max", studyPDFMaxBytes),
 		sql.Named("id", studyID),
 		sql.Named("pid", patientID),
@@ -121,4 +141,98 @@ func bytesLookLikePDF(b []byte) bool {
 	}
 	major, minor := b[5], b[7]
 	return major >= '0' && major <= '9' && b[6] == '.' && minor >= '0' && minor <= '9'
+}
+
+var (
+	studySQLMu    sync.Mutex
+	studySQLReady bool
+	studySQLPlan  studySQL
+)
+
+// loadStudySQL reads dbo.IMAGES columns once and keeps the PDF query on columns that exist.
+// Tests replace this so sqlmock sees the classic NAME/EXT/IMAGE statement.
+var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
+	studySQLMu.Lock()
+	defer studySQLMu.Unlock()
+	if studySQLReady {
+		return studySQLPlan, nil
+	}
+	plan, err := discoverStudySQL(ctx, db)
+	if err != nil {
+		return studySQL{}, err
+	}
+	studySQLPlan = plan
+	studySQLReady = true
+	return plan, nil
+}
+
+func discoverStudySQL(ctx context.Context, db *sql.DB) (studySQL, error) {
+	rows, err := db.QueryContext(ctx, `
+SELECT c.name, TYPE_NAME(c.system_type_id)
+FROM sys.columns c
+WHERE c.object_id = OBJECT_ID(N'dbo.IMAGES')`)
+	if err != nil {
+		return studySQL{}, err
+	}
+	defer rows.Close()
+	cols := map[string]string{}
+	for rows.Next() {
+		var name, typ string
+		if err := rows.Scan(&name, &typ); err != nil {
+			return studySQL{}, err
+		}
+		cols[strings.ToUpper(strings.TrimSpace(name))] = strings.ToLower(strings.TrimSpace(typ))
+	}
+	if err := rows.Err(); err != nil {
+		return studySQL{}, err
+	}
+	plan, ok := buildStudySQL(cols)
+	if !ok {
+		return studySQL{}, errors.New("visit studies schema")
+	}
+	return plan, nil
+}
+
+func buildStudySQL(cols map[string]string) (studySQL, bool) {
+	if _, ok := cols["IMAGES_ID"]; !ok {
+		return studySQL{}, false
+	}
+	if _, ok := cols["PATIENTS_ID"]; !ok {
+		return studySQL{}, false
+	}
+	_, nameOK := cols["NAME"]
+	_, extOK := cols["EXT"]
+	blob := ""
+	for _, candidate := range []string{"IMAGE", "PICTURE", "IMAGE_DATA", "FILE_DATA", "CONTENT"} {
+		switch cols[candidate] {
+		case "image", "varbinary", "binary":
+			blob = candidate
+		}
+		if blob != "" {
+			break
+		}
+	}
+	if nameOK && extOK && blob == "IMAGE" {
+		return defaultStudySQL(), true
+	}
+	nameExpr := "CAST('' AS varchar(200))"
+	extExpr := "CAST('' AS varchar(16))"
+	pred := "1 = 0"
+	if nameOK && extOK {
+		nameExpr = "ISNULL(CAST(NAME AS varchar(200)), '')"
+		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
+		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf' OR LOWER(ISNULL(NAME, '')) LIKE '%.pdf'"
+	} else if nameOK {
+		nameExpr = "ISNULL(CAST(NAME AS varchar(200)), '')"
+		pred = "LOWER(ISNULL(NAME, '')) LIKE '%.pdf'"
+	} else if extOK {
+		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
+		pred = "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'"
+	}
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE PATIENTS_ID = @pid AND (" + pred + ") ORDER BY IMAGES_ID DESC"
+	pdf := "SELECT CAST(NULL AS varbinary(8)) FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid AND 1 = 0"
+	if blob != "" {
+		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid"
+	}
+	return studySQL{list: list, pdf: pdf}, true
 }

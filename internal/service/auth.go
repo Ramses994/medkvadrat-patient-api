@@ -80,7 +80,7 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		}
 		ok, err := rl.Allow(ctx, "otp_ip", ipKey, window, ipLimit, now)
 		if err != nil {
-			s.Logger.Error("rate limit ip failed", "channel", channel, "err", err.Error())
+			s.Logger.Error("otp rate store failed", "channel", channel, "class", "rate_store")
 			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !ok {
@@ -90,7 +90,7 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		if channel == otpChannelMax {
 			ok, err = rl.Allow(ctx, "otp_max_attempt", phone, window, maxAttemptLimit, now)
 			if err != nil {
-				s.Logger.Error("rate limit max attempt failed", "channel", channel, "err", err.Error())
+				s.Logger.Error("otp rate store failed", "channel", channel, "class", "rate_store")
 				return handler.OTPRequestResult{}, errRateLimitStore()
 			}
 			if !ok {
@@ -132,7 +132,7 @@ func normalizeOTPChannel(raw string) (string, error) {
 func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.Time, pilot bool, window time.Duration, phoneLimit int, rl OTPRateGate) (handler.OTPRequestResult, error) {
 	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
 	if err != nil {
-		s.Logger.Error("otp patients query failed", "err", err)
+		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", otpChannelEmail)
 		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
 	}
 	pats = repo.FilterAdultOTPPatients(pats, now)
@@ -186,7 +186,7 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 	if s.Config.Auth.Mode != "dev" && rl != nil {
 		id, allowed, rerr := rl.Reserve(ctx, "otp_phone", phone, window, phoneLimit, now)
 		if rerr != nil {
-			s.Logger.Error("rate reserve phone failed", "channel", otpChannelEmail, "err", rerr.Error())
+			s.Logger.Error("otp rate store failed", "channel", otpChannelEmail, "class", "rate_store")
 			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !allowed {
@@ -211,17 +211,19 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 			}
 			recipients = append(recipients, otpMailRecipient{email: g.email, code: codes[i]})
 		}
-		if len(recipients) > 0 {
-			if err := s.enqueueOTPMail(otpMailJob{
-				requestID:     reqID,
-				reservationID: reservationID,
-				recipients:    recipients,
-				expiresAt:     expiresAt,
-			}); err != nil {
+		if len(recipients) == 0 {
+			if len(pats) > 0 {
 				s.cleanupEmailDelivery(ctx, reqID, reservationID)
-				s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "queue_failed", "request_id", reqID)
-				return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "INTERNAL", "Не получилось отправить код, попробуйте позже")
+				s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "email_missing", "request_id", reqID)
+				return handler.OTPRequestResult{}, apperr.New(http.StatusUnprocessableEntity, "EMAIL_MISSING", "В медицинской карте не указан e-mail. Выберите вход через MAX.")
 			}
+		} else if err := s.deliverOTPMail(ctx, otpMailJob{
+			requestID:     reqID,
+			reservationID: reservationID,
+			recipients:    recipients,
+			expiresAt:     expiresAt,
+		}); err != nil {
+			return handler.OTPRequestResult{}, err
 		}
 	}
 
@@ -280,7 +282,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	if s.Config.Auth.Mode != "dev" && rl != nil {
 		id, ok, rerr := rl.Reserve(ctx, "otp_phone", phone, window, phoneLimit, now)
 		if rerr != nil {
-			s.Logger.Error("rate reserve phone failed", "channel", otpChannelMax, "err", rerr.Error())
+			s.Logger.Error("otp rate store failed", "channel", otpChannelMax, "class", "rate_store")
 			return handler.OTPRequestResult{}, errRateLimitStore()
 		}
 		if !ok {
@@ -359,7 +361,7 @@ func (s *Services) deleteOTPRequestBestEffort(parent context.Context, requestID,
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	if err := otp.NewRepo(s.SQLite).Delete(cleanCtx, requestID); err != nil {
-		s.Logger.Error("otp request cleanup failed", "request_id", requestID, "channel", channel, "err", err.Error())
+		s.Logger.Error("otp request cleanup failed", "request_id", requestID, "channel", channel, "class", "rate_store")
 	}
 }
 
@@ -370,7 +372,7 @@ func (s *Services) releaseReservationBestEffort(parent context.Context, reservat
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	if err := s.rateGate().Release(cleanCtx, reservationID); err != nil {
-		s.Logger.Error("otp reservation release failed", "request_id", requestID, "channel", channel, "err", err.Error())
+		s.Logger.Error("otp reservation release failed", "request_id", requestID, "channel", channel, "class", "rate_store")
 	}
 }
 
@@ -1000,6 +1002,27 @@ func addressHasPatient(groups []otp.AddressGroup, patientID int64) bool {
 		}
 	}
 	return false
+}
+
+// deliverOTPMail queues the letters and waits until the worker accepts at least one.
+// A queue rejection or a send that delivers nothing is an error the caller can show;
+// the worker already removes the code when nothing was delivered.
+func (s *Services) deliverOTPMail(ctx context.Context, job otpMailJob) error {
+	job.result = make(chan int, 1)
+	if err := s.enqueueOTPMail(job); err != nil {
+		s.cleanupEmailDelivery(ctx, job.requestID, job.reservationID)
+		s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "queue_failed", "request_id", job.requestID)
+		return apperr.New(http.StatusServiceUnavailable, "INTERNAL", "Не получилось отправить код, попробуйте позже")
+	}
+	select {
+	case n := <-job.result:
+		if n > 0 {
+			return nil
+		}
+	case <-ctx.Done():
+	}
+	s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "not_delivered", "request_id", job.requestID)
+	return apperr.New(http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE", "Не получилось отправить код на e-mail. Попробуйте позже или выберите вход через MAX.")
 }
 
 func codeHashes(groups []otp.AddressGroup) []string {

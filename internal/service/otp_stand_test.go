@@ -80,7 +80,6 @@ func TestOTPRequest_ProdAnswersAlike(t *testing.T) {
 		{"no email", []otpRow{{id: 11, email: ""}}},
 	}
 	outcomes := []string{"sent", "slow", "failed"}
-	var first string
 	for _, outcome := range outcomes {
 		for _, c := range cases {
 			t.Run(outcome+"/"+c.name, func(t *testing.T) {
@@ -97,45 +96,49 @@ func TestOTPRequest_ProdAnswersAlike(t *testing.T) {
 					return nil
 				}
 
-				start := time.Now()
 				status, body, id := postOTPRequest(t, s)
-				elapsed := time.Since(start)
-				if status != http.StatusOK {
-					t.Fatalf("status=%d", status)
+				if strings.Contains(body, "@") || strings.Contains(body, "a@example.com") {
+					t.Fatalf("address leaked: %s", body)
 				}
-				if outcome == "slow" && (elapsed > time.Second || finished.Load()) {
-					t.Fatalf("response waited for the letter: %v", elapsed)
-				}
-				var env struct {
-					Data map[string]json.RawMessage `json:"data"`
-				}
-				if err := json.Unmarshal([]byte(body), &env); err != nil {
-					t.Fatal(err)
-				}
-				for _, field := range []string{"masked_destination", "dev_code", "channel"} {
-					if _, ok := env.Data[field]; ok {
-						t.Fatalf("response has %s", field)
+				switch c.name {
+				case "no email":
+					if status != http.StatusUnprocessableEntity || !strings.Contains(body, "EMAIL_MISSING") {
+						t.Fatalf("status=%d body=%s", status, body)
+					}
+					if finished.Load() {
+						t.Fatal("missing email must not be sent")
+					}
+					return
+				case "unknown":
+					if status != http.StatusOK {
+						t.Fatalf("status=%d body=%s", status, body)
+					}
+					if !strings.Contains(body, "Если номер зарегистрирован в клинике") {
+						t.Fatalf("body=%s", body)
+					}
+					if finished.Load() {
+						t.Fatal("unknown number must not be sent")
+					}
+				default:
+					if outcome == "failed" {
+						if status != http.StatusServiceUnavailable || !strings.Contains(body, "EMAIL_UNAVAILABLE") {
+							t.Fatalf("status=%d body=%s", status, body)
+						}
+						if n := otpRowCount(t, lite); n != 0 {
+							t.Fatalf("otp rows=%d", n)
+						}
+						return
+					}
+					if status != http.StatusOK {
+						t.Fatalf("status=%d body=%s", status, body)
+					}
+					if !finished.Load() {
+						t.Fatal("known address must be sent before the answer")
 					}
 				}
-				var msg string
-				_ = json.Unmarshal(env.Data["message"], &msg)
-				if msg != "Если номер зарегистрирован в клинике, код отправлен на e-mail из карточки" {
-					t.Fatalf("message=%q", msg)
-				}
-				if first == "" {
-					first = body
-				}
-				if body != first {
-					t.Fatalf("body differs:\n%s\n%s", first, body)
-				}
-
-				if c.name != "known" {
+				if c.name == "unknown" {
 					if _, err := s.OTPVerify(context.Background(), id, "123456"); !isCode(err, 401, "OTP_INVALID") {
 						t.Fatalf("verify err=%v", err)
-					}
-					row, err := otp.NewRepo(lite).Get(context.Background(), id)
-					if err != nil || row.Attempts != 1 || tokenCount(t, lite) != 0 {
-						t.Fatalf("attempts=%d tokens=%d err=%v", row.Attempts, tokenCount(t, lite), err)
 					}
 				}
 			})
@@ -190,6 +193,9 @@ func postOTPRequest(t *testing.T, s *Services) (int, string, string) {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/otp/request", strings.NewReader(`{"phone":"79990000000"}`))
 	handler.AuthHandler{Svc: s, Logger: s.Logger}.OTPRequest(w, req)
+	if w.Code < 200 || w.Code >= 300 {
+		return w.Code, w.Body.String(), ""
+	}
 	var env struct {
 		Data struct {
 			RequestID string `json:"request_id"`
@@ -209,7 +215,7 @@ func TestOTP_SMTPErrorLogHasNoAddress(t *testing.T) {
 		return fmt.Errorf("smtp rcpt: %w", &textproto.Error{Code: 550, Msg: "5.1.1 <" + email + "> mailbox unavailable"})
 	}
 
-	if _, err := requestOTP(s); err != nil {
+	if _, err := requestOTP(s); !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
 		t.Fatalf("err=%v", err)
 	}
 	log := out.String()
