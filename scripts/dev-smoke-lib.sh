@@ -182,24 +182,23 @@ smoke_read_otp_code() {
     if [[ -t 0 ]]; then
       unset SMOKE_STTY_DONE
       unset SMOKE_STTY_HAD_ECHO
+      # Snapshot only — no TTY mutation yet.
       SMOKE_STTY_SAVED=$(stty -g 2>/dev/null || true)
-      # Record whether echo was on without parsing stty -a (flags like -echoe break that).
-      # Compare -g before/after a probe `stty echo`, then put the original settings back.
+      # Install restore handlers before any stty change (including the -echo below).
+      trap smoke_tty_restore EXIT RETURN
+      trap smoke_tty_on_term TERM
+      # Infer original echo without ever turning echo on: compare -g before/after -echo.
+      # Same snapshot ⇒ echo was already off; different ⇒ echo was on and is now off.
+      stty -echo 2>/dev/null || true
       if [[ -n "${SMOKE_STTY_SAVED}" ]]; then
-        stty echo 2>/dev/null || true
         _smoke_echo_probe=$(stty -g 2>/dev/null || true)
-        stty "$SMOKE_STTY_SAVED" 2>/dev/null || true
         if [[ "$SMOKE_STTY_SAVED" == "${_smoke_echo_probe}" ]]; then
-          SMOKE_STTY_HAD_ECHO=1
-        else
           SMOKE_STTY_HAD_ECHO=0
+        else
+          SMOKE_STTY_HAD_ECHO=1
         fi
         unset _smoke_echo_probe
       fi
-      trap smoke_tty_restore EXIT RETURN
-      trap smoke_tty_on_term TERM
-      # Hide keystrokes before the prompt so early typing is not shown.
-      stty -echo 2>/dev/null || true
       echo "Enter one-time code:" >&2
       IFS= read -rs code || true
       smoke_tty_restore

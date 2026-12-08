@@ -31,7 +31,8 @@ got=$(smoke_parse_class)
 
 curl_noise=$'curl: (7) Failed to connect to 192.168.2.104 port 8082 after 0 ms: Could not connect to server\n'
 [[ "$(smoke_transport_class)" != *192.168* ]] || fail "transport leaked host"
-out=$(printf '%s' "$curl_noise" | { smoke_transport_class; true; })
+# Drain stdin on the right so printf cannot hit SIGPIPE (141) under pipefail.
+out=$(printf '%s' "$curl_noise" | { cat >/dev/null; smoke_transport_class; })
 [[ "$out" == "TRANSPORT" ]] || fail "transport with noise got=$out"
 [[ "$out" != *192.168* ]] || fail "transport noise leaked"
 
@@ -195,6 +196,20 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   term_transcript=$(cat "$rec" 2>/dev/null || true)
   rm -f "$rec"
   [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm noecho rc=$pty_term_rc len=${#term_transcript}"
+
+  # Echo initially off: pre-prompt input must not echo; SIGTERM must not leave echo on.
+  rec=$(mktemp)
+  pre_marker='otp-pre-9f3a21c8'
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --pre-prompt-noecho "$ROOT" "$pre_marker" "$rec"
+  pty_pre_rc=$?
+  trap - PIPE
+  set -e
+  pre_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_pre_rc" -eq 0 ]] || fail "pty pre-prompt noecho rc=$pty_pre_rc len=${#pre_transcript}"
+  [[ "$pre_transcript" != *"$pre_marker"* ]] || fail "pre-prompt input leaked into pty transcript"
 else
   echo "selftest note: pty unavailable; otp prompt echo check skipped" >&2
 fi
