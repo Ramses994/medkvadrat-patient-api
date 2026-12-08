@@ -124,61 +124,10 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty' >/dev/null 2>&1
   marker='otp-marker-7c1e654321'
   rec=$(mktemp)
   set +e
-  python3 - "$ROOT" "$marker" "$rec" <<'PY'
-import os, pty, select, sys, time
-
-root, marker, rec_path = sys.argv[1], sys.argv[2], sys.argv[3]
-script = f"""
-set -euo pipefail
-source "{root}/dev-smoke-lib.sh"
-OTP_PROMPT=1
-code="$(smoke_read_otp_code)"
-[[ "$code" == "{marker}" ]]
-echo READY
-"""
-master, slave = pty.openpty()
-pid = os.fork()
-if pid == 0:
-    os.setsid()
-    os.dup2(slave, 0)
-    os.dup2(slave, 1)
-    os.dup2(slave, 2)
-    os.close(master)
-    os.execlp("bash", "bash", "-lc", script)
-os.close(slave)
-buf = b""
-deadline = time.time() + 5
-sent = False
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.1)
-    if master in r:
-        try:
-            chunk = os.read(master, 1024)
-        except OSError:
-            break
-        if not chunk:
-            break
-        buf += chunk
-        if (not sent) and b"Enter one-time code:" in buf:
-            # Give stty -echo a moment after the prompt.
-            time.sleep(0.05)
-            os.write(master, (marker + "\n").encode())
-            sent = True
-        if b"READY" in buf:
-            break
-    elif sent and b"READY" in buf:
-        break
-os.close(master)
-os.waitpid(pid, 0)
-open(rec_path, "wb").write(buf)
-if b"READY" not in buf:
-    sys.exit(2)
-# Typed secrets must not be echoed into the visible session transcript.
-if marker.encode() in buf:
-    sys.exit(3)
-sys.exit(0)
-PY
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" "$ROOT" "$marker" "$rec"
   pty_rc=$?
+  trap - PIPE
   set -e
   transcript=$(cat "$rec" 2>/dev/null || true)
   rm -f "$rec"
