@@ -160,6 +160,8 @@ smoke_valid_otp_request_id "nope" && fail "invalid id accepted"
 # 5b) Numeric settings must be validated before arithmetic (fixed CONFIG, no raw value).
 got=$(smoke_validate_uint 30 1 3600) || fail "valid uint rejected"
 [[ "$got" == "30" ]] || fail "valid uint got=$got"
+got=$(smoke_validate_uint 08 1 3600) || fail "leading-zero uint rejected"
+[[ "$got" == "8" ]] || fail "leading-zero uint not normalized got=$got"
 set +e
 err=$(mktemp)
 out=$(smoke_validate_uint 'not-a-number' 1 3600 2>"$err")
@@ -173,6 +175,16 @@ rm -f "$err"
 
 set +e
 err=$(mktemp)
+out=$(smoke_validate_uint 99999999999 1 3600 2>"$err")
+vrc=$?
+set -e
+err_txt=$(cat "$err" 2>/dev/null || true)
+rm -f "$err"
+[[ "$vrc" -ne 0 && -z "$out" && "$err_txt" == "CONFIG" ]] || fail "overlong uint must be CONFIG"
+[[ "$err_txt" != *99999999999* ]] || fail "overlong uint leaked raw value"
+
+set +e
+err=$(mktemp)
 out=$(SMOKE_OTP_READ_TIMEOUT=abc OTP_PROMPT=1 smoke_read_otp_code 2>"$err")
 rrc=$?
 set -e
@@ -181,6 +193,13 @@ rm -f "$err"
 [[ "$rrc" -ne 0 && -z "$out" ]] || fail "bad SMOKE_OTP_READ_TIMEOUT must not yield a code"
 [[ "$err_txt" == *CONFIG* ]] || fail "bad timeout class got=$err_txt"
 [[ "$err_txt" != *abc* ]] || fail "bad timeout leaked raw value"
+
+# EOF without newline must not yield a partial code (non-TTY pipe).
+set +e
+out=$(printf '%s' 'partialotp' | OTP_PROMPT=1 SMOKE_OTP_READ_TIMEOUT=5 smoke_read_otp_code 2>/dev/null)
+eof_rc=$?
+set -e
+[[ "$eof_rc" -ne 0 && -z "$out" ]] || fail "EOF without newline must not return a code"
 
 # 6) Silent OTP prompt on a pty: entered code must not appear in the session transcript.
 # Requires a Unix pty (Linux CI). Windows Python has no termios — skip there.
@@ -284,6 +303,19 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   rm -f "$rec"
   [[ "$pty_inc_rc" -eq 0 ]] || fail "pty incomplete timeout rc=$pty_inc_rc len=${#inc_transcript}"
   [[ "$inc_transcript" != *partialotp* ]] || fail "incomplete otp leaked into pty transcript"
+
+  # Wall-clock deadline: finishing the line after SMOKE_OTP_READ_TIMEOUT=1 must fail.
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --deadline-exceeded "$ROOT" "lateotp99" "$rec"
+  pty_dl_rc=$?
+  trap - PIPE
+  set -e
+  dl_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_dl_rc" -eq 0 ]] || fail "pty deadline exceeded rc=$pty_dl_rc len=${#dl_transcript}"
+  [[ "$dl_transcript" != *lateotp99* ]] || fail "late otp leaked into pty transcript"
 else
   echo "selftest note: pty unavailable; otp prompt echo check skipped" >&2
 fi

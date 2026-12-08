@@ -479,6 +479,92 @@ fi
     return 0
 
 
+def run_deadline_exceeded_test(root: str, marker: str, rec_path: str) -> int:
+    """Wall-clock SMOKE_OTP_READ_TIMEOUT=1 must reject a line finished after 1s."""
+    if len(marker) < 4:
+        return 2
+    mid = len(marker) // 2
+    part1, part2 = marker[:mid], marker[mid:]
+    script = f"""
+set -euo pipefail
+source "{root}/dev-smoke-lib.sh"
+OTP_PROMPT=1
+SMOKE_OTP_READ_TIMEOUT=1
+set +e
+code="$(smoke_read_otp_code)"
+rc=$?
+set -e
+if (( rc == 0 )) || [[ -n "$code" ]]; then
+  echo FAIL_LATE
+else
+  echo DEADLINE_OK
+fi
+"""
+    master, slave = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        if slave > 2:
+            os.close(slave)
+        if master > 2:
+            os.close(master)
+        os.execlp("bash", "bash", "-c", script)
+
+    os.close(slave)
+    buf = bytearray()
+    deadline = time.time() + 8
+    phase = 0
+    try:
+        while time.time() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.1)
+            if master in readable:
+                try:
+                    chunk = os.read(master, 1024)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if phase == 0 and b"Enter one-time code:" in buf:
+                try:
+                    os.write(master, part1.encode())
+                except BrokenPipeError:
+                    break
+                phase = 1
+                time.sleep(1.2)
+                try:
+                    os.write(master, (part2 + "\n").encode())
+                except BrokenPipeError:
+                    break
+                phase = 2
+            if b"DEADLINE_OK" in buf or b"FAIL_LATE" in buf:
+                break
+            waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                break
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+    open(rec_path, "wb").write(bytes(buf))
+    if b"FAIL_LATE" in buf:
+        return 4
+    if b"DEADLINE_OK" not in buf:
+        return 2
+    if marker.encode() in buf:
+        return 3
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "--pre-prompt-noecho":
         if len(sys.argv) != 5:
@@ -492,6 +578,10 @@ def main() -> int:
         if len(sys.argv) != 5:
             return 2
         return run_incomplete_timeout_test(sys.argv[2], sys.argv[3], sys.argv[4])
+    if len(sys.argv) >= 2 and sys.argv[1] == "--deadline-exceeded":
+        if len(sys.argv) != 5:
+            return 2
+        return run_deadline_exceeded_test(sys.argv[2], sys.argv[3], sys.argv[4])
     if len(sys.argv) >= 2 and sys.argv[1] in (
         "--sigterm",
         "--sigterm-noecho",

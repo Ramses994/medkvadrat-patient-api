@@ -132,40 +132,61 @@ smoke_valid_otp_request_id() {
 
 # Validate an unsigned integer before any arithmetic. On failure prints fixed
 # class CONFIG to stderr (never the raw value) and returns 1.
+# Successful values are normalized to decimal (08 -> 8) so callers never do
+# octal arithmetic or trigger bash diagnostics on leading zeros.
 smoke_validate_uint() {
   local raw="${1-}"
   local min="${2-0}"
   local max="${3-3600}"
+  local norm=0
   if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
     printf '%s\n' "CONFIG" >&2
     return 1
   fi
-  if (( 10#$raw < min || 10#$raw > max )); then
+  # Cap digit length before $((...)) to avoid overflow / bash stderr.
+  if (( ${#raw} > 10 )); then
     printf '%s\n' "CONFIG" >&2
     return 1
   fi
-  printf '%s\n' "$raw"
+  # 10# forces decimal even for leading zeros (08, 010, ...).
+  norm=$((10#$raw))
+  if (( norm < min || norm > max )); then
+    printf '%s\n' "CONFIG" >&2
+    return 1
+  fi
+  printf '%s\n' "$norm"
   return 0
 }
 
 # Read one completed line with 1s slices, accumulating fragments into the named
 # variable (same shell — required so TERM traps still fire during read).
-# On timeout before newline/EOF: clears the out-var and returns 1 (do not verify).
+# Wall-clock deadline from the start of reading (chars and pauses share one budget).
+# Requires a newline to complete; EOF without \n clears the out-var and returns 1.
 # silent=1 uses read -rs (TTY OTP). Requires numeric limit already validated.
 smoke_read_line_accum() {
   local -n _smoke_out="${1-}"
   local silent="${2-0}"
   local limit="${3-300}"
-  local chunk="" waited=0 rc=0 completed=0
-  local read_opts=( -r -t 1 -n 1 )
+  local chunk="" rc=0 completed=0 remaining=0 slice_t=1
+  local deadline=$((SECONDS + limit))
+  local read_base=( -r -n 1 )
   _smoke_out=""
   if [[ "$silent" == "1" ]]; then
-    read_opts=( -rs -t 1 -n 1 )
+    read_base=( -rs -n 1 )
   fi
-  while (( waited < limit )); do
+  while (( SECONDS < deadline )); do
+    remaining=$((deadline - SECONDS))
+    if (( remaining < 1 )); then
+      break
+    fi
+    if (( remaining > 1 )); then
+      slice_t=1
+    else
+      slice_t=$remaining
+    fi
     chunk=""
     set +e
-    IFS= read "${read_opts[@]}" chunk
+    IFS= read -t "$slice_t" "${read_base[@]}" chunk
     rc=$?
     set -e
     if (( rc == 0 )); then
@@ -178,13 +199,11 @@ smoke_read_line_accum() {
       continue
     fi
     if (( rc == 1 )); then
-      # EOF: accept only if some input was already accumulated.
-      if [[ -n "$_smoke_out" ]]; then
-        completed=1
-      fi
+      # EOF without newline: never hand a partial fragment to verify.
       break
     fi
-    # Timeout / interrupted slice: keep any rare partial char, then continue.
+    # Timeout / interrupted slice: keep any rare partial char, then continue
+    # until the shared wall-clock deadline.
     if [[ -n "$chunk" ]]; then
       if [[ "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
         completed=1
@@ -192,7 +211,6 @@ smoke_read_line_accum() {
       fi
       _smoke_out+="$chunk"
     fi
-    waited=$((waited + 1))
   done
   if (( completed != 1 )); then
     _smoke_out=""
