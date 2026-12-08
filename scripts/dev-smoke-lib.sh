@@ -130,6 +130,76 @@ smoke_valid_otp_request_id() {
   [[ "$rid" =~ ^[0-9a-f]{32}$ ]]
 }
 
+# Validate an unsigned integer before any arithmetic. On failure prints fixed
+# class CONFIG to stderr (never the raw value) and returns 1.
+smoke_validate_uint() {
+  local raw="${1-}"
+  local min="${2-0}"
+  local max="${3-3600}"
+  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "CONFIG" >&2
+    return 1
+  fi
+  if (( 10#$raw < min || 10#$raw > max )); then
+    printf '%s\n' "CONFIG" >&2
+    return 1
+  fi
+  printf '%s\n' "$raw"
+  return 0
+}
+
+# Read one completed line with 1s slices, accumulating fragments into the named
+# variable (same shell — required so TERM traps still fire during read).
+# On timeout before newline/EOF: clears the out-var and returns 1 (do not verify).
+# silent=1 uses read -rs (TTY OTP). Requires numeric limit already validated.
+smoke_read_line_accum() {
+  local -n _smoke_out="${1-}"
+  local silent="${2-0}"
+  local limit="${3-300}"
+  local chunk="" waited=0 rc=0 completed=0
+  local read_opts=( -r -t 1 -n 1 )
+  _smoke_out=""
+  if [[ "$silent" == "1" ]]; then
+    read_opts=( -rs -t 1 -n 1 )
+  fi
+  while (( waited < limit )); do
+    chunk=""
+    set +e
+    IFS= read "${read_opts[@]}" chunk
+    rc=$?
+    set -e
+    if (( rc == 0 )); then
+      if [[ "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
+        completed=1
+        break
+      fi
+      _smoke_out+="$chunk"
+      continue
+    fi
+    if (( rc == 1 )); then
+      # EOF: accept only if some input was already accumulated.
+      if [[ -n "$_smoke_out" ]]; then
+        completed=1
+      fi
+      break
+    fi
+    # Timeout / interrupted slice: keep any rare partial char, then continue.
+    if [[ -n "$chunk" ]]; then
+      if [[ "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
+        completed=1
+        break
+      fi
+      _smoke_out+="$chunk"
+    fi
+    waited=$((waited + 1))
+  done
+  if (( completed != 1 )); then
+    _smoke_out=""
+    return 1
+  fi
+  return 0
+}
+
 # Restore saved TTY settings once. Idempotent after SMOKE_STTY_DONE=1: never fall
 # through to unconditional `stty echo` (that would turn echo on when the original
 # terminal had echo off). Echo is re-applied from SMOKE_STTY_HAD_ECHO because
@@ -171,14 +241,18 @@ smoke_tty_on_term() {
 }
 
 # Read a one-time code. On a TTY: disable echo before the prompt and restore on EXIT/RETURN/TERM.
-# Prints the code on stdout for the caller; never logs it.
+# Prints the code on stdout only after a completed line; never logs it.
 smoke_read_otp_code() {
   if [[ -n "${OTP_CODE-}" ]]; then
     printf '%s\n' "$OTP_CODE"
     return 0
   fi
   if [[ "${OTP_PROMPT:-}" == "1" ]] || [[ -t 0 ]]; then
-    local code=""
+    local code="" read_limit="" boundary_secs=""
+    read_limit="$(smoke_validate_uint "${SMOKE_OTP_READ_TIMEOUT:-300}" 1 3600)" || return 1
+    if [[ -n "${SMOKE_OTP_BOUNDARY_SLEEP-}" ]]; then
+      boundary_secs="$(smoke_validate_uint "${SMOKE_OTP_BOUNDARY_SLEEP}" 0 60)" || return 1
+    fi
     if [[ -t 0 ]]; then
       unset SMOKE_STTY_DONE
       unset SMOKE_STTY_HAD_ECHO
@@ -202,40 +276,38 @@ smoke_read_otp_code() {
       echo "Enter one-time code:" >&2
       # Optional test-only pause between prompt and read (boundary SIGTERM coverage).
       # Builtin sliced reads — external sleep would defer TERM until it finishes.
-      if [[ -n "${SMOKE_OTP_BOUNDARY_SLEEP-}" ]]; then
-        _smoke_boundary_end=$((SECONDS + SMOKE_OTP_BOUNDARY_SLEEP))
+      if [[ -n "$boundary_secs" ]]; then
+        _smoke_boundary_end=$((SECONDS + boundary_secs))
         while (( SECONDS < _smoke_boundary_end )); do
           IFS= read -rs -t 0.1 _smoke_boundary_ign || true
         done
         unset _smoke_boundary_end _smoke_boundary_ign
       fi
-      # Slice timed reads so SIGTERM runs the trap between iterations without
-      # waiting for Enter or for a long single read -t window to expire.
-      _smoke_read_limit="${SMOKE_OTP_READ_TIMEOUT:-300}"
-      _smoke_read_waited=0
-      code=""
-      while (( _smoke_read_waited < _smoke_read_limit )); do
-        if IFS= read -rs -t 1 code; then
-          break
-        fi
-        _smoke_read_waited=$((_smoke_read_waited + 1))
-      done
-      unset _smoke_read_limit _smoke_read_waited
+      # Char-at-a-time so fragments across 1s slices accumulate until newline.
+      stty -icanon min 1 time 0 2>/dev/null || true
+      set +e
+      smoke_read_line_accum code 1 "$read_limit"
+      _smoke_line_rc=$?
+      set -e
       smoke_tty_restore
       trap - EXIT RETURN TERM
       echo >&2
+      if (( _smoke_line_rc != 0 )); then
+        unset _smoke_line_rc
+        return 1
+      fi
+      unset _smoke_line_rc
     else
       echo "Enter one-time code:" >&2
-      _smoke_read_limit="${SMOKE_OTP_READ_TIMEOUT:-300}"
-      _smoke_read_waited=0
-      code=""
-      while (( _smoke_read_waited < _smoke_read_limit )); do
-        if IFS= read -r -t 1 code; then
-          break
-        fi
-        _smoke_read_waited=$((_smoke_read_waited + 1))
-      done
-      unset _smoke_read_limit _smoke_read_waited
+      set +e
+      smoke_read_line_accum code 0 "$read_limit"
+      _smoke_line_rc=$?
+      set -e
+      if (( _smoke_line_rc != 0 )); then
+        unset _smoke_line_rc
+        return 1
+      fi
+      unset _smoke_line_rc
     fi
     printf '%s\n' "$code"
     return 0

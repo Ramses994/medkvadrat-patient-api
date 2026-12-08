@@ -157,6 +157,31 @@ rm -f "$tmp"
 smoke_valid_otp_request_id "abcdef0123456789abcdef0123456789" || fail "valid id rejected"
 smoke_valid_otp_request_id "nope" && fail "invalid id accepted"
 
+# 5b) Numeric settings must be validated before arithmetic (fixed CONFIG, no raw value).
+got=$(smoke_validate_uint 30 1 3600) || fail "valid uint rejected"
+[[ "$got" == "30" ]] || fail "valid uint got=$got"
+set +e
+err=$(mktemp)
+out=$(smoke_validate_uint 'not-a-number' 1 3600 2>"$err")
+vrc=$?
+set -e
+err_txt=$(cat "$err" 2>/dev/null || true)
+rm -f "$err"
+[[ "$vrc" -ne 0 && -z "$out" ]] || fail "non-numeric uint must fail silently on stdout"
+[[ "$err_txt" == "CONFIG" ]] || fail "non-numeric uint class got=$err_txt"
+[[ "$err_txt" != *not-a-number* ]] || fail "non-numeric uint leaked raw value"
+
+set +e
+err=$(mktemp)
+out=$(SMOKE_OTP_READ_TIMEOUT=abc OTP_PROMPT=1 smoke_read_otp_code 2>"$err")
+rrc=$?
+set -e
+err_txt=$(cat "$err" 2>/dev/null || true)
+rm -f "$err"
+[[ "$rrc" -ne 0 && -z "$out" ]] || fail "bad SMOKE_OTP_READ_TIMEOUT must not yield a code"
+[[ "$err_txt" == *CONFIG* ]] || fail "bad timeout class got=$err_txt"
+[[ "$err_txt" != *abc* ]] || fail "bad timeout leaked raw value"
+
 # 6) Silent OTP prompt on a pty: entered code must not appear in the session transcript.
 # Requires a Unix pty (Linux CI). Windows Python has no termios — skip there.
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/null 2>&1; then
@@ -233,6 +258,32 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   rm -f "$rec"
   [[ "$pty_pre_rc" -eq 0 ]] || fail "pty pre-prompt noecho rc=$pty_pre_rc len=${#pre_transcript}"
   [[ "$pre_transcript" != *"$pre_marker"* ]] || fail "pre-prompt input leaked into pty transcript"
+
+  # Fragmented OTP input across a >1s pause must assemble; incomplete input must not verify.
+  rec=$(mktemp)
+  frag_marker='otpfrag12ab'
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --fragmented "$ROOT" "$frag_marker" "$rec"
+  pty_frag_rc=$?
+  trap - PIPE
+  set -e
+  frag_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_frag_rc" -eq 0 ]] || fail "pty fragmented input rc=$pty_frag_rc len=${#frag_transcript}"
+  [[ "$frag_transcript" != *"$frag_marker"* ]] || fail "fragmented otp leaked into pty transcript"
+
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --incomplete-timeout "$ROOT" "partialotp" "$rec"
+  pty_inc_rc=$?
+  trap - PIPE
+  set -e
+  inc_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_inc_rc" -eq 0 ]] || fail "pty incomplete timeout rc=$pty_inc_rc len=${#inc_transcript}"
+  [[ "$inc_transcript" != *partialotp* ]] || fail "incomplete otp leaked into pty transcript"
 else
   echo "selftest note: pty unavailable; otp prompt echo check skipped" >&2
 fi

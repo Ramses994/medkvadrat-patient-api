@@ -320,11 +320,178 @@ def run_pre_prompt_noecho_test(root: str, marker: str, rec_path: str) -> int:
     return 0
 
 
+def run_fragmented_input_test(root: str, marker: str, rec_path: str) -> int:
+    """Two chunks with a >1s pause must still assemble into the full OTP line."""
+    if len(marker) < 4:
+        return 2
+    mid = len(marker) // 2
+    part1, part2 = marker[:mid], marker[mid:]
+    script = f"""
+set -euo pipefail
+source "{root}/dev-smoke-lib.sh"
+OTP_PROMPT=1
+SMOKE_OTP_READ_TIMEOUT=30
+code="$(smoke_read_otp_code)" || code=""
+if [[ "$code" == "{marker}" ]]; then
+  echo READY
+else
+  echo FAIL_CODE
+fi
+"""
+    master, slave = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        if slave > 2:
+            os.close(slave)
+        if master > 2:
+            os.close(master)
+        os.execlp("bash", "bash", "-c", script)
+
+    os.close(slave)
+    buf = bytearray()
+    deadline = time.time() + 12
+    phase = 0
+    try:
+        while time.time() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.1)
+            if master in readable:
+                try:
+                    chunk = os.read(master, 1024)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if phase == 0 and b"Enter one-time code:" in buf:
+                try:
+                    os.write(master, part1.encode())
+                except BrokenPipeError:
+                    break
+                phase = 1
+                time.sleep(1.2)
+                try:
+                    os.write(master, (part2 + "\n").encode())
+                except BrokenPipeError:
+                    break
+                phase = 2
+            if b"READY" in buf or b"FAIL_CODE" in buf:
+                break
+            waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid and (b"READY" in buf or b"FAIL_CODE" in buf):
+                break
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+    open(rec_path, "wb").write(bytes(buf))
+    if b"FAIL_CODE" in buf:
+        return 4
+    if b"READY" not in buf:
+        return 2
+    if marker.encode() in buf:
+        return 3
+    return 0
+
+
+def run_incomplete_timeout_test(root: str, marker: str, rec_path: str) -> int:
+    """Incomplete input must not be returned when SMOKE_OTP_READ_TIMEOUT expires."""
+    script = f"""
+set -euo pipefail
+source "{root}/dev-smoke-lib.sh"
+OTP_PROMPT=1
+SMOKE_OTP_READ_TIMEOUT=2
+set +e
+code="$(smoke_read_otp_code)"
+rc=$?
+set -e
+if (( rc == 0 )) || [[ -n "$code" ]]; then
+  echo FAIL_PARTIAL
+else
+  echo TIMEOUT_OK
+fi
+"""
+    master, slave = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        if slave > 2:
+            os.close(slave)
+        if master > 2:
+            os.close(master)
+        os.execlp("bash", "bash", "-c", script)
+
+    os.close(slave)
+    buf = bytearray()
+    deadline = time.time() + 8
+    sent = False
+    try:
+        while time.time() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.1)
+            if master in readable:
+                try:
+                    chunk = os.read(master, 1024)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if (not sent) and b"Enter one-time code:" in buf:
+                try:
+                    os.write(master, marker.encode())  # no newline
+                except BrokenPipeError:
+                    break
+                sent = True
+            if b"TIMEOUT_OK" in buf or b"FAIL_PARTIAL" in buf:
+                break
+            waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                break
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+    open(rec_path, "wb").write(bytes(buf))
+    if b"FAIL_PARTIAL" in buf:
+        return 4
+    if b"TIMEOUT_OK" not in buf:
+        return 2
+    if marker.encode() in buf:
+        return 3
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "--pre-prompt-noecho":
         if len(sys.argv) != 5:
             return 2
         return run_pre_prompt_noecho_test(sys.argv[2], sys.argv[3], sys.argv[4])
+    if len(sys.argv) >= 2 and sys.argv[1] == "--fragmented":
+        if len(sys.argv) != 5:
+            return 2
+        return run_fragmented_input_test(sys.argv[2], sys.argv[3], sys.argv[4])
+    if len(sys.argv) >= 2 and sys.argv[1] == "--incomplete-timeout":
+        if len(sys.argv) != 5:
+            return 2
+        return run_incomplete_timeout_test(sys.argv[2], sys.argv[3], sys.argv[4])
     if len(sys.argv) >= 2 and sys.argv[1] in (
         "--sigterm",
         "--sigterm-noecho",
