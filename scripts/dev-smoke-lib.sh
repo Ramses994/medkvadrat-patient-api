@@ -176,11 +176,19 @@ smoke_read_otp_code() {
       unset SMOKE_STTY_DONE
       unset SMOKE_STTY_HAD_ECHO
       SMOKE_STTY_SAVED=$(stty -g 2>/dev/null || true)
-      # Record echo before we disable it (stty -a: " -echo " vs " echo ").
-      case " $(stty -a 2>/dev/null | tr '\n' ' ') " in
-        *" -echo "*) SMOKE_STTY_HAD_ECHO=0 ;;
-        *" echo "*) SMOKE_STTY_HAD_ECHO=1 ;;
-      esac
+      # Record whether echo was on without parsing stty -a (flags like -echoe break that).
+      # Compare -g before/after a probe `stty echo`, then put the original settings back.
+      if [[ -n "${SMOKE_STTY_SAVED}" ]]; then
+        stty echo 2>/dev/null || true
+        _smoke_echo_probe=$(stty -g 2>/dev/null || true)
+        stty "$SMOKE_STTY_SAVED" 2>/dev/null || true
+        if [[ "$SMOKE_STTY_SAVED" == "${_smoke_echo_probe}" ]]; then
+          SMOKE_STTY_HAD_ECHO=1
+        else
+          SMOKE_STTY_HAD_ECHO=0
+        fi
+        unset _smoke_echo_probe
+      fi
       trap smoke_tty_restore EXIT RETURN
       trap smoke_tty_on_term TERM
       # Hide keystrokes before the prompt so early typing is not shown.
