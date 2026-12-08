@@ -169,7 +169,8 @@ smoke_read_line_accum() {
     rc=$?
     set -e
     if (( rc == 0 )); then
-      if [[ "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
+      # bash read -n treats newline as a delimiter and yields an empty chunk.
+      if [[ -z "$chunk" || "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
         completed=1
         break
       fi
