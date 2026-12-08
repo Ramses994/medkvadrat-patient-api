@@ -197,6 +197,29 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   rm -f "$rec"
   [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm noecho rc=$pty_term_rc len=${#term_transcript}"
 
+  # SIGTERM on the prompt/read boundary (must not wait for Enter); exit 143 + TTY restore.
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --sigterm-boundary "$ROOT" "$rec"
+  pty_term_rc=$?
+  trap - PIPE
+  set -e
+  term_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm boundary rc=$pty_term_rc len=${#term_transcript}"
+
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --sigterm-boundary-noecho "$ROOT" "$rec"
+  pty_term_rc=$?
+  trap - PIPE
+  set -e
+  term_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm boundary noecho rc=$pty_term_rc len=${#term_transcript}"
+
   # Echo initially off: pre-prompt input must not echo; SIGTERM must not leave echo on.
   rec=$(mktemp)
   pre_marker='otp-pre-9f3a21c8'

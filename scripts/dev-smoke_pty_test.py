@@ -50,12 +50,34 @@ def _exit_status(status: int) -> int | None:
     return None
 
 
-def _spawn_otp_reader(root: str, slave: int, master: int) -> int:
+def _wait_child_exit(
+    pid: int, master: int, buf: bytearray, deadline: float
+) -> int | None:
+    """Wait until child exits; return wait status or None on timeout."""
+    while time.time() < deadline:
+        waited_pid, status = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return status
+        _drain(master, buf, time.time() + 0.05, None)
+        time.sleep(0.05)
+    return None
+
+
+def _spawn_otp_reader(
+    root: str,
+    slave: int,
+    master: int,
+    *,
+    boundary_sleep: str | None = None,
+    read_timeout: str = "30",
+) -> int:
+    exports = f'OTP_PROMPT=1\nSMOKE_OTP_READ_TIMEOUT="{read_timeout}"\n'
+    if boundary_sleep is not None:
+        exports += f'SMOKE_OTP_BOUNDARY_SLEEP="{boundary_sleep}"\n'
     script = f"""
 set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
-OTP_PROMPT=1
-smoke_read_otp_code
+{exports}smoke_read_otp_code
 """
     pid = os.fork()
     if pid == 0:
@@ -76,6 +98,7 @@ def run_echo_test(root: str, marker: str, rec_path: str) -> int:
 set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
 OTP_PROMPT=1
+SMOKE_OTP_READ_TIMEOUT=30
 code="$(smoke_read_otp_code)" || code=""
 if [[ "$code" == "{marker}" ]]; then
   echo READY
@@ -146,25 +169,36 @@ fi
     return 0
 
 
-def run_sigterm_test(root: str, rec_path: str, *, initial_echo: bool) -> int:
+def run_sigterm_test(
+    root: str,
+    rec_path: str,
+    *,
+    initial_echo: bool,
+    boundary: bool = False,
+) -> int:
     """SIGTERM during OTP read must restore the original TTY echo and exit 143."""
     master, slave = pty.openpty()
     # Line discipline lives on the slave; set both ends so parent checks match child.
     _set_echo(slave, initial_echo)
     _set_echo(master, initial_echo)
 
-    pid = _spawn_otp_reader(root, slave, master)
+    # Boundary: pause after prompt so SIGTERM lands before/at the start of read.
+    boundary_sleep = "0.3" if boundary else None
+    pid = _spawn_otp_reader(
+        root, slave, master, boundary_sleep=boundary_sleep, read_timeout="30"
+    )
     os.close(slave)
     buf = bytearray()
     deadline = time.time() + 8
-    child_status: int | None = None
     label = b"echo_on" if initial_echo else b"echo_off"
+    if boundary:
+        label = b"boundary_" + label
     try:
         _drain(master, buf, deadline, b"Enter one-time code:")
         if b"Enter one-time code:" not in buf:
             open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_NO_PROMPT_" + label)
             return 2
-        if initial_echo:
+        if initial_echo and not boundary:
             # Wait until the child has applied stty -echo.
             echo_off_seen = False
             while time.time() < deadline:
@@ -175,25 +209,20 @@ def run_sigterm_test(root: str, rec_path: str, *, initial_echo: bool) -> int:
             if not echo_off_seen:
                 open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_ECHO_STILL_ON")
                 return 5
+        # Signal immediately at the prompt/read boundary (no Enter).
         os.kill(pid, signal.SIGTERM)
-        # Allow the TERM trap to restore and exit 143.
-        while time.time() < deadline:
-            waited_pid, status = os.waitpid(pid, os.WNOHANG)
-            if waited_pid == pid:
-                child_status = status
-                break
-            _drain(master, buf, time.time() + 0.05, None)
-            time.sleep(0.05)
-        else:
+        # Must exit promptly — do not wait out the full OTP read timeout.
+        term_deadline = time.time() + 2.0
+        child_status = _wait_child_exit(pid, master, buf, term_deadline)
+        if child_status is None:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             _pid, status = os.waitpid(pid, 0)
-            child_status = status
             open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_TERM_TIMEOUT_" + label)
             return 6
-        exit_code = _exit_status(child_status) if child_status is not None else None
+        exit_code = _exit_status(child_status)
         if exit_code != 143:
             detail = b"none" if exit_code is None else str(exit_code).encode()
             open(rec_path, "wb").write(
@@ -226,11 +255,10 @@ def run_pre_prompt_noecho_test(root: str, marker: str, rec_path: str) -> int:
     _set_echo(slave, False)
     _set_echo(master, False)
 
-    pid = _spawn_otp_reader(root, slave, master)
+    pid = _spawn_otp_reader(root, slave, master, read_timeout="30")
     os.close(slave)
     buf = bytearray()
     deadline = time.time() + 8
-    child_status: int | None = None
     early_sent = False
     try:
         # Type before the prompt exists — must never appear if echo stays off
@@ -257,14 +285,8 @@ def run_pre_prompt_noecho_test(root: str, marker: str, rec_path: str) -> int:
             return 3
 
         os.kill(pid, signal.SIGTERM)
-        while time.time() < deadline:
-            waited_pid, status = os.waitpid(pid, os.WNOHANG)
-            if waited_pid == pid:
-                child_status = status
-                break
-            _drain(master, buf, time.time() + 0.05, None)
-            time.sleep(0.05)
-        else:
+        child_status = _wait_child_exit(pid, master, buf, time.time() + 2.0)
+        if child_status is None:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -273,7 +295,7 @@ def run_pre_prompt_noecho_test(root: str, marker: str, rec_path: str) -> int:
             open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_TERM_TIMEOUT_pre")
             return 6
 
-        exit_code = _exit_status(child_status) if child_status is not None else None
+        exit_code = _exit_status(child_status)
         if exit_code != 143:
             detail = b"none" if exit_code is None else str(exit_code).encode()
             open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_EXIT_pre=" + detail)
@@ -303,11 +325,25 @@ def main() -> int:
         if len(sys.argv) != 5:
             return 2
         return run_pre_prompt_noecho_test(sys.argv[2], sys.argv[3], sys.argv[4])
-    if len(sys.argv) >= 2 and sys.argv[1] in ("--sigterm", "--sigterm-noecho"):
+    if len(sys.argv) >= 2 and sys.argv[1] in (
+        "--sigterm",
+        "--sigterm-noecho",
+        "--sigterm-boundary",
+        "--sigterm-boundary-noecho",
+    ):
         if len(sys.argv) != 4:
             return 2
-        initial_echo = sys.argv[1] == "--sigterm"
-        return run_sigterm_test(sys.argv[2], sys.argv[3], initial_echo=initial_echo)
+        initial_echo = sys.argv[1] in ("--sigterm", "--sigterm-boundary")
+        boundary = sys.argv[1] in (
+            "--sigterm-boundary",
+            "--sigterm-boundary-noecho",
+        )
+        return run_sigterm_test(
+            sys.argv[2],
+            sys.argv[3],
+            initial_echo=initial_echo,
+            boundary=boundary,
+        )
     if len(sys.argv) != 4:
         return 2
     return run_echo_test(sys.argv[1], sys.argv[2], sys.argv[3])

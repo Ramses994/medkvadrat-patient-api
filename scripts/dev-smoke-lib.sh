@@ -200,13 +200,19 @@ smoke_read_otp_code() {
         unset _smoke_echo_probe
       fi
       echo "Enter one-time code:" >&2
-      IFS= read -rs code || true
+      # Optional test-only pause between prompt and read (boundary SIGTERM coverage).
+      if [[ -n "${SMOKE_OTP_BOUNDARY_SLEEP-}" ]]; then
+        sleep "${SMOKE_OTP_BOUNDARY_SLEEP}" || true
+      fi
+      # Timed read so SIGTERM is honored without waiting for Enter (blocking read
+      # can defer the trap until a newline on some pty setups).
+      IFS= read -rs -t "${SMOKE_OTP_READ_TIMEOUT:-300}" code || true
       smoke_tty_restore
       trap - EXIT RETURN TERM
       echo >&2
     else
       echo "Enter one-time code:" >&2
-      IFS= read -r code || true
+      IFS= read -r -t "${SMOKE_OTP_READ_TIMEOUT:-300}" code || true
     fi
     printf '%s\n' "$code"
     return 0
