@@ -133,7 +133,6 @@ set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
 OTP_PROMPT=1
 code="$(smoke_read_otp_code)"
-# Confirm the helper received the code without printing it.
 [[ "$code" == "{marker}" ]]
 echo READY
 """
@@ -145,7 +144,7 @@ if pid == 0:
     os.dup2(slave, 1)
     os.dup2(slave, 2)
     os.close(master)
-    os.execlp("bash", "bash", "-c", script)
+    os.execlp("bash", "bash", "-lc", script)
 os.close(slave)
 buf = b""
 deadline = time.time() + 5
@@ -161,6 +160,8 @@ while time.time() < deadline:
             break
         buf += chunk
         if (not sent) and b"Enter one-time code:" in buf:
+            # Give stty -echo a moment after the prompt.
+            time.sleep(0.05)
             os.write(master, (marker + "\n").encode())
             sent = True
         if b"READY" in buf:
@@ -172,8 +173,8 @@ os.waitpid(pid, 0)
 open(rec_path, "wb").write(buf)
 if b"READY" not in buf:
     sys.exit(2)
+# Typed secrets must not be echoed into the visible session transcript.
 if marker.encode() in buf:
-    # The typed code must not be echoed into the pty transcript.
     sys.exit(3)
 sys.exit(0)
 PY

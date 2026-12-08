@@ -124,7 +124,10 @@ smoke_read_otp_code() {
     echo "Enter one-time code:" >&2
     local code=""
     if [[ -t 0 ]]; then
+      # Disable local echo explicitly; read -rs alone is not enough on every pty.
+      stty -echo 2>/dev/null || true
       IFS= read -rs code || true
+      stty echo 2>/dev/null || true
       # Restore the cursor line after silent input.
       echo >&2
     else
