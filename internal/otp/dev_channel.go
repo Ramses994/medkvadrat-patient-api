@@ -12,6 +12,10 @@ type DevChannel struct {
 func (c DevChannel) Name() string { return "dev" }
 
 func (c DevChannel) Send(ctx context.Context, patient Patient, code string) error {
-	c.Logger.Info("otp dev send", "patient_id", patient.PatientID, "masked_email", patient.MaskedEmail, "code", code)
+	if c.Logger != nil {
+		c.Logger.Info("otp dev send", "channel", "dev", "class", "dev_send")
+	}
+	_ = patient
+	_ = code
 	return nil
 }

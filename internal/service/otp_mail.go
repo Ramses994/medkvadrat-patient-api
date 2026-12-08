@@ -12,7 +12,7 @@ import (
 const (
 	otpMailQueueSize = 100
 	otpMailWorkers   = 2
-	otpMailTimeout   = 30 * time.Second
+	otpMailTimeout   = 5 * time.Second
 )
 
 // otpMailStopWorkerWait is how long StopOTPMail waits for workers after canceling SMTP.

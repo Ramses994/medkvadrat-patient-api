@@ -69,7 +69,7 @@ func TestOTPMail_QueueRejectCleansReservation(t *testing.T) {
 
 	for i := 0; i < 5; i++ {
 		_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.8", "email")
-		if !isCode(err, http.StatusServiceUnavailable, "INTERNAL") {
+		if !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
 			t.Fatalf("queue reject #%d: %v", i, err)
 		}
 	}
@@ -298,7 +298,7 @@ func TestOTPMail_ClosedQueueCleans(t *testing.T) {
 	}
 
 	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.13", "email")
-	if !isCode(err, http.StatusServiceUnavailable, "INTERNAL") {
+	if !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
 		t.Fatalf("err=%v", err)
 	}
 	if n := otpRowCount(t, lite); n != 0 {

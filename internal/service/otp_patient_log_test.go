@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/otp"
 )
 
 const otpStoreMarker = "otp-store-marker-9c2e"
@@ -36,6 +39,54 @@ func TestOTP_PatientQueryLogHasNoRaw(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestOTP_StoreFailureLogHasNoRaw(t *testing.T) {
+	s, lite, _, _ := otpServiceMock(t, nil)
+	var buf bytes.Buffer
+	s.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+	if err := lite.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.createOTPRequest(context.Background(), "79990000000", nil, time.Now().Add(time.Minute), false)
+	if err == nil {
+		t.Fatal("expected insert error")
+	}
+	logText := buf.String()
+	for _, leak := range []string{"79990000000", "closed", "sql:"} {
+		if strings.Contains(logText, leak) {
+			t.Fatalf("leak %q log=%s", leak, logText)
+		}
+	}
+	if !strings.Contains(logText, "otp_store") {
+		t.Fatalf("log %s", logText)
+	}
+}
+
+func TestOTP_AttemptFailureLogHasNoRaw(t *testing.T) {
+	s, _, _ := otpService(t, []otpRow{{id: 11, pochta: "card@example.test"}})
+	s.Config.Auth.Mode = "dev"
+	var buf bytes.Buffer
+	s.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := spendOTPAttempt
+	spendOTPAttempt = func(*otp.Repo, context.Context, string) (bool, error) {
+		return false, errors.New("attempt-marker-9c2e 654321 hidden@example.test")
+	}
+	t.Cleanup(func() { spendOTPAttempt = prev })
+	_, _ = s.OTPVerify(context.Background(), res.RequestID, res.DevCode)
+	logText := buf.String()
+	for _, leak := range []string{"attempt-marker-9c2e", "654321", "hidden@example.test", res.DevCode, "card@example.test"} {
+		if leak != "" && strings.Contains(logText, leak) {
+			t.Fatalf("leak %q log=%s", leak, logText)
+		}
+	}
+	if !strings.Contains(logText, "otp_store") {
+		t.Fatalf("log %s", logText)
 	}
 }
 
