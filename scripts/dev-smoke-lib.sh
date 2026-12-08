@@ -201,18 +201,41 @@ smoke_read_otp_code() {
       fi
       echo "Enter one-time code:" >&2
       # Optional test-only pause between prompt and read (boundary SIGTERM coverage).
+      # Use a builtin loop instead of external sleep so TERM traps are not deferred.
       if [[ -n "${SMOKE_OTP_BOUNDARY_SLEEP-}" ]]; then
-        sleep "${SMOKE_OTP_BOUNDARY_SLEEP}" || true
+        _smoke_boundary_end=$((SECONDS + ${SMOKE_OTP_BOUNDARY_SLEEP%.*}))
+        while (( SECONDS < _smoke_boundary_end )); do
+          IFS= read -rs -t 0.1 _smoke_boundary_ Ign || true
+        done
+        unset _smoke_boundary_end _smoke_boundary_Ign
       fi
-      # Timed read so SIGTERM is honored without waiting for Enter (blocking read
-      # can defer the trap until a newline on some pty setups).
-      IFS= read -rs -t "${SMOKE_OTP_READ_TIMEOUT:-300}" code || true
+      # Slice timed reads so SIGTERM runs the trap between iterations without
+      # waiting for Enter or for a long single read -t window to expire.
+      _smoke_read_limit="${SMOKE_OTP_READ_TIMEOUT:-300}"
+      _smoke_read_waited=0
+      code=""
+      while (( _smoke_read_waited < _smoke_read_limit )); do
+        if IFS= read -rs -t 1 code; then
+          break
+        fi
+        _smoke_read_waited=$((_smoke_read_waited + 1))
+      done
+      unset _smoke_read_limit _smoke_read_waited
       smoke_tty_restore
       trap - EXIT RETURN TERM
       echo >&2
     else
       echo "Enter one-time code:" >&2
-      IFS= read -r -t "${SMOKE_OTP_READ_TIMEOUT:-300}" code || true
+      _smoke_read_limit="${SMOKE_OTP_READ_TIMEOUT:-300}"
+      _smoke_read_waited=0
+      code=""
+      while (( _smoke_read_waited < _smoke_read_limit )); do
+        if IFS= read -r -t 1 code; then
+          break
+        fi
+        _smoke_read_waited=$((_smoke_read_waited + 1))
+      done
+      unset _smoke_read_limit _smoke_read_waited
     fi
     printf '%s\n' "$code"
     return 0

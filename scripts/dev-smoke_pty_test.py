@@ -182,8 +182,8 @@ def run_sigterm_test(
     _set_echo(slave, initial_echo)
     _set_echo(master, initial_echo)
 
-    # Boundary: pause after prompt so SIGTERM lands before/at the start of read.
-    boundary_sleep = "0.3" if boundary else None
+    # Boundary: integer seconds of builtin pause after prompt (TERM-interruptible).
+    boundary_sleep = "1" if boundary else None
     pid = _spawn_otp_reader(
         root, slave, master, boundary_sleep=boundary_sleep, read_timeout="30"
     )
