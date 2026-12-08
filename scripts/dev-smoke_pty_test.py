@@ -480,17 +480,45 @@ fi
     return 0
 
 
-def run_deadline_exceeded_test(root: str, marker: str, rec_path: str) -> int:
-    """Wall-clock SMOKE_OTP_READ_TIMEOUT=1 must reject a line finished after 1s."""
+def _run_deadline_line_test(
+    root: str,
+    marker: str,
+    rec_path: str,
+    *,
+    timeout_s: str,
+    mid_delay_s: float,
+    finish_delay_s: float,
+    expect_ok: bool,
+) -> int:
+    """Send a mid char before the deadline, then finish the line before/after it."""
     if len(marker) < 4:
         return 2
     mid = len(marker) // 2
     part1, part2 = marker[:mid], marker[mid:]
-    script = f"""
+    ok_token = b"DEADLINE_BEFORE_OK" if expect_ok else b"DEADLINE_OK"
+    fail_token = b"FAIL_EARLY" if expect_ok else b"FAIL_LATE"
+    if expect_ok:
+        script = f"""
 set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
 OTP_PROMPT=1
-SMOKE_OTP_READ_TIMEOUT=1
+SMOKE_OTP_READ_TIMEOUT={timeout_s}
+set +e
+code="$(smoke_read_otp_code)"
+rc=$?
+set -e
+if (( rc == 0 )) && [[ "$code" == "{marker}" ]]; then
+  echo DEADLINE_BEFORE_OK
+else
+  echo FAIL_EARLY
+fi
+"""
+    else:
+        script = f"""
+set -euo pipefail
+source "{root}/dev-smoke-lib.sh"
+OTP_PROMPT=1
+SMOKE_OTP_READ_TIMEOUT={timeout_s}
 set +e
 code="$(smoke_read_otp_code)"
 rc=$?
@@ -516,7 +544,7 @@ fi
 
     os.close(slave)
     buf = bytearray()
-    deadline = time.time() + 8
+    deadline = time.time() + 10
     phase = 0
     try:
         while time.time() < deadline:
@@ -530,22 +558,23 @@ fi
                     break
                 buf.extend(chunk)
             if phase == 0 and b"Enter one-time code:" in buf:
+                # Intermediate character(s) before the deadline.
                 try:
                     os.write(master, part1.encode())
                 except BrokenPipeError:
                     break
                 phase = 1
-                time.sleep(1.2)
+                time.sleep(mid_delay_s)
+                time.sleep(finish_delay_s)
                 try:
                     os.write(master, (part2 + "\n").encode())
                 except BrokenPipeError:
                     break
                 phase = 2
-            if b"DEADLINE_OK" in buf or b"FAIL_LATE" in buf:
+            if ok_token in buf or fail_token in buf:
                 break
             waited_pid, _status = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
-                # Child may exit before the final status line is drained.
                 _drain(master, buf, time.time() + 0.3, None)
                 break
     finally:
@@ -559,13 +588,41 @@ fi
             pass
 
     open(rec_path, "wb").write(bytes(buf))
-    if b"FAIL_LATE" in buf:
+    if fail_token in buf:
         return 4
-    if b"DEADLINE_OK" not in buf:
+    if ok_token not in buf:
         return 2
     if marker.encode() in buf:
         return 3
     return 0
+
+
+def run_deadline_before_test(root: str, marker: str, rec_path: str) -> int:
+    """Line finished before the fractional deadline must be accepted."""
+    # timeout=1s; mid char at once; finish ~0.3s later (well under deadline).
+    return _run_deadline_line_test(
+        root,
+        marker,
+        rec_path,
+        timeout_s="1",
+        mid_delay_s=0.05,
+        finish_delay_s=0.25,
+        expect_ok=True,
+    )
+
+
+def run_deadline_exceeded_test(root: str, marker: str, rec_path: str) -> int:
+    """Line finished after the fractional deadline must be rejected."""
+    # timeout=1s; mid char early; finish after ~1.2s total (> deadline).
+    return _run_deadline_line_test(
+        root,
+        marker,
+        rec_path,
+        timeout_s="1",
+        mid_delay_s=0.05,
+        finish_delay_s=1.15,
+        expect_ok=False,
+    )
 
 
 def main() -> int:
@@ -581,6 +638,10 @@ def main() -> int:
         if len(sys.argv) != 5:
             return 2
         return run_incomplete_timeout_test(sys.argv[2], sys.argv[3], sys.argv[4])
+    if len(sys.argv) >= 2 and sys.argv[1] == "--deadline-before":
+        if len(sys.argv) != 5:
+            return 2
+        return run_deadline_before_test(sys.argv[2], sys.argv[3], sys.argv[4])
     if len(sys.argv) >= 2 and sys.argv[1] == "--deadline-exceeded":
         if len(sys.argv) != 5:
             return 2

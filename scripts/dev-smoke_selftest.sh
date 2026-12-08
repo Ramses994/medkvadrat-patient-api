@@ -304,7 +304,19 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   [[ "$pty_inc_rc" -eq 0 ]] || fail "pty incomplete timeout rc=$pty_inc_rc len=${#inc_transcript}"
   [[ "$inc_transcript" != *partialotp* ]] || fail "incomplete otp leaked into pty transcript"
 
-  # Wall-clock deadline: finishing the line after SMOKE_OTP_READ_TIMEOUT=1 must fail.
+  # Fractional wall-clock deadline: mid char before deadline; finish before vs after.
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --deadline-before "$ROOT" "earlyotp1" "$rec"
+  pty_db_rc=$?
+  trap - PIPE
+  set -e
+  db_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_db_rc" -eq 0 ]] || fail "pty deadline before rc=$pty_db_rc len=${#db_transcript}"
+  [[ "$db_transcript" != *earlyotp1* ]] || fail "early otp leaked into pty transcript"
+
   rec=$(mktemp)
   set +e
   trap '' PIPE

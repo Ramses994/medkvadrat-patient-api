@@ -158,31 +158,69 @@ smoke_validate_uint() {
   return 0
 }
 
-# Read one completed line with 1s slices, accumulating fragments into the named
+# Fractional wall clock for OTP read deadlines. Prefer EPOCHREALTIME (bash 5+);
+# fall back to integer SECONDS when unavailable.
+smoke_now() {
+  if [[ -n "${EPOCHREALTIME-}" ]]; then
+    printf '%s\n' "$EPOCHREALTIME"
+    return 0
+  fi
+  printf '%s\n' "$SECONDS"
+  return 0
+}
+
+smoke_time_add() {
+  awk -v a="${1-0}" -v b="${2-0}" 'BEGIN { printf "%.6f\n", a + b }'
+}
+
+smoke_time_sub() {
+  awk -v a="${1-0}" -v b="${2-0}" 'BEGIN { r = a - b; if (r < 0) r = 0; printf "%.6f\n", r }'
+}
+
+# Exit 0 if $1 > $2.
+smoke_time_gt() {
+  awk -v a="${1-0}" -v b="${2-0}" 'BEGIN { exit !(a > b) }'
+}
+
+# Exit 0 if $1 <= $2.
+smoke_time_le() {
+  awk -v a="${1-0}" -v b="${2-0}" 'BEGIN { exit !(a <= b) }'
+}
+
+# Read one completed line with timed slices, accumulating fragments into the named
 # variable (same shell — required so TERM traps still fire during read).
-# Wall-clock deadline from the start of reading (chars and pauses share one budget).
-# Requires a newline to complete; EOF without \n clears the out-var and returns 1.
+# Fractional wall-clock deadline from the start of reading; each read -t is capped
+# by the remaining budget. Newline after the deadline is rejected.
+# EOF without \n clears the out-var and returns 1.
 # silent=1 uses read -rs (TTY OTP). Requires numeric limit already validated.
 smoke_read_line_accum() {
   local -n _smoke_out="${1-}"
   local silent="${2-0}"
   local limit="${3-300}"
-  local chunk="" rc=0 completed=0 remaining=0 slice_t=1
-  local deadline=$((SECONDS + limit))
+  local chunk="" rc=0 completed=0
+  local now="" deadline="" remaining="" slice_t=""
   local read_base=( -r -n 1 )
   _smoke_out=""
   if [[ "$silent" == "1" ]]; then
     read_base=( -rs -n 1 )
   fi
-  while (( SECONDS < deadline )); do
-    remaining=$((deadline - SECONDS))
-    if (( remaining < 1 )); then
+  now="$(smoke_now)"
+  deadline="$(smoke_time_add "$now" "$limit")"
+  while true; do
+    now="$(smoke_now)"
+    if smoke_time_gt "$now" "$deadline"; then
       break
     fi
-    if (( remaining > 1 )); then
-      slice_t=1
+    remaining="$(smoke_time_sub "$deadline" "$now")"
+    # Too little budget left for a useful timed read.
+    if ! smoke_time_gt "$remaining" "0.001"; then
+      break
+    fi
+    # Cap each slice at 1s, but never exceed the remaining deadline budget.
+    if smoke_time_gt "$remaining" "1"; then
+      slice_t="1"
     else
-      slice_t=$remaining
+      slice_t="$remaining"
     fi
     chunk=""
     set +e
@@ -192,7 +230,11 @@ smoke_read_line_accum() {
     if (( rc == 0 )); then
       # bash read -n treats newline as a delimiter and yields an empty chunk.
       if [[ -z "$chunk" || "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
-        completed=1
+        now="$(smoke_now)"
+        # Accept the line only if the newline arrived at/before the deadline.
+        if smoke_time_le "$now" "$deadline"; then
+          completed=1
+        fi
         break
       fi
       _smoke_out+="$chunk"
@@ -202,11 +244,13 @@ smoke_read_line_accum() {
       # EOF without newline: never hand a partial fragment to verify.
       break
     fi
-    # Timeout / interrupted slice: keep any rare partial char, then continue
-    # until the shared wall-clock deadline.
+    # Timeout / interrupted slice: keep any rare partial char, then continue.
     if [[ -n "$chunk" ]]; then
       if [[ "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
-        completed=1
+        now="$(smoke_now)"
+        if smoke_time_le "$now" "$deadline"; then
+          completed=1
+        fi
         break
       fi
       _smoke_out+="$chunk"
