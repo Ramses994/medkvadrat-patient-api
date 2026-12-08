@@ -8,13 +8,20 @@
 
 ## Dev smoke test
 
-On the dev stand (with a test phone and dev OTP), run:
+Read-only OTP → `/api/me` + catalog smoke (`scripts/dev-smoke.sh`). One-time codes are never returned in the HTTP body.
 
 ```sh
-./scripts/dev-smoke.sh http://localhost:8082 79935950695
+# Pilot: same value as AUTH_PILOT_CODE
+OTP_CODE="$AUTH_PILOT_CODE" ./scripts/dev-smoke.sh "$BASE_URL" "$PHONE"
+
+# Mail catcher: create the request, then type the delivered code
+OTP_PROMPT=1 ./scripts/dev-smoke.sh "$BASE_URL" "$PHONE"
+
+# Continue verify with a saved request id (from the script's request_id= line)
+SMOKE_REQUEST_ID="$REQUEST_ID" OTP_CODE="$CODE" ./scripts/dev-smoke.sh "$BASE_URL" "$PHONE"
 ```
 
-The script must be executable (`chmod +x scripts/dev-smoke.sh`). It exercises OTP auth, `/api/me` and catalog reads, including booking options and slots. It does not book or cancel. The process health check is `GET /api/health`.
+The script must be executable (`chmod +x scripts/dev-smoke.sh`). It does not book or cancel. Failures print only the step name, HTTP status, and an allowlisted error class (or `UNKNOWN` / `TRANSPORT` / `PARSE`). The process health check is `GET /api/health`.
 
 `GET /api/me/profile` exposes `birth_date` (`YYYY-MM-DD`) from Medialog `PATIENTS.NE_LE` when set, otherwise `birth_year` from `GOD_ROGDENIQ`. Clients should show one or the other, not both.
 
