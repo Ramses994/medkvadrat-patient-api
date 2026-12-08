@@ -85,6 +85,21 @@ classified="$(smoke_classify_response 200 "$tmp" 0)"
 crc=$?
 set -e
 [[ "$crc" -eq 0 && "$classified" == "200 OK" ]] || fail "valid 200 got=$classified rc=$crc"
+
+# Two concatenated JSON documents must be PARSE (profile 200 and error 503).
+printf '%s' '{"success":true,"data":{"patient_id":1}}{"success":true,"data":{"extra":true}}' >"$tmp"
+set +e
+classified="$(smoke_classify_response 200 "$tmp" 0)"
+crc=$?
+set -e
+[[ "$crc" -ne 0 && "$classified" == "200 PARSE" ]] || fail "multi json 200 got=$classified"
+
+printf '%s' '{"success":false,"error_details":{"code":"EMAIL_UNAVAILABLE","message":"x"}}{"success":false,"error_details":{"code":"INTERNAL","message":"y"}}' >"$tmp"
+set +e
+classified="$(smoke_classify_response 503 "$tmp" 0)"
+crc=$?
+set -e
+[[ "$crc" -ne 0 && "$classified" == "503 PARSE" ]] || fail "multi json 503 got=$classified"
 rm -f "$tmp"
 
 # 5) OTP request_id must be 32 lowercase hex; never print invalid values
@@ -113,6 +128,21 @@ rid="$(smoke_extract_otp_request_id "$tmp")"
 rrc=$?
 set -e
 [[ "$rrc" -ne 0 && -z "$rid" ]] || fail "numeric request_id must be PARSE path"
+
+# Format check lives in jq (reject even if Bash $(...) would strip a trailing newline).
+printf '%s' '{"success":true,"data":{"request_id":"abcdef0123456789abcdef01234567890"}}' >"$tmp"
+set +e
+rid="$(smoke_extract_otp_request_id "$tmp")"
+rrc=$?
+set -e
+[[ "$rrc" -ne 0 && -z "$rid" ]] || fail "33-char hex must be rejected in jq"
+
+printf '%s' '{"success":true,"data":{"request_id":"abcdef0123456789abcdef0123456789"}}{"success":true,"data":{"request_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' >"$tmp"
+set +e
+rid="$(smoke_extract_otp_request_id "$tmp")"
+rrc=$?
+set -e
+[[ "$rrc" -ne 0 && -z "$rid" ]] || fail "multi-doc request_id must be PARSE"
 rm -f "$tmp"
 
 smoke_valid_otp_request_id "abcdef0123456789abcdef0123456789" || fail "valid id rejected"

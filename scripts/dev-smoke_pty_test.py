@@ -48,8 +48,7 @@ fi
             if master not in readable:
                 if sent and (b"READY" in buf or b"FAIL_CODE" in buf):
                     break
-                # Child may have exited.
-                waited_pid, status = os.waitpid(pid, os.WNOHANG)
+                waited_pid, _status = os.waitpid(pid, os.WNOHANG)
                 if waited_pid == pid and (b"READY" in buf or b"FAIL_CODE" in buf):
                     break
                 continue
@@ -60,8 +59,8 @@ fi
             if not chunk:
                 break
             buf.extend(chunk)
+            # Send immediately when the prompt appears — no artificial delay.
             if (not sent) and b"Enter one-time code:" in buf:
-                time.sleep(0.1)
                 try:
                     os.write(master, (marker + "\n").encode())
                 except BrokenPipeError:

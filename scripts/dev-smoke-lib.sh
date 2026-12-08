@@ -46,18 +46,20 @@ smoke_normalize_err_class() {
   printf '%s\n' "UNKNOWN"
 }
 
+# Exactly one JSON value in the body (rejects concatenated objects and truncated JSON).
 smoke_json_valid() {
   local body_file="${1-}"
   [[ -n "$body_file" && -f "$body_file" ]] || return 1
   # Read via stdin so native jq on Windows still sees Git Bash /tmp files.
-  jq -e . <"$body_file" >/dev/null 2>&1
+  # -s slurps every top-level value; require length == 1.
+  jq -es 'select(length == 1) | .[0]' <"$body_file" >/dev/null 2>&1
 }
 
 smoke_err_class_from_body() {
   local body_file="${1-}"
   local raw=""
   if smoke_json_valid "$body_file"; then
-    raw=$(jq -r '.error_details.code // empty' <"$body_file" 2>/dev/null || true)
+    raw=$(jq -esr '.[0].error_details.code // empty' <"$body_file" 2>/dev/null || true)
   fi
   smoke_normalize_err_class "$raw"
 }
@@ -74,8 +76,8 @@ smoke_parse_class() {
 
 # Classify an HTTP response for smoke accounting.
 # Prints: "<http_code> <CLASS>" where CLASS is OK, TRANSPORT, PARSE, allowlisted code, or UNKNOWN.
-# Exit 0 only when CLASS is OK (2xx and valid JSON).
-# Invalid JSON is always PARSE (never UNKNOWN), including for HTTP 200 and 503.
+# Exit 0 only when CLASS is OK (2xx and exactly one JSON value).
+# Invalid / multi-value JSON is always PARSE (never UNKNOWN), including for HTTP 200 and 503.
 smoke_classify_response() {
   local http_code="${1-}"
   local body_file="${2-}"
@@ -97,13 +99,24 @@ smoke_classify_response() {
   return 1
 }
 
-# OTP request_id from JSON body: exactly 32 lowercase hex chars. Prints nothing on failure.
+# OTP request_id: type+format checked inside jq before Bash strips a trailing newline from $(...).
+# Prints nothing on failure (PARSE path for the caller).
 smoke_extract_otp_request_id() {
   local body_file="${1-}"
-  smoke_json_valid "$body_file" || return 1
-  local rid
-  rid=$(jq -r 'if ((.data.request_id|type)=="string") then .data.request_id else empty end' <"$body_file" 2>/dev/null || true)
-  smoke_valid_otp_request_id "$rid" || return 1
+  [[ -n "$body_file" && -f "$body_file" ]] || return 1
+  local rid=""
+  # -e fails on empty; validation of string + ^[0-9a-f]{32}$ happens in jq, not after $(...).
+  rid=$(jq -esr '
+    if length != 1 then empty
+    else
+      (.[0].data.request_id) as $id
+      | if ($id | type) == "string" and ($id | test("^[0-9a-f]{32}$"))
+        then $id
+        else empty
+        end
+    end
+  ' <"$body_file" 2>/dev/null) || true
+  [[ -n "$rid" ]] || return 1
   printf '%s\n' "$rid"
   return 0
 }
@@ -113,7 +126,16 @@ smoke_valid_otp_request_id() {
   [[ "$rid" =~ ^[0-9a-f]{32}$ ]]
 }
 
-# Read a one-time code. On a TTY uses read -rs so the code is not echoed.
+smoke_tty_restore() {
+  if [[ -n "${SMOKE_STTY_SAVED-}" ]]; then
+    stty "$SMOKE_STTY_SAVED" 2>/dev/null || true
+    unset SMOKE_STTY_SAVED
+  else
+    stty echo 2>/dev/null || true
+  fi
+}
+
+# Read a one-time code. On a TTY: disable echo before the prompt and restore on EXIT/RETURN.
 # Prints the code on stdout for the caller; never logs it.
 smoke_read_otp_code() {
   if [[ -n "${OTP_CODE-}" ]]; then
@@ -121,16 +143,19 @@ smoke_read_otp_code() {
     return 0
   fi
   if [[ "${OTP_PROMPT:-}" == "1" ]] || [[ -t 0 ]]; then
-    echo "Enter one-time code:" >&2
     local code=""
     if [[ -t 0 ]]; then
-      # Disable local echo explicitly; read -rs alone is not enough on every pty.
+      SMOKE_STTY_SAVED=$(stty -g 2>/dev/null || true)
+      trap smoke_tty_restore EXIT RETURN
+      # Hide keystrokes before the prompt so early typing is not shown.
       stty -echo 2>/dev/null || true
+      echo "Enter one-time code:" >&2
       IFS= read -rs code || true
-      stty echo 2>/dev/null || true
-      # Restore the cursor line after silent input.
+      smoke_tty_restore
+      trap - EXIT RETURN
       echo >&2
     else
+      echo "Enter one-time code:" >&2
       IFS= read -r code || true
     fi
     printf '%s\n' "$code"
