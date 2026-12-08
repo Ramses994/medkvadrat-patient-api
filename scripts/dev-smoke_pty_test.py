@@ -134,6 +134,8 @@ OTP_PROMPT=1
 smoke_read_otp_code
 """
     master, slave = pty.openpty()
+    # Line discipline lives on the slave; set both ends so parent checks match child.
+    _set_echo(slave, initial_echo)
     _set_echo(master, initial_echo)
 
     pid = os.fork()
