@@ -201,13 +201,13 @@ smoke_read_otp_code() {
       fi
       echo "Enter one-time code:" >&2
       # Optional test-only pause between prompt and read (boundary SIGTERM coverage).
-      # Use a builtin loop instead of external sleep so TERM traps are not deferred.
+      # Builtin sliced reads — external sleep would defer TERM until it finishes.
       if [[ -n "${SMOKE_OTP_BOUNDARY_SLEEP-}" ]]; then
-        _smoke_boundary_end=$((SECONDS + ${SMOKE_OTP_BOUNDARY_SLEEP%.*}))
+        _smoke_boundary_end=$((SECONDS + SMOKE_OTP_BOUNDARY_SLEEP))
         while (( SECONDS < _smoke_boundary_end )); do
-          IFS= read -rs -t 0.1 _smoke_boundary_ Ign || true
+          IFS= read -rs -t 0.1 _smoke_boundary_ign || true
         done
-        unset _smoke_boundary_end _smoke_boundary_Ign
+        unset _smoke_boundary_end _smoke_boundary_ign
       fi
       # Slice timed reads so SIGTERM runs the trap between iterations without
       # waiting for Enter or for a long single read -t window to expire.
