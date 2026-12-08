@@ -143,6 +143,14 @@ rid="$(smoke_extract_otp_request_id "$tmp")"
 rrc=$?
 set -e
 [[ "$rrc" -ne 0 && -z "$rid" ]] || fail "multi-doc request_id must be PARSE"
+
+# JSON string with a trailing \n: jq $ can match before it; must still be PARSE (no print).
+printf '%s' '{"success":true,"data":{"request_id":"abcdef0123456789abcdef0123456789\n"}}' >"$tmp"
+set +e
+rid="$(smoke_extract_otp_request_id "$tmp")"
+rrc=$?
+set -e
+[[ "$rrc" -ne 0 && -z "$rid" ]] || fail "request_id with trailing newline must be PARSE"
 rm -f "$tmp"
 
 smoke_valid_otp_request_id "abcdef0123456789abcdef0123456789" || fail "valid id rejected"
@@ -150,7 +158,7 @@ smoke_valid_otp_request_id "nope" && fail "invalid id accepted"
 
 # 6) Silent OTP prompt on a pty: entered code must not appear in the session transcript.
 # Requires a Unix pty (Linux CI). Windows Python has no termios — skip there.
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty' >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/null 2>&1; then
   marker='otp-marker-7c1e654321'
   rec=$(mktemp)
   set +e
@@ -163,6 +171,18 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty' >/dev/null 2>&1
   rm -f "$rec"
   [[ "$pty_rc" -eq 0 ]] || fail "pty otp prompt rc=$pty_rc transcript_len=${#transcript}"
   [[ "$transcript" != *"$marker"* ]] || fail "otp code leaked into pty transcript"
+
+  # SIGTERM during OTP read must restore terminal echo.
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --sigterm "$ROOT" "$rec"
+  pty_term_rc=$?
+  trap - PIPE
+  set -e
+  term_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm restore rc=$pty_term_rc len=${#term_transcript}"
 else
   echo "selftest note: pty unavailable; otp prompt echo check skipped" >&2
 fi

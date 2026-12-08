@@ -100,17 +100,21 @@ smoke_classify_response() {
 }
 
 # OTP request_id: type+format checked inside jq before Bash strips a trailing newline from $(...).
+# Rejects a trailing \n inside the JSON string: jq $ can match before that newline, then $(...)
+# would strip it — use length == 32 and \A...\z (absolute bounds), not ^.$.
 # Prints nothing on failure (PARSE path for the caller).
 smoke_extract_otp_request_id() {
   local body_file="${1-}"
   [[ -n "$body_file" && -f "$body_file" ]] || return 1
   local rid=""
-  # -e fails on empty; validation of string + ^[0-9a-f]{32}$ happens in jq, not after $(...).
+  # -e fails on empty; string type + length + absolute hex bounds live entirely in jq.
   rid=$(jq -esr '
     if length != 1 then empty
     else
       (.[0].data.request_id) as $id
-      | if ($id | type) == "string" and ($id | test("^[0-9a-f]{32}$"))
+      | if ($id | type) == "string"
+          and ($id | length) == 32
+          and ($id | test("\\A[0-9a-f]{32}\\z"))
         then $id
         else empty
         end
@@ -135,7 +139,12 @@ smoke_tty_restore() {
   fi
 }
 
-# Read a one-time code. On a TTY: disable echo before the prompt and restore on EXIT/RETURN.
+smoke_tty_on_term() {
+  smoke_tty_restore
+  exit 143
+}
+
+# Read a one-time code. On a TTY: disable echo before the prompt and restore on EXIT/RETURN/TERM.
 # Prints the code on stdout for the caller; never logs it.
 smoke_read_otp_code() {
   if [[ -n "${OTP_CODE-}" ]]; then
@@ -147,12 +156,13 @@ smoke_read_otp_code() {
     if [[ -t 0 ]]; then
       SMOKE_STTY_SAVED=$(stty -g 2>/dev/null || true)
       trap smoke_tty_restore EXIT RETURN
+      trap smoke_tty_on_term TERM
       # Hide keystrokes before the prompt so early typing is not shown.
       stty -echo 2>/dev/null || true
       echo "Enter one-time code:" >&2
       IFS= read -rs code || true
       smoke_tty_restore
-      trap - EXIT RETURN
+      trap - EXIT RETURN TERM
       echo >&2
     else
       echo "Enter one-time code:" >&2
