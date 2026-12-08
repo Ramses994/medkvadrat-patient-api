@@ -458,6 +458,7 @@ fi
                 break
             waited_pid, _status = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
+                _drain(master, buf, time.time() + 0.3, None)
                 break
     finally:
         try:
@@ -544,6 +545,8 @@ fi
                 break
             waited_pid, _status = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
+                # Child may exit before the final status line is drained.
+                _drain(master, buf, time.time() + 0.3, None)
                 break
     finally:
         try:
