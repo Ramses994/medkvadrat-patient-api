@@ -82,6 +82,9 @@ func TestPlanningSQL_NoSubjectName_StringNow(t *testing.T) {
 	if !strings.Contains(src, "visitAnchorExpr") {
 		t.Fatal("history display and sort must use the shared booking clock")
 	}
+	if strings.Contains(src, "fmt.Sprintf(planningVisitSelect") || strings.Contains(src, "SELECT TOP (%d)") {
+		t.Fatal("TOP limit must not be fmt-formatted over HEURE % 100")
+	}
 	if strings.Contains(src, "CONVERT(varchar(19), p.DATE_START, 120)") {
 		t.Fatal("DATE_START alone must not be scanned; NULL breaks the history list")
 	}
@@ -96,6 +99,49 @@ func TestPlanningSQL_NoSubjectName_StringNow(t *testing.T) {
 	}
 	if SQLLooksMutating(src) {
 		t.Fatal("planning read SQL must be SELECT-only")
+	}
+}
+
+func TestPlanningSQL_KeepsHeureModuloAndLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sql   string
+		limit string
+	}{
+		{name: "appointments_upcoming", limit: "200"},
+		{name: "appointments_past", limit: "200"},
+		{name: "visits", limit: "500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var q string
+			var err error
+			switch tc.name {
+			case "appointments_upcoming":
+				q, err = planningAppointmentsSQL("upcoming")
+			case "appointments_past":
+				q, err = planningAppointmentsSQL("past")
+			default:
+				q = planningVisitsSQL()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(q, "SELECT TOP ("+tc.limit+")") {
+				t.Fatalf("missing TOP (%s): %s", tc.limit, q)
+			}
+			if !strings.Contains(q, "p.HEURE % 100") {
+				t.Fatalf("HEURE modulo must stay intact: %s", q)
+			}
+			if strings.Contains(q, "%!)(MISSING)") || strings.Contains(q, "%!(EXTRA") {
+				t.Fatalf("fmt verb leak in SQL: %s", q)
+			}
+			if strings.Count(q, "p.HEURE % 100") < 1 {
+				t.Fatal("expected HEURE % 100 in the booking clock")
+			}
+		})
+	}
+	if _, err := planningAppointmentsSQL("bad"); err == nil {
+		t.Fatal("invalid kind must fail")
 	}
 }
 

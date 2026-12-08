@@ -19,7 +19,7 @@ func RequestID(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-ID", rid)
 		ctx := context.WithValue(r.Context(), RequestIDKey, rid)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		ServeWithContext(w, r, ctx, next)
 	})
 }
 

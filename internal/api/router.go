@@ -184,12 +184,14 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 		mux.ServeHTTP(w, r)
 	})
 
-	// Middleware chain:
-	// RequestID → Logging → Recover → CORS → Auth (prefix) → handler
+	// Middleware chain (outermost last):
+	// base → RequestID → Recover → Logging → CORS → NoStore
+	// Logging stays outside Recover so a panic still emits the HTTP line with the
+	// ServeMux pattern copied back through RequestID/WithContext.
 	var h http.Handler = base
 	h = middleware.RequestID(h)
-	h = middleware.Logging(logger, h)
 	h = middleware.Recover(logger, h)
+	h = middleware.Logging(logger, h)
 	h = middleware.CORS(cfg.CORSAllowedOrigins, h)
 	h = middleware.NoStore([]string{"/api/auth/", "/api/me/"}, h)
 
