@@ -130,36 +130,43 @@ smoke_valid_otp_request_id() {
   [[ "$rid" =~ ^[0-9a-f]{32}$ ]]
 }
 
-# Restore saved TTY settings once. Idempotent: after restore, EXIT/RETURN must
-# not fall through to unconditional `stty echo` (that would turn echo on when
-# the original terminal had echo off). Echo is re-applied from SMOKE_STTY_HAD_ECHO
-# because stty -g round-trip alone is not reliable on every pty during TERM.
+# Restore saved TTY settings once. Idempotent after SMOKE_STTY_DONE=1: never fall
+# through to unconditional `stty echo` (that would turn echo on when the original
+# terminal had echo off). Echo is re-applied from SMOKE_STTY_HAD_ECHO because
+# stty -g alone is not reliable on every pty.
+#
+# During the TERM handler stty often no-ops on a pty; do not mark DONE there so
+# the EXIT trap can perform the same restore once outside signal context.
 smoke_tty_restore() {
   if [[ "${SMOKE_STTY_DONE:-}" == "1" ]]; then
     return 0
   fi
-  SMOKE_STTY_DONE=1
   local had_saved=0
   if [[ -n "${SMOKE_STTY_SAVED-}" ]]; then
     had_saved=1
     stty "$SMOKE_STTY_SAVED" 2>/dev/null || true
-    unset SMOKE_STTY_SAVED
   fi
   case "${SMOKE_STTY_HAD_ECHO-}" in
     1) stty echo 2>/dev/null || true ;;
     0) stty -echo 2>/dev/null || true ;;
     *)
-      # Echo state unknown: only default to echo on when -g was also missing.
       if (( had_saved == 0 )); then
         stty echo 2>/dev/null || true
       fi
       ;;
   esac
+  if [[ "${SMOKE_STTY_IN_TERM:-}" == "1" ]]; then
+    return 0
+  fi
+  unset SMOKE_STTY_SAVED
   unset SMOKE_STTY_HAD_ECHO
+  SMOKE_STTY_DONE=1
 }
 
 smoke_tty_on_term() {
+  SMOKE_STTY_IN_TERM=1
   smoke_tty_restore
+  unset SMOKE_STTY_IN_TERM
   exit 143
 }
 
