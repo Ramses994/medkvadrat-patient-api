@@ -130,13 +130,20 @@ smoke_valid_otp_request_id() {
   [[ "$rid" =~ ^[0-9a-f]{32}$ ]]
 }
 
+# Restore saved TTY settings once. Idempotent: after a successful restore from
+# SMOKE_STTY_SAVED, EXIT must not fall through to unconditional `stty echo`
+# (that would turn echo on when the original terminal had echo off).
 smoke_tty_restore() {
+  if [[ "${SMOKE_STTY_DONE:-}" == "1" ]]; then
+    return 0
+  fi
   if [[ -n "${SMOKE_STTY_SAVED-}" ]]; then
     stty "$SMOKE_STTY_SAVED" 2>/dev/null || true
     unset SMOKE_STTY_SAVED
   else
     stty echo 2>/dev/null || true
   fi
+  SMOKE_STTY_DONE=1
 }
 
 smoke_tty_on_term() {
@@ -154,6 +161,7 @@ smoke_read_otp_code() {
   if [[ "${OTP_PROMPT:-}" == "1" ]] || [[ -t 0 ]]; then
     local code=""
     if [[ -t 0 ]]; then
+      unset SMOKE_STTY_DONE
       SMOKE_STTY_SAVED=$(stty -g 2>/dev/null || true)
       trap smoke_tty_restore EXIT RETURN
       trap smoke_tty_on_term TERM

@@ -121,7 +121,14 @@ else
   echo "continue request_id"
 fi
 
-CODE="$(smoke_read_otp_code)" || exit 1
+# Preserve the reader status (including 143 after SIGTERM); do not coerce to 1.
+set +e
+CODE="$(smoke_read_otp_code)"
+otp_read_rc=$?
+set -e
+if (( otp_read_rc != 0 )); then
+  exit "$otp_read_rc"
+fi
 if [[ -z "$CODE" ]]; then
   LAST_CODE=0
   LAST_ERR_CLASS="$(smoke_parse_class)"

@@ -35,6 +35,21 @@ def _echo_enabled(fd: int) -> bool:
     return bool(attrs[3] & termios.ECHO)
 
 
+def _set_echo(fd: int, enabled: bool) -> None:
+    attrs = termios.tcgetattr(fd)
+    if enabled:
+        attrs[3] |= termios.ECHO
+    else:
+        attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+
+def _exit_status(status: int) -> int | None:
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return None
+
+
 def run_echo_test(root: str, marker: str, rec_path: str) -> int:
     script = f"""
 set -euo pipefail
@@ -110,8 +125,8 @@ fi
     return 0
 
 
-def run_sigterm_test(root: str, rec_path: str) -> int:
-    """SIGTERM during OTP read must restore terminal echo before the process exits."""
+def run_sigterm_test(root: str, rec_path: str, *, initial_echo: bool) -> int:
+    """SIGTERM during OTP read must restore the original TTY echo and exit 143."""
     script = f"""
 set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
@@ -119,10 +134,7 @@ OTP_PROMPT=1
 smoke_read_otp_code
 """
     master, slave = pty.openpty()
-    # Start with echo on so we can tell restore apart from the initial state.
-    attrs = termios.tcgetattr(master)
-    attrs[3] |= termios.ECHO
-    termios.tcsetattr(master, termios.TCSANOW, attrs)
+    _set_echo(master, initial_echo)
 
     pid = os.fork()
     if pid == 0:
@@ -139,26 +151,30 @@ smoke_read_otp_code
     os.close(slave)
     buf = bytearray()
     deadline = time.time() + 8
-    echo_off_seen = False
+    child_status: int | None = None
+    label = b"echo_on" if initial_echo else b"echo_off"
     try:
         _drain(master, buf, deadline, b"Enter one-time code:")
         if b"Enter one-time code:" not in buf:
-            open(rec_path, "wb").write(bytes(buf))
+            open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_NO_PROMPT_" + label)
             return 2
-        # Wait until the child has applied stty -echo.
-        while time.time() < deadline:
-            if not _echo_enabled(master):
-                echo_off_seen = True
-                break
-            time.sleep(0.05)
-        if not echo_off_seen:
-            open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_ECHO_STILL_ON")
-            return 5
+        if initial_echo:
+            # Wait until the child has applied stty -echo.
+            echo_off_seen = False
+            while time.time() < deadline:
+                if not _echo_enabled(master):
+                    echo_off_seen = True
+                    break
+                time.sleep(0.05)
+            if not echo_off_seen:
+                open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_ECHO_STILL_ON")
+                return 5
         os.kill(pid, signal.SIGTERM)
-        # Allow the TERM trap to restore and exit.
+        # Allow the TERM trap to restore and exit 143.
         while time.time() < deadline:
-            waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+            waited_pid, status = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
+                child_status = status
                 break
             _drain(master, buf, time.time() + 0.05, None)
             time.sleep(0.05)
@@ -167,12 +183,22 @@ smoke_read_otp_code
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            os.waitpid(pid, 0)
-            open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_TERM_TIMEOUT")
+            _pid, status = os.waitpid(pid, 0)
+            child_status = status
+            open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_TERM_TIMEOUT_" + label)
             return 6
+        exit_code = _exit_status(child_status) if child_status is not None else None
+        if exit_code != 143:
+            detail = b"none" if exit_code is None else str(exit_code).encode()
+            open(rec_path, "wb").write(
+                bytes(buf) + b"\nFAIL_EXIT_" + label + b"=" + detail
+            )
+            return 7
         # Pty line discipline keeps the restored flags after the child exits.
-        if not _echo_enabled(master):
-            open(rec_path, "wb").write(bytes(buf) + b"\nFAIL_ECHO_NOT_RESTORED")
+        if _echo_enabled(master) != initial_echo:
+            open(rec_path, "wb").write(
+                bytes(buf) + b"\nFAIL_ECHO_NOT_RESTORED_" + label
+            )
             return 3
     finally:
         try:
@@ -184,15 +210,16 @@ smoke_read_otp_code
         except ChildProcessError:
             pass
 
-    open(rec_path, "wb").write(bytes(buf) + b"\nTERM_OK")
+    open(rec_path, "wb").write(bytes(buf) + b"\nTERM_OK_" + label)
     return 0
 
 
 def main() -> int:
-    if len(sys.argv) >= 2 and sys.argv[1] == "--sigterm":
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--sigterm", "--sigterm-noecho"):
         if len(sys.argv) != 4:
             return 2
-        return run_sigterm_test(sys.argv[2], sys.argv[3])
+        initial_echo = sys.argv[1] == "--sigterm"
+        return run_sigterm_test(sys.argv[2], sys.argv[3], initial_echo=initial_echo)
     if len(sys.argv) != 4:
         return 2
     return run_echo_test(sys.argv[1], sys.argv[2], sys.argv[3])

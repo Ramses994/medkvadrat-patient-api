@@ -172,7 +172,7 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   [[ "$pty_rc" -eq 0 ]] || fail "pty otp prompt rc=$pty_rc transcript_len=${#transcript}"
   [[ "$transcript" != *"$marker"* ]] || fail "otp code leaked into pty transcript"
 
-  # SIGTERM during OTP read must restore terminal echo.
+  # SIGTERM during OTP read must restore original echo and exit 143 (echo initially on).
   rec=$(mktemp)
   set +e
   trap '' PIPE
@@ -183,6 +183,18 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   term_transcript=$(cat "$rec" 2>/dev/null || true)
   rm -f "$rec"
   [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm restore rc=$pty_term_rc len=${#term_transcript}"
+
+  # Same with echo initially off: restore must not force echo on; child exits 143.
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --sigterm-noecho "$ROOT" "$rec"
+  pty_term_rc=$?
+  trap - PIPE
+  set -e
+  term_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_term_rc" -eq 0 ]] || fail "pty sigterm noecho rc=$pty_term_rc len=${#term_transcript}"
 else
   echo "selftest note: pty unavailable; otp prompt echo check skipped" >&2
 fi
