@@ -131,16 +131,23 @@ smoke_valid_otp_request_id() {
 }
 
 # Restore saved TTY settings once. Idempotent: after a successful restore from
-# SMOKE_STTY_SAVED, EXIT must not fall through to unconditional `stty echo`
-# (that would turn echo on when the original terminal had echo off).
+# SMOKE_STTY_SAVED, later EXIT/RETURN must not fall through to unconditional
+# `stty echo` (that would turn echo on when the original terminal had echo off).
+# If stty fails in a TERM handler, keep the snapshot so EXIT can retry.
 smoke_tty_restore() {
   if [[ "${SMOKE_STTY_DONE:-}" == "1" ]]; then
     return 0
   fi
   if [[ -n "${SMOKE_STTY_SAVED-}" ]]; then
-    stty "$SMOKE_STTY_SAVED" 2>/dev/null || true
-    unset SMOKE_STTY_SAVED
-  else
+    if stty "$SMOKE_STTY_SAVED" 2>/dev/null; then
+      unset SMOKE_STTY_SAVED
+      SMOKE_STTY_DONE=1
+    fi
+    return 0
+  fi
+  # No snapshot left and not yet done: only force echo when we never captured
+  # settings (stty -g failed). Do not invent echo-on after a no-echo restore.
+  if [[ "${SMOKE_STTY_CAPTURED:-}" != "1" ]]; then
     stty echo 2>/dev/null || true
   fi
   SMOKE_STTY_DONE=1
@@ -148,6 +155,7 @@ smoke_tty_restore() {
 
 smoke_tty_on_term() {
   smoke_tty_restore
+  # EXIT still runs after this and retries restore if TERM-time stty failed.
   exit 143
 }
 
@@ -163,6 +171,11 @@ smoke_read_otp_code() {
     if [[ -t 0 ]]; then
       unset SMOKE_STTY_DONE
       SMOKE_STTY_SAVED=$(stty -g 2>/dev/null || true)
+      if [[ -n "${SMOKE_STTY_SAVED}" ]]; then
+        SMOKE_STTY_CAPTURED=1
+      else
+        unset SMOKE_STTY_CAPTURED
+      fi
       trap smoke_tty_restore EXIT RETURN
       trap smoke_tty_on_term TERM
       # Hide keystrokes before the prompt so early typing is not shown.
