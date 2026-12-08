@@ -290,14 +290,14 @@ func TestClassifyStudy_KDL(t *testing.T) {
 
 func TestAssembleVisitSections_SkipsEmpty(t *testing.T) {
 	got := assembleVisitSections(visitProtocolTexts{
-		Complaints: "боль",
-		Regimen:    "постельный",
-		FollowUp:   "через 2 недели",
+		Complaints:    "боль",
+		TreatmentPlan: "постельный",
+		FollowUp:      "через 2 недели",
 	})
 	if len(got) != 3 {
 		t.Fatalf("%+v", got)
 	}
-	if got[0].Key != "complaints" || got[1].Key != "regimen" || got[2].Key != "follow_up" {
+	if got[0].Key != "complaints" || got[1].Key != "treatment_plan" || got[2].Key != "follow_up" {
 		t.Fatalf("%+v", got)
 	}
 }

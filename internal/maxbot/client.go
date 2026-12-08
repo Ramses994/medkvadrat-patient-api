@@ -7,10 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// maxHTTP reuses connections. A new client per code would open a fresh socket every time.
+var maxHTTP = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        8,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 3 * time.Second,
+	},
+}
 
 var (
 	ErrNotLinked   = errors.New("max not linked")
@@ -61,7 +77,7 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 	}
 	httpClient := c.HTTP
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 8 * time.Second}
+		httpClient = maxHTTP
 	}
 	body, err := json.Marshal(deliverBody{
 		Phone:             phone,
@@ -82,7 +98,7 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return DeliverResult{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return DeliverResult{}, ErrUnavailable
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

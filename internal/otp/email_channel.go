@@ -70,7 +70,7 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
 	// custom dialer for timeouts
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("smtp dial: %w", err)

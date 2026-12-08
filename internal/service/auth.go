@@ -322,16 +322,16 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	if email := strings.TrimSpace(p.Email); email != "" {
 		item.MaskedEmail = otp.MaskEmail(email)
 	}
-	// Replace placeholder row with a single-patient session bound to the delivered link.
-	s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
 	final := []otp.AddressGroup{{
 		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
 		Candidates: []otp.CandidatesItem{item},
 	}}
-	reqID, err = s.createOTPRequest(ctx, phone, final, expiresAt, s.Config.Auth.Mode == "pilot")
-	if err != nil {
-		s.releaseReservationBestEffort(ctx, reservationID, otpChannelMax, reqID)
-		return handler.OTPRequestResult{}, err
+	candJSON, merr := json.Marshal(final)
+	hashJSON, herr := json.Marshal(codeHashes(final))
+	if merr != nil || herr != nil || otp.NewRepo(s.SQLite).SetCandidates(ctx, reqID, string(hashJSON), string(candJSON)) != nil {
+		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
+		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
+		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
 	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
 

@@ -42,10 +42,15 @@ type visitProtocolTexts struct {
 	History          string
 	Exam             string
 	Diagnosis        string
+	DiagnosisBasis   string
+	DiagnosisOutcome string
+	DiagnosisComment string
 	Therapy          string
-	Regimen          string
 	Recommendations  string
+	Orders           string
+	TreatmentPlan    string
 	FollowUp         string
+	NextVisit        string
 	Referral         string
 	GeneralAnamnesis string
 	Epidemic         string
@@ -79,7 +84,8 @@ LEFT JOIN MEDECINS m ON m.MEDECINS_ID = ps.MEDECINS_ID
 LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
 WHERE p.PLANNING_ID = @id
   AND p.PATIENTS_ID = @pid
-  AND ISNULL(p.STATUS, 0) = 0`,
+  AND ISNULL(p.STATUS, 0) = 0
+  AND ISNULL(p.PATIENT_ARRIVEE, 0) = 1`,
 		sql.Named("id", planningID),
 		sql.Named("pid", patientID),
 	).Scan(
@@ -108,7 +114,7 @@ SELECT TOP 2
   CAST(m.NAPRAV_KOMMENT AS nvarchar(max))
 FROM MOTCONSU m
 WHERE m.PATIENTS_ID = @pid
-  AND ISNULL(m.REC_STATUS,'') <> 'D'`
+  AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')`
 	type motHit struct {
 		id       sql.NullInt64
 		rec      sql.NullString
@@ -140,44 +146,47 @@ WHERE m.PATIENTS_ID = @pid
 		sql.Named("id", planningID),
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
+		hits = nil
+		err = nil
 	}
 	if err != nil {
 		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
 	}
 	usedFallback := false
-	if len(hits) == 0 && strings.TrimSpace(out.StartsAt) != "" {
-		// PLANNING_ID is often NULL or 0. Match the booking clock and the HEURE wall clock.
-		// Each window is [anchor-10min, anchor+10min): the far edge is excluded. Same doctor only.
+	// A live direct chart, published or not, blocks the time fallback.
+	if len(hits) == 0 {
+		// Empty PLANNING_ID only. Anchor is DATE_START, or HEURE on DATE_CONS when DATE_START is absent.
+		// The window is [anchor-10min, anchor+10min). The doctor must be the schedule resource.
 		hits, err = loadHits(motSelect+`
   AND (m.PLANNING_ID IS NULL OR m.PLANNING_ID = 0)
-  AND m.MEDECINS_ID = (
-    SELECT ps.MEDECINS_ID
+  AND EXISTS (
+    SELECT 1
     FROM PLANNING p
     INNER JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
-    WHERE p.PLANNING_ID = @id AND p.PATIENTS_ID = @pid
-  )
-  AND (
-    (
-      TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120) IS NOT NULL
-      AND m.DATE_CONSULTATION >= DATEADD(minute, -10, TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120))
-      AND m.DATE_CONSULTATION < DATEADD(minute, 10, TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120))
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM PLANNING p
-      WHERE p.PLANNING_ID = @id
-        AND p.PATIENTS_ID = @pid
-        AND p.HEURE IS NOT NULL
-        AND p.HEURE <> 0
-        AND p.DATE_CONS IS NOT NULL
-        AND m.DATE_CONSULTATION >= DATEADD(minute, -10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
-        AND m.DATE_CONSULTATION < DATEADD(minute, 10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
-    )
+    WHERE p.PLANNING_ID = @id
+      AND p.PATIENTS_ID = @pid
+      AND ps.MEDECINS_ID IS NOT NULL
+      AND ps.MEDECINS_ID > 0
+      AND m.MEDECINS_ID = ps.MEDECINS_ID
+      AND (
+        (
+          p.DATE_START IS NOT NULL
+          AND m.DATE_CONSULTATION >= DATEADD(minute, -10, p.DATE_START)
+          AND m.DATE_CONSULTATION < DATEADD(minute, 10, p.DATE_START)
+        )
+        OR (
+          p.DATE_START IS NULL
+          AND p.HEURE IS NOT NULL
+          AND p.HEURE <> 0
+          AND p.HEURE % 100 < 60
+          AND p.DATE_CONS IS NOT NULL
+          AND m.DATE_CONSULTATION >= DATEADD(minute, -10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
+          AND m.DATE_CONSULTATION < DATEADD(minute, 10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
+        )
+      )
   )`,
 			sql.Named("pid", patientID),
 			sql.Named("id", planningID),
-			sql.Named("start", out.StartsAt),
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return out, nil
@@ -188,6 +197,9 @@ WHERE m.PATIENTS_ID = @pid
 		usedFallback = true
 	}
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
+		return out, nil
+	}
+	if !chartPublished(hits[0].rec.String, hits[0].cons.String) {
 		return out, nil
 	}
 	if usedFallback {
@@ -209,15 +221,11 @@ WHERE m.PATIENTS_ID = @pid
 	out.HasProtocol = true
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
-	data22, err := r.loadVisitColumns(ctx, `
-SELECT CAST(DIAGNOZ AS nvarchar(max)), CAST(KOMMENTARIJ AS nvarchar(max)), CAST(ITOG_ZABOLEVANIQ AS nvarchar(max))
-FROM DATA22 WHERE MOTCONSU_ID = @mid`, motID.Int64, 3, "visit data22")
+	data22, err := r.loadData22(ctx, patientID, motID.Int64)
 	if err != nil {
 		return VisitResult{}, err
 	}
-	data24, err := r.loadVisitColumns(ctx, `
-SELECT CAST(REKOMENDACII AS nvarchar(max)), CAST(NAZNAHENIQ_I_REKOMENDACII AS nvarchar(max)), CAST(PLAN_LEHENIQ AS nvarchar(max)), CAST(KOMMENTARIY_K_YAVKE2 AS nvarchar(max))
-FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
+	data24, err := r.loadData24(ctx, patientID, motID.Int64)
 	if err != nil {
 		return VisitResult{}, err
 	}
@@ -226,11 +234,16 @@ FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 		Complaints:       trimText(motif),
 		History:          trimText(history),
 		Exam:             trimText(examText),
-		Diagnosis:        joinColumn(data22, 0, 1, 2),
-		Therapy:          joinColumn(data24, 1),
-		Regimen:          joinColumn(data24, 2),
-		Recommendations:  joinColumn(data24, 0),
-		FollowUp:         joinColumn(data24, 3),
+		Diagnosis:        joinData22(data22, func(row data22Line) string { return row.Diagnosis }),
+		DiagnosisBasis:   joinData22(data22, func(row data22Line) string { return row.Basis }),
+		DiagnosisOutcome: joinData22(data22, func(row data22Line) string { return row.Outcome }),
+		DiagnosisComment: joinData22(data22, func(row data22Line) string { return row.Comment }),
+		Therapy:          joinData24(data24, func(row data24Line) string { return row.Therapy }),
+		Recommendations:  joinData24(data24, func(row data24Line) string { return row.Recommendations }),
+		Orders:           joinData24(data24, func(row data24Line) string { return row.Orders }),
+		TreatmentPlan:    joinData24(data24, func(row data24Line) string { return row.Plan }),
+		FollowUp:         joinData24(data24, func(row data24Line) string { return formatChartTime(row.ReturnAt) }),
+		NextVisit:        joinData24(data24, func(row data24Line) string { return formatChartTime(row.NextAt) }),
 		Referral:         trimText(napKom),
 		GeneralAnamnesis: extra.GeneralAnamnesis,
 		Epidemic:         extra.Epidemic,
@@ -267,13 +280,15 @@ WHERE p.PATIENTS_ID = @pid
   AND ps.MEDECINS_ID = m.MEDECINS_ID
   AND (
     (
-      p.DATE_START > DATEADD(minute, -10, m.DATE_CONSULTATION)
-      AND p.DATE_START <= DATEADD(minute, 10, m.DATE_CONSULTATION)
+      p.DATE_START IS NOT NULL
+      AND p.DATE_START >= DATEADD(minute, -10, m.DATE_CONSULTATION)
+      AND p.DATE_START < DATEADD(minute, 10, m.DATE_CONSULTATION)
     )
     OR (
-      p.HEURE IS NOT NULL AND p.HEURE <> 0 AND p.DATE_CONS IS NOT NULL
-      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) > DATEADD(minute, -10, m.DATE_CONSULTATION)
-      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) <= DATEADD(minute, 10, m.DATE_CONSULTATION)
+      p.DATE_START IS NULL
+      AND p.HEURE IS NOT NULL AND p.HEURE <> 0 AND p.HEURE % 100 < 60 AND p.DATE_CONS IS NOT NULL
+      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) >= DATEADD(minute, -10, m.DATE_CONSULTATION)
+      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) < DATEADD(minute, 10, m.DATE_CONSULTATION)
     )
   )`,
 		sql.Named("mid", motID),
@@ -297,35 +312,141 @@ WHERE p.PATIENTS_ID = @pid
 	return len(ids) == 1 && ids[0] == planningID, nil
 }
 
-func (r *MeRepo) loadVisitColumns(ctx context.Context, query string, motID int64, n int, label string) ([][]string, error) {
-	rows, err := r.db.QueryContext(ctx, query, sql.Named("mid", motID))
+type data22Line struct {
+	Diagnosis string
+	Basis     string
+	Outcome   string
+	Comment   string
+}
+
+type data24Line struct {
+	Therapy         string
+	Recommendations string
+	Orders          string
+	Plan            string
+	ReturnAt        sql.NullTime
+	NextAt          sql.NullTime
+}
+
+func (r *MeRepo) loadData22(ctx context.Context, patientID, motID int64) ([]data22Line, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT
+  CAST(CASE WHEN LTRIM(RTRIM(CAST(DIAGNOZ AS nvarchar(max)))) = N'' THEN DIAGNOZ_STROKA ELSE DIAGNOZ END AS nvarchar(max)),
+  CAST(OBOSNOVANIE_DIAGNOZA AS nvarchar(max)),
+  CAST(ITOG_ZABOLEVANIQ AS nvarchar(max)),
+  CAST(KOMMENTARIJ AS nvarchar(max))
+FROM DATA22
+WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid
+ORDER BY N_LINE, DATA22_ID`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, fmt.Errorf("visit data22: %w", err)
 	}
 	defer rows.Close()
-	var out [][]string
+	var out []data22Line
 	for rows.Next() {
-		vals := make([]textValue, n)
-		dest := make([]any, n)
-		for i := range vals {
-			dest[i] = &vals[i]
+		var diagnosis, basis, outcome, comment textValue
+		if err := rows.Scan(&diagnosis, &basis, &outcome, &comment); err != nil {
+			return nil, fmt.Errorf("visit data22: %w", err)
 		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("%s: %w", label, err)
-		}
-		line := make([]string, n)
-		for i := range vals {
-			line[i] = trimText(vals[i])
-		}
-		out = append(out, line)
+		out = append(out, data22Line{
+			Diagnosis: trimText(diagnosis),
+			Basis:     trimText(basis),
+			Outcome:   trimText(outcome),
+			Comment:   trimText(comment),
+		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, fmt.Errorf("visit data22: %w", err)
 	}
 	return out, nil
+}
+
+func (r *MeRepo) loadData24(ctx context.Context, patientID, motID int64) ([]data24Line, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT
+  CAST(MEDIKAMENTOZNAQ_TERAPIQ AS nvarchar(max)),
+  CAST(REKOMENDACII AS nvarchar(max)),
+  CAST(NAZNAHENIQ_I_REKOMENDACII AS nvarchar(max)),
+  CAST(PLAN_LEHENIQ AS nvarchar(max)),
+  QVKA_K_VRAHU,
+  SLEDUYUSCHAYA_YAVKA
+FROM DATA24
+WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid
+ORDER BY DATA24_ID`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("visit data24: %w", err)
+	}
+	defer rows.Close()
+	var out []data24Line
+	for rows.Next() {
+		var therapy, recommendations, orders, plan textValue
+		var returnAt, nextAt sql.NullTime
+		if err := rows.Scan(&therapy, &recommendations, &orders, &plan, &returnAt, &nextAt); err != nil {
+			return nil, fmt.Errorf("visit data24: %w", err)
+		}
+		out = append(out, data24Line{
+			Therapy:         trimText(therapy),
+			Recommendations: trimText(recommendations),
+			Orders:          trimText(orders),
+			Plan:            trimText(plan),
+			ReturnAt:        returnAt,
+			NextAt:          nextAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("visit data24: %w", err)
+	}
+	return out, nil
+}
+
+func joinData22(rows []data22Line, pick func(data22Line) string) string {
+	parts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		parts = append(parts, pick(row))
+	}
+	return joinNonEmpty(parts)
+}
+
+func joinData24(rows []data24Line, pick func(data24Line) string) string {
+	parts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		parts = append(parts, pick(row))
+	}
+	return joinNonEmpty(parts)
+}
+
+// formatChartTime shows a date. Midnight stays a date: the column does not confirm a clock time.
+func formatChartTime(value sql.NullTime) string {
+	if !value.Valid || value.Time.IsZero() {
+		return ""
+	}
+	t := value.Time
+	if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		return t.Format("02.01.2006")
+	}
+	return t.Format("02.01.2006 15:04")
+}
+
+// chartPublished is the patient-visible document. A direct chart that fails it is not replaced.
+func chartPublished(recStatus, consStatus string) bool {
+	recStatus = strings.ToUpper(strings.TrimSpace(recStatus))
+	consStatus = strings.ToUpper(strings.TrimSpace(consStatus))
+	if recStatus == "D" || recStatus == "X" {
+		return false
+	}
+	return recStatus == "A" || recStatus == "W" || consStatus == "C"
 }
 
 func assembleVisitSections(t visitProtocolTexts) []VisitSection {
@@ -341,10 +462,15 @@ func assembleVisitSections(t visitProtocolTexts) []VisitSection {
 		{"exam", "Осмотр", t.Exam},
 		{"procedures", "Манипуляции", t.Procedures},
 		{"diagnosis", "Диагноз", t.Diagnosis},
+		{"diagnosis_basis", "Обоснование диагноза", t.DiagnosisBasis},
+		{"diagnosis_outcome", "Итог заболевания", t.DiagnosisOutcome},
+		{"diagnosis_comment", "Комментарий к диагнозу", t.DiagnosisComment},
 		{"therapy", "Медикаментозная терапия", t.Therapy},
-		{"regimen", "Режим", t.Regimen},
 		{"recommendations", "Рекомендации", t.Recommendations},
-		{"follow_up", "Комментарий к явке", t.FollowUp},
+		{"orders", "Назначения и рекомендации", t.Orders},
+		{"treatment_plan", "План лечения", t.TreatmentPlan},
+		{"follow_up", "Явка к врачу", t.FollowUp},
+		{"next_visit", "Следующая явка", t.NextVisit},
 		{"referral", "Направления", t.Referral},
 	}
 	out := make([]VisitSection, 0, len(specs))
@@ -356,21 +482,6 @@ func assembleVisitSections(t visitProtocolTexts) []VisitSection {
 		out = append(out, VisitSection{Key: spec.key, Title: spec.title, Text: text})
 	}
 	return out
-}
-
-func joinColumn(rows [][]string, indexes ...int) string {
-	var parts []string
-	for _, row := range rows {
-		for _, idx := range indexes {
-			if idx < 0 || idx >= len(row) {
-				continue
-			}
-			if text := strings.TrimSpace(row[idx]); text != "" {
-				parts = append(parts, text)
-			}
-		}
-	}
-	return joinNonEmpty(parts)
 }
 
 func joinSectionText(sections []VisitSection) string {
