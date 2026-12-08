@@ -27,9 +27,18 @@ func Logging(logger *slog.Logger, next http.Handler) http.Handler {
 			"http request",
 			"request_id", GetRequestID(r.Context()),
 			"method", r.Method,
-			"route", r.URL.Path,
+			"route", httpRouteName(r),
 			"status", sw.status,
 			"latency_ms", time.Since(start).Milliseconds(),
 		)
 	})
+}
+
+// httpRouteName is a fixed operation label: the matched ServeMux pattern when known,
+// never the raw request path (which may carry identifiers or attacker-controlled text).
+func httpRouteName(r *http.Request) string {
+	if r != nil && r.Pattern != "" {
+		return r.Pattern
+	}
+	return "http"
 }

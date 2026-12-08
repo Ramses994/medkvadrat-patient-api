@@ -183,8 +183,8 @@ func TestOTP_PilotWhitelistUsesThePilotCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sent) != 0 || res.DevCode != "" {
-		t.Fatalf("sent=%d code in response=%v", len(sent), res.DevCode != "")
+	if len(sent) != 0 {
+		t.Fatalf("sent=%d", len(sent))
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, "000000"); !isCode(err, 401, "OTP_INVALID") {
 		t.Fatalf("fixed code err=%v", err)

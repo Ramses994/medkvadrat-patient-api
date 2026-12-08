@@ -65,7 +65,7 @@ func TestOTP_StoreFailureLogHasNoRaw(t *testing.T) {
 }
 
 func TestOTP_AttemptFailureLogHasNoRaw(t *testing.T) {
-	s, _, _ := otpService(t, []otpRow{{id: 11, pochta: "card@example.test"}})
+	s, _, sent := otpService(t, []otpRow{{id: 11, pochta: "card@example.test"}})
 	s.Config.Auth.Mode = "dev"
 	var buf bytes.Buffer
 	s.Logger = slog.New(slog.NewTextHandler(&buf, nil))
@@ -73,14 +73,18 @@ func TestOTP_AttemptFailureLogHasNoRaw(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	code := sent["card@example.test"]
+	if code == "" {
+		t.Fatal("dev channel must capture the code")
+	}
 	prev := spendOTPAttempt
 	spendOTPAttempt = func(*otp.Repo, context.Context, string) (bool, error) {
 		return false, errors.New("attempt-marker-9c2e 654321 hidden@example.test")
 	}
 	t.Cleanup(func() { spendOTPAttempt = prev })
-	_, _ = s.OTPVerify(context.Background(), res.RequestID, res.DevCode)
+	_, _ = s.OTPVerify(context.Background(), res.RequestID, code)
 	logText := buf.String()
-	for _, leak := range []string{"attempt-marker-9c2e", "654321", "hidden@example.test", res.DevCode, "card@example.test"} {
+	for _, leak := range []string{"attempt-marker-9c2e", "654321", "hidden@example.test", code, "card@example.test"} {
 		if leak != "" && strings.Contains(logText, leak) {
 			t.Fatalf("leak %q log=%s", leak, logText)
 		}

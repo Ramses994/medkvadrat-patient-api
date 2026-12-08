@@ -437,8 +437,9 @@ func TestVisitResult_AnamnesisColumnAbsent(t *testing.T) {
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", int64(1), "Жалоба", "", "", ""))
-	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnRows(sqlmock.NewRows([]string{"A", "E", "M"}).
-		AddRow("", "", ""))
+	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnRows(sqlmock.NewRows([]string{
+		"A", "E", "M", "REC", "PUB",
+	}).AddRow("", "", "", "A", int64(1)))
 	mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`(?s)FROM DATA24`).WillReturnError(sql.ErrNoRows)
 	r := &MeRepo{db: db}
@@ -453,6 +454,60 @@ func TestVisitResult_AnamnesisColumnAbsent(t *testing.T) {
 		if section.Key == "general_anamnesis" || section.Key == "epidemic" || section.Key == "procedures" {
 			t.Fatal("a confirmed missing column must stay an empty section")
 		}
+	}
+}
+
+func TestVisitResult_PublicationRevokedBetweenReads(t *testing.T) {
+	prev := loadChartExtra
+	loadChartExtra = loadVisitChartExtra
+	t.Cleanup(func() { loadChartExtra = prev })
+
+	for _, tc := range []struct {
+		name string
+		rows *sqlmock.Rows
+		err  error
+	}{
+		{
+			name: "gone",
+			err:  sql.ErrNoRows,
+		},
+		{
+			name: "unpublished",
+			rows: sqlmock.NewRows([]string{"A", "E", "M", "REC", "PUB"}).
+				AddRow("анамнез", "", "", "A", int64(0)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+			mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
+				int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+			))
+			mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
+				"MOTCONSU_ID", "REC", "CONS", "PUB", "MOTIF", "HIST", "EXAM", "NAP",
+			}).AddRow(int64(77), "A", "C", int64(1), "Жалоба", "История", "Осмотр", ""))
+			q := mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`)
+			if tc.err != nil {
+				q.WillReturnError(tc.err)
+			} else {
+				q.WillReturnRows(tc.rows)
+			}
+			r := &MeRepo{db: db}
+			got, err := r.VisitResultByPlanningID(context.Background(), 7, 55)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.HasProtocol || got.SummaryText != "" || len(got.Sections) != 0 || got.PlanningID != 55 {
+				t.Fatalf("a revoked chart must stay a header: %+v", got)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -604,8 +659,9 @@ func TestVisitResult_AnamnesisColumnsPresent(t *testing.T) {
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "MOTIF", "HIST", "EXAM", "NAP",
 	}).AddRow(int64(77), "A", "C", int64(1), "Жалоба", "", "", ""))
-	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnRows(sqlmock.NewRows([]string{"A", "E", "M"}).
-		AddRow("общий", "контакт", "перевязка"))
+	mock.ExpectQuery(`(?s)CAST\(OBHIJ_ANAMNEZ AS nvarchar\(max\)\)`).WillReturnRows(sqlmock.NewRows([]string{
+		"A", "E", "M", "REC", "PUB",
+	}).AddRow("общий", "контакт", "перевязка", "A", int64(1)))
 	mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`(?s)FROM DATA24`).WillReturnError(sql.ErrNoRows)
 	r := &MeRepo{db: db}

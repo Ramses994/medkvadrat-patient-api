@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -78,6 +79,33 @@ func (m *mockMaxOTP) snapshotCodes() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.codes...)
+}
+
+func TestOTP_Max_DevDeliversCodeThroughChannelOnly(t *testing.T) {
+	s, _, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	mock := &mockMaxOTP{result: maxbot.DeliverResult{PatientID: 11, UserID: 7}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "dev"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 1 || codes[0] == "" || res.RequestID == "" {
+		t.Fatalf("dev MAX must deliver through the channel: codes=%v", codes)
+	}
+	body, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "dev_code") || strings.Contains(string(body), codes[0]) {
+		t.Fatalf("HTTP OTP response must not carry the code: %s", body)
+	}
+	if _, err := s.OTPVerify(context.Background(), res.RequestID, codes[0]); err != nil {
+		t.Fatalf("verify with channel code: %v", err)
+	}
 }
 
 func TestOTP_Max_PilotRandomCodesIndependent(t *testing.T) {

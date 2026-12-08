@@ -236,9 +236,6 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 	if pilot {
 		res.Message = otpPilotMessage
 	}
-	if s.Config.Auth.Mode == "dev" && len(codes) == 1 {
-		res.DevCode = codes[0]
-	}
 	return res, nil
 }
 
@@ -335,16 +332,12 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	}
 	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
 
-	res := handler.OTPRequestResult{
+	return handler.OTPRequestResult{
 		RequestID: reqID,
 		TTL:       ttl,
 		Message:   otpMaxSentMessage,
 		Delivery:  "max",
-	}
-	if s.Config.Auth.Mode == "dev" {
-		res.DevCode = code
-	}
-	return res, nil
+	}, nil
 }
 
 func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, allowed []int64) (maxbot.DeliverResult, error) {

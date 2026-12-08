@@ -1,10 +1,13 @@
 package repo
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
 )
 
 func TestPlanningVisitState(t *testing.T) {
@@ -76,8 +79,11 @@ func TestPlanningSQL_NoSubjectName_StringNow(t *testing.T) {
 	if !strings.Contains(src, "CONVERT(datetime, @now, 126)") {
 		t.Fatal("now bound must be CONVERT style 126")
 	}
-	if !strings.Contains(src, "CONVERT(varchar(19), p.DATE_START, 120)") {
-		t.Fatal("state boundary needs DATE_START with seconds")
+	if !strings.Contains(src, "visitAnchorExpr") {
+		t.Fatal("history display and sort must use the shared booking clock")
+	}
+	if strings.Contains(src, "CONVERT(varchar(19), p.DATE_START, 120)") {
+		t.Fatal("DATE_START alone must not be scanned; NULL breaks the history list")
 	}
 	if !strings.Contains(src, "p.PL_SUBJ_ID") || !strings.Contains(src, "p.PL_EXAM_ID") {
 		t.Fatal("appt version needs PL_SUBJ_ID and PL_EXAM_ID")
@@ -90,5 +96,39 @@ func TestPlanningSQL_NoSubjectName_StringNow(t *testing.T) {
 	}
 	if SQLLooksMutating(src) {
 		t.Fatal("planning read SQL must be SELECT-only")
+	}
+}
+
+func TestPlanningVisits_NullDateStartKeepsList(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cols := []string{
+		"PLANNING_ID", "STARTS_AT", "STARTS_AT_FULL", "DURATION_MIN", "CANCELLED", "ARRIVED",
+		"BRANCH_ID", "BRANCH_CODE", "MEDECINS_ID", "NOM", "PRENOM", "PATRONYME", "PL_SUBJ_ID", "PL_EXAM_ID", "EXAM_NAME",
+	}
+	// One row has a resolved anchor; the other has DATE_START NULL and no usable HEURE → SQL NULL.
+	mock.ExpectQuery(`(?s)FROM PLANNING p[\s\S]*PATIENT_ARRIVEE`).WillReturnRows(sqlmock.NewRows(cols).
+		AddRow(int64(10), "2026-06-01 10:00", "2026-06-01 10:00:00", 30, int64(0), int64(1),
+			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "Терапия").
+		AddRow(int64(11), nil, nil, 20, int64(0), int64(1),
+			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "Терапия"))
+	r := &MeRepo{db: db}
+	from := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC)
+	got, err := r.PlanningVisits(context.Background(), 7, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].PlanningID != 10 || got[1].PlanningID != 11 {
+		t.Fatalf("both visits must stay in the list: %+v", got)
+	}
+	if got[0].StartsAt == "" || got[1].StartsAt != "" || got[1].StartsAtFull != "" {
+		t.Fatalf("null DATE_START must scan as empty clocks, not fail: %+v", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

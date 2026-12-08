@@ -15,6 +15,10 @@ var ErrVisitNotFound = errors.New("visit not found")
 // ErrVisitSchema means the column catalog could not be read. The visit stays an error.
 var ErrVisitSchema = errors.New("visit schema")
 
+// errChartUnavailable means the chart vanished or lost publication between reads.
+// The visit stays a header without a protocol and without a time fallback.
+var errChartUnavailable = errors.New("visit chart unavailable")
+
 // VisitResult is a patient-safe summary of an EMR visit linked to a PLANNING row.
 type VisitResult struct {
 	PlanningID    int64
@@ -191,7 +195,7 @@ WHERE m.PATIENTS_ID = @pid
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
 		return out, nil
 	}
-	if !chartPublished(hits[0].rec.String, hits[0].published != 0) {
+	if !chartPublished(hits[0].rec.String, hits[0].published == 1) {
 		return out, nil
 	}
 	if usedFallback {
@@ -207,6 +211,9 @@ WHERE m.PATIENTS_ID = @pid
 	recStatus, consStatus := hits[0].rec, hits[0].cons
 	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
 	extra, err := loadChartExtra(ctx, r.db, patientID, hits[0].id.Int64)
+	if errors.Is(err, errChartUnavailable) {
+		return out, nil
+	}
 	if err != nil {
 		return VisitResult{}, err
 	}
@@ -449,8 +456,9 @@ func formatChartTime(value sql.NullTime) string {
 }
 
 // chartPublished is the cabinet rule for showing a chart.
-// PUBLISHED must be set, and the record must be signed (A) or not require a signature (W).
+// PUBLISHED must be exactly 1, and the record must be signed (A) or not require a signature (W).
 // CONS_STATUS alone, including a completed visit, does not publish the document.
+// Callers pass published == (scanned PUBLISHED value == 1), never PUBLISHED != 0.
 func chartPublished(recStatus string, published bool) bool {
 	if !published {
 		return false
@@ -565,21 +573,30 @@ var loadChartExtra = loadVisitChartExtra
 
 func loadVisitChartExtra(ctx context.Context, db *sql.DB, patientID, motID int64) (chartExtra, error) {
 	var general, epidemic, procedures textValue
+	var rec sql.NullString
+	var published bitInt
 	err := db.QueryRowContext(ctx, `
 SELECT
   CAST(OBHIJ_ANAMNEZ AS nvarchar(max)),
   CAST(EPIDANAMNEZ AS nvarchar(max)),
-  CAST(MANIPULQCII AS nvarchar(max))
+  CAST(MANIPULQCII AS nvarchar(max)),
+  ISNULL(REC_STATUS,''),
+  CAST(ISNULL(PUBLISHED, 0) AS int)
 FROM MOTCONSU
-WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'`,
+WHERE MOTCONSU_ID = @mid
+  AND PATIENTS_ID = @pid
+  AND ISNULL(REC_STATUS,'') NOT IN ('D', 'X')`,
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
-	).Scan(&general, &epidemic, &procedures)
+	).Scan(&general, &epidemic, &procedures, &rec, &published)
 	if errors.Is(err, sql.ErrNoRows) {
-		return chartExtra{}, nil
+		return chartExtra{}, errChartUnavailable
 	}
 	if err != nil {
 		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", errors.Join(ErrVisitSchema, err))
+	}
+	if !chartPublished(rec.String, published == 1) {
+		return chartExtra{}, errChartUnavailable
 	}
 	return chartExtra{
 		GeneralAnamnesis: trimText(general),
