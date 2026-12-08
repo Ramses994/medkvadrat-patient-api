@@ -24,9 +24,9 @@ func TestLoggingChain_PreservesPatternAndHidesPathPanic(t *testing.T) {
 	})
 
 	var h http.Handler = mux
-	h = RequestID(h)
 	h = Recover(logger, h)
 	h = Logging(logger, h)
+	h = RequestID(h)
 
 	r := httptest.NewRequest(http.MethodGet, "/api/me/visits/"+pathMarker+"/result", nil)
 	r.Method = methodMarker
@@ -38,8 +38,11 @@ func TestLoggingChain_PreservesPatternAndHidesPathPanic(t *testing.T) {
 		t.Fatalf("status=%d", w.Code)
 	}
 	outID := w.Header().Get("X-Request-ID")
-	if strings.Contains(outID, reqMarker) || strings.Contains(outID, "http") {
+	if outID == "" || strings.Contains(outID, reqMarker) || strings.Contains(outID, "http") {
 		t.Fatalf("response echoed unsafe request id: %q", outID)
+	}
+	if len(outID) != 32 {
+		t.Fatalf("expected server hex id in header, got %q", outID)
 	}
 	logText := buf.String()
 	for _, leak := range []string{pathMarker, panicMarker, methodMarker, reqMarker, "evil.example"} {
@@ -58,5 +61,49 @@ func TestLoggingChain_PreservesPatternAndHidesPathPanic(t *testing.T) {
 	}
 	if strings.Contains(logText, `route=http`) && !strings.Contains(logText, "{planning_id}") {
 		t.Fatalf("fallback route=http must not win when pattern is known: %s", logText)
+	}
+	want := "request_id=" + outID
+	if strings.Count(logText, want) < 2 {
+		t.Fatalf("header id must appear in both http request and panic recovered logs: header=%s log=%s", outID, logText)
+	}
+}
+
+func TestLoggingChain_RequestIDMatchesHeaderOnPanic(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+	var h http.Handler = mux
+	h = Recover(logger, h)
+	h = Logging(logger, h)
+	h = RequestID(h)
+
+	r := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	r.Header.Set("X-Request-ID", "!!!invalid!!!")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	outID := w.Header().Get("X-Request-ID")
+	if outID == "" || strings.Contains(outID, "invalid") {
+		t.Fatalf("header=%q", outID)
+	}
+	logText := buf.String()
+	httpLine := ""
+	panicLine := ""
+	for _, line := range strings.Split(logText, "\n") {
+		if strings.Contains(line, `msg="http request"`) {
+			httpLine = line
+		}
+		if strings.Contains(line, `msg="panic recovered"`) {
+			panicLine = line
+		}
+	}
+	if httpLine == "" || panicLine == "" {
+		t.Fatalf("missing log lines: %s", logText)
+	}
+	want := "request_id=" + outID
+	if !strings.Contains(httpLine, want) || !strings.Contains(panicLine, want) {
+		t.Fatalf("id mismatch header=%s http=%s panic=%s", outID, httpLine, panicLine)
 	}
 }

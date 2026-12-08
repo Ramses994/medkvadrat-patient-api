@@ -6,10 +6,10 @@
 #
 # OTP supply modes:
 #   1) OTP_CODE=<code> — use a known code (pilot AUTH_PILOT_CODE, or code from a mail catcher).
-#   2) OTP_PROMPT=1 — create the OTP request, then read the code from stdin (mail catcher).
-#   3) SMOKE_REQUEST_ID=<id> OTP_CODE=<code> — continue verify/select without a new OTP request.
-#      After a fresh request the script prints request_id=... so you can export SMOKE_REQUEST_ID
-#      for a later continue run. Never paste codes into logs or commit them.
+#   2) OTP_PROMPT=1 — create the OTP request, then read the code from stdin (TTY: silent read -rs).
+#   3) SMOKE_REQUEST_ID=<32 lowercase hex> OTP_CODE=<code> — continue verify without a new OTP request.
+#      After a fresh request the script prints request_id=... (validated) for a later continue run.
+#      Never paste codes into logs or commit them.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,43 +68,31 @@ do_curl() {
       "$url" 2>"$CURL_ERR"
   ) || curl_rc=$?
   LAST_CODE=$(printf '%s' "${LAST_CODE:-}" | tr -d '\n\r')
-  # Drop any curl diagnostic text that may include hostnames; keep only fixed classes.
-  if (( curl_rc != 0 )) || [[ -z "$LAST_CODE" || "$LAST_CODE" == "000" ]]; then
-    LAST_CODE=0
-    LAST_ERR_CLASS="$(smoke_transport_class)"
-  else
-    LAST_ERR_CLASS="$(smoke_err_class_from_body "$BODY")"
-  fi
   : >"$CURL_ERR"
+
+  local classified cls
+  set +e
+  classified="$(smoke_classify_response "$LAST_CODE" "$BODY" "$curl_rc")"
+  local class_rc=$?
+  set -e
+  LAST_CODE="${classified%% *}"
+  cls="${classified#* }"
+  if [[ "$cls" == "OK" ]]; then
+    LAST_ERR_CLASS=""
+  else
+    LAST_ERR_CLASS="$cls"
+  fi
 
   echo "----- step ${step}: ${name} -----"
   echo "  status: ${LAST_CODE}"
-  if [[ ! "$LAST_CODE" =~ ^2 ]]; then
+  if (( class_rc != 0 )); then
     echo "  error_class: ${LAST_ERR_CLASS}"
-  fi
-  echo
-  if [[ "$LAST_CODE" =~ ^2 ]]; then
-    ok=$((ok + 1))
-  else
     fail=$((fail + 1))
     failed+=("${name} (${LAST_CODE}/${LAST_ERR_CLASS})")
+  else
+    ok=$((ok + 1))
   fi
-}
-
-read_otp_code() {
-  if [[ -n "${OTP_CODE-}" ]]; then
-    printf '%s\n' "$OTP_CODE"
-    return 0
-  fi
-  if [[ "${OTP_PROMPT:-}" == "1" ]] || [[ -t 0 ]]; then
-    echo "Enter one-time code:" >&2
-    local code=""
-    IFS= read -r code || true
-    printf '%s\n' "$code"
-    return 0
-  fi
-  echo "Set OTP_CODE, or OTP_PROMPT=1 to read the code after the request" >&2
-  return 1
+  echo
 }
 
 # --- auth ---
@@ -113,19 +101,27 @@ if [[ -z "$RID" ]]; then
   do_curl "auth otp request" "POST" "${BASE_URL}/api/auth/otp/request" \
     -H "Content-Type: application/json" \
     -d "$(jq -n --arg p "$PHONE" '{phone: $p}')"
-  [[ "$LAST_CODE" =~ ^2 ]] || fail_step "auth otp request"
-  RID=$(jq -r '.data.request_id // empty' <"$BODY" 2>/dev/null || true)
-  if [[ -z "$RID" || "$RID" == "null" ]]; then
+  [[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "auth otp request"
+  set +e
+  RID="$(smoke_extract_otp_request_id "$BODY")"
+  local_extract_rc=$?
+  set -e
+  if (( local_extract_rc != 0 )) || [[ -z "$RID" ]]; then
     LAST_ERR_CLASS="$(smoke_parse_class)"
     fail_step "auth otp request"
   fi
-  # Safe opaque id only; use as SMOKE_REQUEST_ID to continue later without a new request.
+  # Validated opaque id only; use as SMOKE_REQUEST_ID to continue later.
   echo "request_id=${RID}"
 else
+  if ! smoke_valid_otp_request_id "$RID"; then
+    LAST_CODE=0
+    LAST_ERR_CLASS="$(smoke_parse_class)"
+    fail_step "continue request_id"
+  fi
   echo "continue request_id"
 fi
 
-CODE="$(read_otp_code)" || exit 1
+CODE="$(smoke_read_otp_code)" || exit 1
 if [[ -z "$CODE" ]]; then
   LAST_CODE=0
   LAST_ERR_CLASS="$(smoke_parse_class)"
@@ -135,7 +131,7 @@ fi
 do_curl "auth otp verify" "POST" "${BASE_URL}/api/auth/otp/verify" \
   -H "Content-Type: application/json" \
   -d "$(jq -n --arg r "$RID" --arg c "$CODE" '{request_id: $r, code: $c}')"
-[[ "$LAST_CODE" =~ ^2 ]] || fail_step "auth otp verify"
+[[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "auth otp verify"
 ACCESS=$(jq -r '.data.access // empty' <"$BODY" 2>/dev/null || true)
 
 if [[ -z "$ACCESS" || "$ACCESS" == "null" ]]; then
@@ -147,7 +143,7 @@ if [[ -z "$ACCESS" || "$ACCESS" == "null" ]]; then
   do_curl "auth otp select-patient" "POST" "${BASE_URL}/api/auth/otp/select-patient" \
     -H "Content-Type: application/json" \
     -d "$(jq -n --arg r "$RID" --argjson p "$CAND" '{request_id: $r, patient_id: $p}')"
-  [[ "$LAST_CODE" =~ ^2 ]] || fail_step "auth otp select-patient"
+  [[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "auth otp select-patient"
   ACCESS=$(jq -r '.data.access // empty' <"$BODY" 2>/dev/null || true)
 fi
 
@@ -158,13 +154,13 @@ fi
 AUTH=(-H "Authorization: Bearer ${ACCESS}")
 
 do_curl "me profile" "GET" "${BASE_URL}/api/me/profile" "${AUTH[@]}"
-[[ "$LAST_CODE" =~ ^2 ]] || fail_step "me profile"
+[[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "me profile"
 
 do_curl "me appointments upcoming" "GET" "${BASE_URL}/api/me/appointments?status=upcoming" "${AUTH[@]}"
-[[ "$LAST_CODE" =~ ^2 ]] || fail_step "me appointments upcoming"
+[[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "me appointments upcoming"
 
 do_curl "catalog doctors" "GET" "${BASE_URL}/api/catalog/doctors" "${AUTH[@]}"
-[[ "$LAST_CODE" =~ ^2 ]] || fail_step "catalog doctors"
+[[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "catalog doctors"
 DOCTOR_IDS=$(jq -r '.data[]? | select((.full_name // "") | test("test|expert|docexpert"; "i") | not) | .doctor_id // empty' <"$BODY" 2>/dev/null | awk 'NF' || true)
 if [[ -z "${DOCTOR_IDS}" ]]; then
   LAST_ERR_CLASS="$(smoke_parse_class)"
@@ -172,14 +168,14 @@ if [[ -z "${DOCTOR_IDS}" ]]; then
 fi
 
 do_curl "booking options" "GET" "${BASE_URL}/api/catalog/booking-options" "${AUTH[@]}"
-[[ "$LAST_CODE" =~ ^2 ]] || fail_step "booking options"
+[[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "booking options"
 SUBJ=$(jq -r '.data[0].pl_subj_id // empty' <"$BODY" 2>/dev/null || true)
 EXAM=$(jq -r '.data[0].pl_exam_id // empty' <"$BODY" 2>/dev/null || true)
 if [[ -n "$SUBJ" && "$SUBJ" != "null" && -n "$EXAM" && "$EXAM" != "null" ]]; then
   do_curl "catalog slots" "GET" \
     "${BASE_URL}/api/catalog/slots?pl_subj_id=${SUBJ}&pl_exam_id=${EXAM}&date_from=${DF}&date_to=${DT1}" \
     "${AUTH[@]}"
-  [[ "$LAST_CODE" =~ ^2 ]] || fail_step "catalog slots"
+  [[ "$LAST_CODE" =~ ^2 && -z "${LAST_ERR_CLASS:-}" ]] || fail_step "catalog slots"
 else
   echo "step skipped: booking options empty"
 fi
