@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -33,15 +34,18 @@ type VisitReferral struct {
 type servicePayFlags struct {
 	Cancel     bool
 	AutoCancel bool
-	PayCancel  bool // FM_BILLDET_PAY.CANCEL or IS_STORNO without a live payment
+	PayCancel  bool // FM_BILLDET_PAY.CANCEL / IS_STORNO with no live full pay
 	IsPayFull  bool
-	HasPayment bool
-	TotalPrice float64
-	PriceToPay float64
 	FreePay    bool
+	Total      sql.NullFloat64
+	ToPay      sql.NullFloat64
+	PaidAmount float64 // net TRAN_AMOUNT - UNDO_AMOUNT across live payment rows
 }
 
-// classifyServicePayment maps Medialog bill-line flags to a cabinet payment status.
+const payAmountEpsilon = 0.005
+
+// classifyServicePayment maps Medialog bill-line flags and amounts to a cabinet payment status.
+// NULL totals/dues are not treated as zero: they stay unknown unless another signal is definitive.
 func classifyServicePayment(f servicePayFlags) (status string, isPaid bool, label string) {
 	if f.Cancel || f.AutoCancel || f.PayCancel {
 		return "cancelled", false, "Отменена"
@@ -49,13 +53,21 @@ func classifyServicePayment(f servicePayFlags) (status string, isPaid bool, labe
 	if f.FreePay {
 		return "free", false, "Без оплаты"
 	}
-	if f.IsPayFull || f.HasPayment || (f.PriceToPay == 0 && f.TotalPrice > 0) {
+	if f.IsPayFull {
 		return "paid", true, "Оплачено"
 	}
-	if f.TotalPrice == 0 && f.PriceToPay == 0 {
+
+	paidByAmount := f.Total.Valid && f.Total.Float64 > 0 && f.PaidAmount+payAmountEpsilon >= f.Total.Float64
+	if paidByAmount {
+		return "paid", true, "Оплачено"
+	}
+	if f.ToPay.Valid && f.ToPay.Float64 == 0 && f.Total.Valid && f.Total.Float64 > 0 {
+		return "paid", true, "Оплачено"
+	}
+	if f.Total.Valid && f.Total.Float64 == 0 && f.ToPay.Valid && f.ToPay.Float64 == 0 {
 		return "free", false, "Без оплаты"
 	}
-	if f.PriceToPay > 0 {
+	if f.ToPay.Valid && f.ToPay.Float64 > 0 {
 		return "unpaid", false, "Не оплачено"
 	}
 	return "unknown", false, "Статус оплаты неизвестен"
@@ -96,10 +108,15 @@ func visitDayFromStartsAt(startsAt string) sql.NullTime {
 	return sql.NullTime{}
 }
 
+// logVisitExtra records a fixed-class extras failure without raw error text.
+var logVisitExtra = func(class string, patientID, planningID int64) {
+	slog.Error("visit extras unavailable", "class", class, "patient_id", patientID, "planning_id", planningID)
+}
+
 // loadVisitServices is replaced in unit tests so existing visit mocks stay closed.
 var loadVisitServices = loadVisitServicesDB
 
-func loadVisitServicesDB(ctx context.Context, db *sql.DB, patientID, planningID, motID int64, visitDay sql.NullTime) ([]VisitService, error) {
+func loadVisitServicesDB(ctx context.Context, db *sql.DB, patientID, planningID, motID int64, visitDay sql.NullTime, dayUnique bool) ([]VisitService, error) {
 	rows, err := db.QueryContext(ctx, `
 SELECT TOP 200
   d.FM_BILLDET_ID,
@@ -111,8 +128,8 @@ SELECT TOP 200
     ''
   ),
   ISNULL(d.CNT, 0),
-  ISNULL(d.TOTAL_PRICE, 0),
-  ISNULL(d.PRICE_TO_PAY, 0),
+  d.TOTAL_PRICE,
+  d.PRICE_TO_PAY,
   CAST(ISNULL(d.CANCEL, 0) AS int),
   CAST(ISNULL(d.AUTO_CANCELLED, 0) AS int),
   CAST(ISNULL(d.FREE_PAY, 0) AS int),
@@ -124,14 +141,13 @@ SELECT TOP 200
       AND ISNULL(bp.IS_STORNO, 0) = 0
   ), 0),
   ISNULL((
-    SELECT TOP 1 1
+    SELECT SUM(COALESCE(pay.TRAN_AMOUNT, 0) - COALESCE(pay.UNDO_AMOUNT, 0))
     FROM FM_BILLDET_PAY bp
     INNER JOIN FM_PAYMENTS pay ON pay.FM_BILLDET_PAY_ID = bp.FM_BILLDET_PAY_ID
     WHERE bp.FM_BILLDET_ID = d.FM_BILLDET_ID
       AND ISNULL(bp.CANCEL, 0) = 0
       AND ISNULL(bp.IS_STORNO, 0) = 0
       AND pay.FM_PAYMENTS_ID IS NOT NULL
-      AND COALESCE(pay.UNDO_AMOUNT, 0) = 0
   ), 0),
   ISNULL((
     SELECT MAX(CASE
@@ -149,7 +165,8 @@ WHERE b.PATIENTS_ID = @pid
     b.PLANNING_ID = @planning
     OR (@mot > 0 AND b.MOTCONSU_ID = @mot)
     OR (
-      @has_day = 1
+      @day_unique = 1
+      AND @has_day = 1
       AND (b.PLANNING_ID IS NULL OR b.PLANNING_ID = 0)
       AND (b.MOTCONSU_ID IS NULL OR b.MOTCONSU_ID = 0)
       AND b.BILL_DATE IS NOT NULL
@@ -160,6 +177,7 @@ ORDER BY d.FM_BILLDET_ID`,
 		sql.Named("pid", patientID),
 		sql.Named("planning", planningID),
 		sql.Named("mot", motID),
+		sql.Named("day_unique", boolToBit(dayUnique)),
 		sql.Named("has_day", boolToBit(visitDay.Valid)),
 		sql.Named("visit_day", nullDate(visitDay)),
 	)
@@ -171,14 +189,16 @@ ORDER BY d.FM_BILLDET_ID`,
 	out := make([]VisitService, 0)
 	for rows.Next() {
 		var (
-			detID, billID                                              int64
-			name                                                       string
-			qty, total, toPay                                          float64
-			cancel, autoCancel, freePay, payFull, hasPay, payCancelBit bitInt
+			detID, billID                                int64
+			name                                         string
+			qty                                          float64
+			total, toPay                                 sql.NullFloat64
+			cancel, autoCancel, freePay, payFull, payBad bitInt
+			paidAmount                                   float64
 		)
 		if err := rows.Scan(
 			&detID, &billID, &name, &qty, &total, &toPay,
-			&cancel, &autoCancel, &freePay, &payFull, &hasPay, &payCancelBit,
+			&cancel, &autoCancel, &freePay, &payFull, &paidAmount, &payBad,
 		); err != nil {
 			return nil, fmt.Errorf("visit services: %w", err)
 		}
@@ -186,27 +206,35 @@ ORDER BY d.FM_BILLDET_ID`,
 		if detID <= 0 || name == "" {
 			continue
 		}
+		if paidAmount < 0 {
+			paidAmount = 0
+		}
 		status, isPaid, label := classifyServicePayment(servicePayFlags{
 			Cancel:     cancel == 1,
 			AutoCancel: autoCancel == 1,
-			PayCancel:  payCancelBit == 1 && payFull == 0 && hasPay == 0,
+			PayCancel:  payBad == 1 && payFull == 0 && paidAmount <= payAmountEpsilon,
 			IsPayFull:  payFull == 1,
-			HasPayment: hasPay == 1,
-			TotalPrice: total,
-			PriceToPay: toPay,
 			FreePay:    freePay == 1,
+			Total:      total,
+			ToPay:      toPay,
+			PaidAmount: paidAmount,
 		})
-		out = append(out, VisitService{
+		item := VisitService{
 			BillDetID:     detID,
 			BillID:        billID,
 			Name:          name,
 			Quantity:      qty,
-			TotalPrice:    total,
-			PriceToPay:    toPay,
 			PaymentStatus: status,
 			IsPaid:        isPaid,
 			PaymentLabel:  label,
-		})
+		}
+		if total.Valid {
+			item.TotalPrice = total.Float64
+		}
+		if toPay.Valid {
+			item.PriceToPay = toPay.Float64
+		}
+		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("visit services: %w", err)
@@ -217,14 +245,13 @@ ORDER BY d.FM_BILLDET_ID`,
 // loadVisitReferrals is replaced in unit tests so existing visit mocks stay closed.
 var loadVisitReferrals = loadVisitReferralsDB
 
-func loadVisitReferralsDB(ctx context.Context, db *sql.DB, patientID, planningID, motID int64, visitDay sql.NullTime) ([]VisitReferral, error) {
+func loadVisitReferralsDB(ctx context.Context, db *sql.DB, patientID, planningID, motID int64, visitDay sql.NullTime, dayUnique bool) ([]VisitReferral, error) {
 	rows, err := db.QueryContext(ctx, `
 SELECT TOP 100
   p.PATDIREC_ID,
   COALESCE(
     NULLIF(LTRIM(RTRIM(CAST(p.DESCRIPTION AS nvarchar(500)))), ''),
     NULLIF(LTRIM(RTRIM(CAST(p.LAB_DESCRIPTION AS nvarchar(500)))), ''),
-    NULLIF(LTRIM(RTRIM(CAST(p.COMMENTAIRE AS nvarchar(500)))), ''),
     ''
   ),
   CAST(ISNULL(p.CANCELLED, 0) AS int),
@@ -238,8 +265,10 @@ WHERE p.PATIENTS_ID = @pid
     OR p.PLANNING_CR_ID = @planning
     OR (@mot > 0 AND p.MOTCONSU_ID = @mot)
     OR (
-      @has_day = 1
+      @day_unique = 1
+      AND @has_day = 1
       AND (p.PLANNING_ID IS NULL OR p.PLANNING_ID = 0)
+      AND (p.PLANNING_CR_ID IS NULL OR p.PLANNING_CR_ID = 0)
       AND (p.MOTCONSU_ID IS NULL OR p.MOTCONSU_ID = 0)
       AND COALESCE(p.CREATE_DATE_TIME, p.KRN_CREATE_DATE) IS NOT NULL
       AND CAST(COALESCE(p.CREATE_DATE_TIME, p.KRN_CREATE_DATE) AS date) = @visit_day
@@ -249,6 +278,7 @@ ORDER BY p.PATDIREC_ID DESC`,
 		sql.Named("pid", patientID),
 		sql.Named("planning", planningID),
 		sql.Named("mot", motID),
+		sql.Named("day_unique", boolToBit(dayUnique)),
 		sql.Named("has_day", boolToBit(visitDay.Valid)),
 		sql.Named("visit_day", nullDate(visitDay)),
 	)
@@ -292,6 +322,30 @@ ORDER BY p.PATDIREC_ID DESC`,
 	return out, nil
 }
 
+// planningDayUnique is replaced in unit tests so existing visit mocks stay closed.
+var planningDayUnique = planningVisitDayUniqueDB
+
+func planningVisitDayUniqueDB(ctx context.Context, db *sql.DB, patientID, planningID int64, visitDay sql.NullTime) (bool, error) {
+	if !visitDay.Valid || patientID <= 0 || planningID <= 0 {
+		return false, nil
+	}
+	var n int
+	err := db.QueryRowContext(ctx, `
+SELECT COUNT_BIG(*)
+FROM PLANNING p
+WHERE p.PATIENTS_ID = @pid
+  AND ISNULL(p.STATUS, 0) = 0
+  AND `+visitAnchorExpr+` IS NOT NULL
+  AND CAST(`+visitAnchorExpr+` AS date) = @visit_day`,
+		sql.Named("pid", patientID),
+		sql.Named("visit_day", nullDate(visitDay)),
+	).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("visit day unique: %w", err)
+	}
+	return n == 1, nil
+}
+
 func boolToBit(v bool) int {
 	if v {
 		return 1
@@ -304,4 +358,8 @@ func nullDate(v sql.NullTime) any {
 		return nil
 	}
 	return v.Time.Format("2006-01-02")
+}
+
+func nf(v float64) sql.NullFloat64 {
+	return sql.NullFloat64{Float64: v, Valid: true}
 }

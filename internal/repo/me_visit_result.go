@@ -115,16 +115,29 @@ WHERE p.PLANNING_ID = @id
 	visitDay := visitDayFromStartsAt(out.StartsAt)
 	motID := int64(0)
 	withExtras := func() (VisitResult, error) {
-		services, serr := loadVisitServices(ctx, r.db, patientID, planningID, motID, visitDay)
+		out.Services = []VisitService{}
+		out.Referrals = []VisitReferral{}
+		dayUnique := false
+		if visitDay.Valid {
+			unique, uerr := planningDayUnique(ctx, r.db, patientID, planningID, visitDay)
+			if uerr != nil {
+				logVisitExtra("visit_day_unique", patientID, planningID)
+			} else {
+				dayUnique = unique
+			}
+		}
+		services, serr := loadVisitServices(ctx, r.db, patientID, planningID, motID, visitDay, dayUnique)
 		if serr != nil {
-			return VisitResult{}, serr
+			logVisitExtra("visit_services", patientID, planningID)
+		} else if services != nil {
+			out.Services = services
 		}
-		referrals, rerr := loadVisitReferrals(ctx, r.db, patientID, planningID, motID, visitDay)
+		referrals, rerr := loadVisitReferrals(ctx, r.db, patientID, planningID, motID, visitDay, dayUnique)
 		if rerr != nil {
-			return VisitResult{}, rerr
+			logVisitExtra("visit_referrals", patientID, planningID)
+		} else if referrals != nil {
+			out.Referrals = referrals
 		}
-		out.Services = services
-		out.Referrals = referrals
 		return out, nil
 	}
 
@@ -232,6 +245,8 @@ WHERE m.PATIENTS_ID = @pid
 	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
 	extra, err := loadChartExtra(ctx, r.db, patientID, motID)
 	if errors.Is(err, errChartUnavailable) {
+		// Chart is not patient-visible: do not bind extras by MOTCONSU_ID.
+		motID = 0
 		return withExtras()
 	}
 	if err != nil {

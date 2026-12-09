@@ -3,7 +3,11 @@ package repo
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
@@ -15,15 +19,20 @@ func TestClassifyServicePayment(t *testing.T) {
 		status string
 		paid   bool
 	}{
-		{"cancelled_det", servicePayFlags{Cancel: true, TotalPrice: 100, PriceToPay: 100}, "cancelled", false},
+		{"cancelled_det", servicePayFlags{Cancel: true, Total: nf(100), ToPay: nf(100)}, "cancelled", false},
 		{"auto_cancelled", servicePayFlags{AutoCancel: true}, "cancelled", false},
-		{"pay_cancel", servicePayFlags{PayCancel: true, PriceToPay: 50}, "cancelled", false},
-		{"is_pay_full", servicePayFlags{IsPayFull: true, TotalPrice: 100, PriceToPay: 0}, "paid", true},
-		{"fm_payments", servicePayFlags{HasPayment: true, TotalPrice: 100, PriceToPay: 100}, "paid", true},
-		{"zero_due_with_total", servicePayFlags{TotalPrice: 1500, PriceToPay: 0}, "paid", true},
-		{"free_zero", servicePayFlags{TotalPrice: 0, PriceToPay: 0}, "free", false},
-		{"free_flag", servicePayFlags{FreePay: true, TotalPrice: 10, PriceToPay: 10}, "free", false},
-		{"unpaid", servicePayFlags{TotalPrice: 2000, PriceToPay: 2000}, "unpaid", false},
+		{"pay_cancel", servicePayFlags{PayCancel: true, ToPay: nf(50)}, "cancelled", false},
+		{"is_pay_full", servicePayFlags{IsPayFull: true, Total: nf(100), ToPay: nf(0)}, "paid", true},
+		{"paid_by_amount", servicePayFlags{Total: nf(100), ToPay: nf(100), PaidAmount: 100}, "paid", true},
+		{"partial_pay", servicePayFlags{Total: nf(100), ToPay: nf(40), PaidAmount: 60}, "unpaid", false},
+		{"any_payment_not_enough", servicePayFlags{Total: nf(100), ToPay: nf(100), PaidAmount: 10}, "unpaid", false},
+		{"zero_due_with_total", servicePayFlags{Total: nf(1500), ToPay: nf(0)}, "paid", true},
+		{"free_zero", servicePayFlags{Total: nf(0), ToPay: nf(0)}, "free", false},
+		{"free_flag", servicePayFlags{FreePay: true, Total: nf(10), ToPay: nf(10)}, "free", false},
+		{"unpaid", servicePayFlags{Total: nf(2000), ToPay: nf(2000)}, "unpaid", false},
+		{"null_amounts", servicePayFlags{}, "unknown", false},
+		{"null_total_zero_due", servicePayFlags{ToPay: nf(0)}, "unknown", false},
+		{"null_total_with_due", servicePayFlags{ToPay: nf(50), PaidAmount: 10}, "unpaid", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,20 +63,22 @@ func TestLoadVisitServicesDB_PaymentVariants(t *testing.T) {
 	}
 	defer db.Close()
 	cols := []string{
-		"DET", "BILL", "NAME", "CNT", "TOTAL", "TOPAY", "CANCEL", "AUTO", "FREE", "PAYFULL", "HASPAY", "PAYBAD",
+		"DET", "BILL", "NAME", "CNT", "TOTAL", "TOPAY", "CANCEL", "AUTO", "FREE", "PAYFULL", "PAIDAMT", "PAYBAD",
 	}
-	mock.ExpectQuery(`(?s)FROM FM_BILLDET d[\s\S]*FM_BILL b`).WillReturnRows(sqlmock.NewRows(cols).
-		AddRow(int64(1), int64(10), "Криодеструкция бородавки", 1.0, 2500.0, 0.0, int64(0), int64(0), int64(0), int64(1), int64(0), int64(0)).
-		AddRow(int64(2), int64(10), "Консультация", 1.0, 1500.0, 1500.0, int64(0), int64(0), int64(0), int64(0), int64(0), int64(0)).
-		AddRow(int64(3), int64(11), "Перевязка", 1.0, 0.0, 0.0, int64(0), int64(0), int64(0), int64(0), int64(0), int64(0)).
-		AddRow(int64(4), int64(12), "Отменённая услуга", 1.0, 500.0, 500.0, int64(1), int64(0), int64(0), int64(0), int64(0), int64(0)).
-		AddRow(int64(5), int64(13), "Оплата через FM_PAYMENTS", 1.0, 800.0, 800.0, int64(0), int64(0), int64(0), int64(0), int64(1), int64(0)))
+	mock.ExpectQuery(`(?s)FROM FM_BILLDET d[\s\S]*FM_BILL b[\s\S]*@day_unique`).WillReturnRows(sqlmock.NewRows(cols).
+		AddRow(int64(1), int64(10), "Криодеструкция бородавки", 1.0, 2500.0, 0.0, int64(0), int64(0), int64(0), int64(1), 0.0, int64(0)).
+		AddRow(int64(2), int64(10), "Консультация", 1.0, 1500.0, 1500.0, int64(0), int64(0), int64(0), int64(0), 0.0, int64(0)).
+		AddRow(int64(3), int64(11), "Перевязка", 1.0, 0.0, 0.0, int64(0), int64(0), int64(0), int64(0), 0.0, int64(0)).
+		AddRow(int64(4), int64(12), "Отменённая услуга", 1.0, 500.0, 500.0, int64(1), int64(0), int64(0), int64(0), 0.0, int64(0)).
+		AddRow(int64(5), int64(13), "Оплата через FM_PAYMENTS", 1.0, 800.0, 800.0, int64(0), int64(0), int64(0), int64(0), 800.0, int64(0)).
+		AddRow(int64(6), int64(14), "Частичная оплата", 1.0, 1000.0, 400.0, int64(0), int64(0), int64(0), int64(0), 600.0, int64(0)).
+		AddRow(int64(7), int64(15), "Суммы неизвестны", 1.0, nil, nil, int64(0), int64(0), int64(0), int64(0), 0.0, int64(0)))
 
-	got, err := loadVisitServicesDB(context.Background(), db, 7, 55, 0, sql.NullTime{})
+	got, err := loadVisitServicesDB(context.Background(), db, 7, 55, 0, sql.NullTime{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 5 {
+	if len(got) != 7 {
 		t.Fatalf("n=%d", len(got))
 	}
 	if got[0].PaymentStatus != "paid" || !got[0].IsPaid || got[0].Name != "Криодеструкция бородавки" {
@@ -85,6 +96,12 @@ func TestLoadVisitServicesDB_PaymentVariants(t *testing.T) {
 	if got[4].PaymentStatus != "paid" || !got[4].IsPaid {
 		t.Fatalf("%+v", got[4])
 	}
+	if got[5].PaymentStatus != "unpaid" || got[5].IsPaid {
+		t.Fatalf("partial %+v", got[5])
+	}
+	if got[6].PaymentStatus != "unknown" {
+		t.Fatalf("null sums %+v", got[6])
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,14 +113,14 @@ func TestLoadVisitReferralsDB_BoundAndDateFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM PATDIREC p[\s\S]*PLANNING_CR_ID`).WillReturnRows(sqlmock.NewRows([]string{
+	mock.ExpectQuery(`(?s)FROM PATDIREC p[\s\S]*PLANNING_CR_ID[\s\S]*@day_unique`).WillReturnRows(sqlmock.NewRows([]string{
 		"ID", "TEXT", "CANCEL", "STATE", "CREATED", "READY",
 	}).
 		AddRow(int64(100), "ОАК", int64(0), 2, "2026-07-08 10:00:00", "2026-07-09 12:00:00").
 		AddRow(int64(101), "Биохимия", int64(0), 0, "2026-06-23 09:00:00", nil).
 		AddRow(int64(102), "", int64(0), 0, "2026-06-23 09:00:00", nil))
 
-	got, err := loadVisitReferralsDB(context.Background(), db, 7, 55, 900, sql.NullTime{})
+	got, err := loadVisitReferralsDB(context.Background(), db, 7, 55, 900, sql.NullTime{}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,19 +138,44 @@ func TestLoadVisitReferralsDB_BoundAndDateFallback(t *testing.T) {
 	}
 }
 
+func TestReferralLoaderSource_OmitsCommentaire(t *testing.T) {
+	src, err := os.ReadFile("me_visit_billing.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	start := strings.Index(text, "func loadVisitReferralsDB")
+	if start < 0 {
+		t.Fatal("loader missing")
+	}
+	chunk := text[start:]
+	if end := strings.Index(chunk, "\nfunc "); end > 0 {
+		chunk = chunk[:end]
+	}
+	if strings.Contains(chunk, "COMMENTAIRE") {
+		t.Fatal("COMMENTAIRE must stay out of patient referral text")
+	}
+	if !strings.Contains(chunk, "PLANNING_CR_ID IS NULL") {
+		t.Fatal("date fallback must require empty PLANNING_CR_ID")
+	}
+}
+
 func TestVisitResult_AttachesServicesAndReferrals(t *testing.T) {
-	prevS, prevR := loadVisitServices, loadVisitReferrals
+	prevS, prevR, prevD := loadVisitServices, loadVisitReferrals, planningDayUnique
 	t.Cleanup(func() {
-		loadVisitServices, loadVisitReferrals = prevS, prevR
+		loadVisitServices, loadVisitReferrals, planningDayUnique = prevS, prevR, prevD
 	})
-	loadVisitServices = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime) ([]VisitService, error) {
+	loadVisitServices = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime, bool) ([]VisitService, error) {
 		return []VisitService{{
 			BillDetID: 1, BillID: 2, Name: "Услуга", Quantity: 1,
 			PaymentStatus: "paid", IsPaid: true, PaymentLabel: "Оплачено",
 		}}, nil
 	}
-	loadVisitReferrals = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime) ([]VisitReferral, error) {
+	loadVisitReferrals = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime, bool) ([]VisitReferral, error) {
 		return []VisitReferral{{PatdirecID: 9, Text: "ОАК", StatusLabel: "Создано"}}, nil
+	}
+	planningDayUnique = func(context.Context, *sql.DB, int64, int64, sql.NullTime) (bool, error) {
+		return true, nil
 	}
 
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
@@ -163,5 +205,116 @@ func TestVisitResult_AttachesServicesAndReferrals(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVisitResult_ExtrasFailureKeepsProtocol(t *testing.T) {
+	prevS, prevR, prevD, prevLog := loadVisitServices, loadVisitReferrals, planningDayUnique, logVisitExtra
+	t.Cleanup(func() {
+		loadVisitServices, loadVisitReferrals, planningDayUnique, logVisitExtra = prevS, prevR, prevD, prevLog
+	})
+	var classes []string
+	logVisitExtra = func(class string, patientID, planningID int64) {
+		classes = append(classes, class)
+	}
+	loadVisitServices = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime, bool) ([]VisitService, error) {
+		return nil, errors.New("services boom")
+	}
+	loadVisitReferrals = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime, bool) ([]VisitReferral, error) {
+		return nil, errors.New("referrals boom")
+	}
+	planningDayUnique = func(context.Context, *sql.DB, int64, int64, sql.NullTime) (bool, error) {
+		return false, nil
+	}
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
+		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", "X", int64(1),
+	))
+	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
+		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
+	}).AddRow(int64(900), "A", "C", int64(1), int64(0), "жалоба", "", "осмотр", ""))
+	mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`(?s)FROM DATA24`).WillReturnError(sql.ErrNoRows)
+	r := &MeRepo{db: db}
+	got, err := r.VisitResultByPlanningID(context.Background(), 7, 55)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.HasProtocol || got.SummaryText == "" {
+		t.Fatalf("protocol must survive extras failure: %+v", got)
+	}
+	if got.Services == nil || got.Referrals == nil || len(got.Services) != 0 || len(got.Referrals) != 0 {
+		t.Fatalf("extras must be empty slices: %+v %+v", got.Services, got.Referrals)
+	}
+	if len(classes) != 2 || classes[0] != "visit_services" || classes[1] != "visit_referrals" {
+		t.Fatalf("classes=%v", classes)
+	}
+}
+
+func TestVisitResult_UnpublishedChartDoesNotBindMotIDToExtras(t *testing.T) {
+	prevS, prevR, prevD := loadVisitServices, loadVisitReferrals, planningDayUnique
+	t.Cleanup(func() {
+		loadVisitServices, loadVisitReferrals, planningDayUnique = prevS, prevR, prevD
+	})
+	var gotMot int64 = -1
+	loadVisitServices = func(_ context.Context, _ *sql.DB, _, _, motID int64, _ sql.NullTime, _ bool) ([]VisitService, error) {
+		gotMot = motID
+		return []VisitService{}, nil
+	}
+	loadVisitReferrals = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime, bool) ([]VisitReferral, error) {
+		return []VisitReferral{}, nil
+	}
+	planningDayUnique = func(context.Context, *sql.DB, int64, int64, sql.NullTime) (bool, error) {
+		return false, nil
+	}
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
+		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", "X", int64(1),
+	))
+	// Published=0, AutoPublic=0 → chart not visible to patient.
+	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
+		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
+	}).AddRow(int64(900), "A", "C", int64(0), int64(0), "t", "", "", ""))
+	r := &MeRepo{db: db}
+	got, err := r.VisitResultByPlanningID(context.Background(), 7, 55)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HasProtocol {
+		t.Fatal("unpublished chart must not become a protocol")
+	}
+	if gotMot != 0 {
+		t.Fatalf("motID for extras=%d", gotMot)
+	}
+}
+
+func TestPlanningVisitDayUniqueDB(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	day := sql.NullTime{Valid: true, Time: time.Date(2026, 9, 2, 0, 0, 0, 0, time.Local)}
+	mock.ExpectQuery(`(?s)COUNT_BIG\(\*\)[\s\S]*FROM PLANNING p`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
+	ok, err := planningVisitDayUniqueDB(context.Background(), db, 7, 55, day)
+	if err != nil || !ok {
+		t.Fatalf("unique=%v err=%v", ok, err)
+	}
+	mock.ExpectQuery(`(?s)COUNT_BIG\(\*\)[\s\S]*FROM PLANNING p`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(2))
+	ok, err = planningVisitDayUniqueDB(context.Background(), db, 7, 55, day)
+	if err != nil || ok {
+		t.Fatalf("unique=%v err=%v", ok, err)
 	}
 }
