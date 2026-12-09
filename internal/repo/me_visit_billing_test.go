@@ -34,6 +34,8 @@ func TestClassifyServicePayment(t *testing.T) {
 		{"null_amounts", servicePayFlags{}, "unknown", false},
 		{"null_total_zero_due", servicePayFlags{ToPay: nf(0)}, "unknown", false},
 		{"null_total_with_due", servicePayFlags{ToPay: nf(50), PaidAmount: 10}, "unknown", false},
+		{"null_total_due_with_is_pay_full", servicePayFlags{IsPayFull: true, ToPay: nf(50)}, "unknown", false},
+		{"null_total_due_with_free_pay", servicePayFlags{FreePay: true, ToPay: nf(50)}, "unknown", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

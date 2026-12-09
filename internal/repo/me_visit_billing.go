@@ -50,6 +50,10 @@ func classifyServicePayment(f servicePayFlags) (status string, isPaid bool, labe
 	if f.Cancel || f.AutoCancel || f.PayCancel {
 		return "cancelled", false, "Отменена"
 	}
+	// Missing TOTAL_PRICE with a positive due cannot be free/paid even if FREE_PAY / IS_PAY_FULL are set.
+	if !f.Total.Valid && f.ToPay.Valid && f.ToPay.Float64 > 0 {
+		return "unknown", false, "Статус оплаты неизвестен"
+	}
 	if f.FreePay {
 		return "free", false, "Без оплаты"
 	}
@@ -75,9 +79,6 @@ func classifyServicePayment(f servicePayFlags) (status string, isPaid bool, labe
 		return "free", false, "Без оплаты"
 	}
 	if f.ToPay.Valid && f.ToPay.Float64 > 0 {
-		if !f.Total.Valid {
-			return "unknown", false, "Статус оплаты неизвестен"
-		}
 		return "unpaid", false, "Не оплачено"
 	}
 	return "unknown", false, "Статус оплаты неизвестен"
