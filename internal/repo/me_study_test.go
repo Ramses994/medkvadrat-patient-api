@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -305,8 +306,30 @@ func TestStudyPDF_FileModeRejectsDirectory(t *testing.T) {
 	)
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
-	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
+	if !errors.Is(err, ErrStudyNotFound) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestMapStudyOpenError_NotFoundVsUnavailable(t *testing.T) {
+	if !errors.Is(mapStudyOpenError(os.ErrNotExist), ErrStudyNotFound) {
+		t.Fatal("missing file is 404")
+	}
+	if !errors.Is(mapStudyOpenError(fs.ErrNotExist), ErrStudyNotFound) {
+		t.Fatal("fs missing is 404")
+	}
+	escape := &os.PathError{Op: "openat", Path: "x", Err: errors.New("path escapes from parent")}
+	if !errors.Is(mapStudyOpenError(escape), ErrStudyNotFound) {
+		t.Fatal("path escape is policy 404")
+	}
+	if !errors.Is(mapStudyOpenError(os.ErrPermission), ErrStudyUnavailable) {
+		t.Fatal("permission is 503")
+	}
+	if !errors.Is(mapStudyOpenError(fs.ErrPermission), ErrStudyUnavailable) {
+		t.Fatal("fs permission is 503")
+	}
+	if !errors.Is(mapStudyOpenError(errors.New("i/o timeout")), ErrStudyUnavailable) {
+		t.Fatal("storage/io is 503")
 	}
 }
 

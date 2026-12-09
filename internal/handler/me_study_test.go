@@ -119,3 +119,35 @@ func TestStudyFile_UnavailableWithoutDisk(t *testing.T) {
 		t.Fatalf("log %s", logText)
 	}
 }
+
+func TestStudyFile_NotFoundVsUnavailable(t *testing.T) {
+	t.Run("not_found", func(t *testing.T) {
+		h := MeHandler{Svc: fakeMeSvc{}}
+		r := httptest.NewRequest(http.MethodGet, "/api/me/studies/9/file", nil)
+		r.SetPathValue("study_id", "9")
+		r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+		w := httptest.NewRecorder()
+		h.StudyFile(w, r)
+		if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "STUDY_UNAVAILABLE") {
+			t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+		}
+	})
+	t.Run("unavailable", func(t *testing.T) {
+		var buf bytes.Buffer
+		h := MeHandler{Svc: studyUnavailableSvc{}, Logger: slog.New(slog.NewTextHandler(&buf, nil))}
+		r := httptest.NewRequest(http.MethodGet, "/api/me/studies/7/file", nil)
+		r.SetPathValue("study_id", "7")
+		r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+		w := httptest.NewRecorder()
+		h.StudyFile(w, r)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "STUDY_UNAVAILABLE") {
+			t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(buf.String(), "study_read") {
+			t.Fatalf("log %s", buf.String())
+		}
+		if strings.Contains(buf.String(), "%v") || strings.Contains(w.Body.String(), "permission") {
+			t.Fatal("raw error leaked")
+		}
+	})
+}

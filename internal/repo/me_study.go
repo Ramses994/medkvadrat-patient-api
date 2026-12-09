@@ -260,13 +260,9 @@ func readStudyPDFUnderRoot(root, rel string) ([]byte, error) {
 	}
 	defer dir.Close()
 
-	f, err := dir.Open(rel)
+	f, err := openStudyInRoot(dir, rel)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return nil, ErrStudyNotFound
-		}
-		// Path escapes, symlink outside root, or unsupported link → closed miss.
-		return nil, ErrStudyNotFound
+		return nil, mapStudyOpenError(err)
 	}
 	defer f.Close()
 
@@ -288,6 +284,32 @@ func readStudyPDFUnderRoot(root, rel string) ([]byte, error) {
 		return nil, ErrStudyNotFound
 	}
 	return blob, nil
+}
+
+// mapStudyOpenError keeps 404 for missing/policy misses and 503 for access/storage failures.
+// Paths and raw errors are never returned to callers.
+func mapStudyOpenError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, os.ErrNotExist):
+		return ErrStudyNotFound
+	case isPathEscapes(err):
+		return ErrStudyNotFound
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, os.ErrPermission):
+		return ErrStudyUnavailable
+	default:
+		return ErrStudyUnavailable
+	}
+}
+
+// isPathEscapes detects os.Root escape failures. ErrPathEscapes is not exported from package os.
+func isPathEscapes(err error) bool {
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err.Error() == "path escapes from parent"
+	}
+	return false
 }
 
 func (r *MeRepo) diskRoot(diskID int64) (string, bool) {
