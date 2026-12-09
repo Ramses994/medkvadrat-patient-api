@@ -74,8 +74,11 @@ func TestBuildStudySQL_MissingExternalFileKeepsPublished(t *testing.T) {
 	if !ok || !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
 		t.Fatal("PUBLISHED must stay in the query when the catalog lists it")
 	}
-	if strings.Contains(plan.list, "ExternalFile") {
-		t.Fatal("ExternalFile must not be queried when the catalog does not list it")
+	if strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.meta, "ExternalFile") {
+		t.Fatal("ExternalFile must not be queried in list or meta when the catalog does not list it")
+	}
+	if !strings.Contains(plan.meta, "CAST(0 AS int)") {
+		t.Fatal("meta must still return a zero ExternalFile stand-in when the column is absent")
 	}
 }
 
@@ -179,6 +182,126 @@ func TestStudyPDF_FileModeRejectsPathEscape(t *testing.T) {
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
 		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
 			AddRow("../secret.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyRelPath_KeepsSubdirRejectsEscape(t *testing.T) {
+	got, ok := studyRelPath(`folder/report.pdf`)
+	if !ok || got != filepath.Join("folder", "report.pdf") {
+		t.Fatalf("subdir path got=%q ok=%v", got, ok)
+	}
+	if _, ok := studyRelPath(`../secret.pdf`); ok {
+		t.Fatal("parent escape must fail")
+	}
+	if _, ok := studyRelPath(`/etc/passwd.pdf`); ok {
+		t.Fatal("absolute path must fail")
+	}
+	if _, ok := studyRelPath(`C:\windows\secret.pdf`); ok {
+		t.Fatal("volume path must fail")
+	}
+	if _, ok := studyRelPath(``); ok {
+		t.Fatal("empty name must fail")
+	}
+}
+
+func TestStudyPDF_FileModeUsesExactRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "folder")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Same base name in root must not be preferred over the MIS relative path.
+	if err := os.WriteFile(filepath.Join(dir, "report.pdf"), []byte("%PDF-1.4\nwrong"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "report.pdf"), []byte("%PDF-1.4\nok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow(`folder/report.pdf`, int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	got, err := r.StudyPDF(context.Background(), 7, 4)
+	if err != nil || string(got) != "%PDF-1.4\nok" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsSymlinkEscape(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "secret.pdf")
+	if err := os.WriteFile(target, []byte("%PDF-1.4\nleak"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pdf")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlink not supported")
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("link.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsOversized(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.pdf")
+	// Header plus just over the cap.
+	body := append([]byte("%PDF-1.4\n"), make([]byte, studyPDFMaxBytes)...)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("big.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "nested.pdf"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("nested.pdf", int64(12), int64(0), int64(1)),
 	)
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	_, err = r.StudyPDF(context.Background(), 7, 4)

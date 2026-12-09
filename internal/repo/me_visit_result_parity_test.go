@@ -77,6 +77,24 @@ func TestResolveDiagnosisText(t *testing.T) {
 	}
 }
 
+func TestChooseDiagnosisSource_NumericDoesNotDisplaceStroka(t *testing.T) {
+	if got := chooseDiagnosisSource("99901", "Гипертензия"); got != "Гипертензия" {
+		t.Fatalf("visible STROKA must win over numeric DIAGNOZ: %q", got)
+	}
+	if got := chooseDiagnosisSource("Гипертензия", "другой"); got != "Гипертензия" {
+		t.Fatalf("non-numeric DIAGNOZ wins: %q", got)
+	}
+	if got := chooseDiagnosisSource("99901", ""); got != "99901" {
+		t.Fatalf("numeric DIAGNOZ alone stays for CIM10: %q", got)
+	}
+	if got := chooseDiagnosisSource("", "текст"); got != "текст" {
+		t.Fatalf("STROKA alone: %q", got)
+	}
+	if got := resolveDiagnosisText(chooseDiagnosisSource("99901", "Гипертензия"), "CIM", "I10"); got != "Гипертензия" {
+		t.Fatalf("CIM10 must not replace visible STROKA: %q", got)
+	}
+}
+
 func TestVisitResult_NumericDiagnosisUsesCIM10(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
@@ -101,6 +119,36 @@ func TestVisitResult_NumericDiagnosisUsesCIM10(t *testing.T) {
 	}
 	if !strings.Contains(got.SummaryText, "Расшифровка МКБ") || strings.Contains(got.SummaryText, "99901") {
 		t.Fatalf("expected CIM10 description, got %q", got.SummaryText)
+	}
+}
+
+func TestVisitResult_NumericDiagnozKeepsVisibleStroka(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+	))
+	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
+		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
+	}).AddRow(int64(900), "A", "C", int64(1), int64(0), "", "", "", ""))
+	mock.ExpectQuery(`(?s)FROM DATA22`).WillReturnRows(sqlmock.NewRows([]string{
+		"DIAGNOZ", "STROKA", "BASIS", "ITOG", "KOMMENTARIJ", "CIM_DESC", "CIM_CODE",
+	}).AddRow("99901", "Видимый текст строки", "", "", "", "CIM должен проиграть", "J06.9"))
+	mock.ExpectQuery(`(?s)FROM DATA24`).WillReturnError(sql.ErrNoRows)
+	r := &MeRepo{db: db}
+	got, err := r.VisitResultByPlanningID(context.Background(), 7, 55)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.SummaryText, "Видимый текст строки") {
+		t.Fatalf("expected STROKA text, got %q", got.SummaryText)
+	}
+	if strings.Contains(got.SummaryText, "99901") || strings.Contains(got.SummaryText, "CIM должен проиграть") {
+		t.Fatalf("numeric DIAGNOZ/CIM10 must not displace STROKA: %q", got.SummaryText)
 	}
 }
 

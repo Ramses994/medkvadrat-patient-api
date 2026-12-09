@@ -370,10 +370,7 @@ ORDER BY d.N_LINE, d.DATA22_ID`,
 		if err := rows.Scan(&diagnosis, &diagnosisLine, &basis, &outcome, &comment, &cimDesc, &cimCode); err != nil {
 			return nil, fmt.Errorf("visit data22: %w", err)
 		}
-		chosen := trimText(diagnosis)
-		if chosen == "" {
-			chosen = trimText(diagnosisLine)
-		}
+		chosen := chooseDiagnosisSource(trimText(diagnosis), trimText(diagnosisLine))
 		out = append(out, data22Line{
 			Diagnosis: resolveDiagnosisText(chosen, trimText(cimDesc), trimText(cimCode)),
 			Basis:     trimText(basis),
@@ -399,6 +396,21 @@ func looksNumericCode(s string) bool {
 		}
 	}
 	return true
+}
+
+// chooseDiagnosisSource picks visible EMR text from DIAGNOZ / DIAGNOZ_STROKA.
+// A numeric DIAGNOZ must not displace filled non-numeric DIAGNOZ_STROKA text.
+func chooseDiagnosisSource(diagnoz, stroka string) string {
+	if diagnoz != "" && !looksNumericCode(diagnoz) {
+		return diagnoz
+	}
+	if stroka != "" && !looksNumericCode(stroka) {
+		return stroka
+	}
+	if diagnoz != "" {
+		return diagnoz
+	}
+	return stroka
 }
 
 // resolveDiagnosisText keeps visible EMR text; a bare numeric code may use CIM10 DESCRIPTION/CODE.

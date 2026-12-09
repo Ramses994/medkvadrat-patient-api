@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -204,23 +206,73 @@ func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, stu
 	if !ok {
 		return nil, ErrStudyUnavailable
 	}
-	base := filepath.Base(strings.TrimSpace(name))
-	if base == "" || base == "." || base == string(filepath.Separator) {
+	rel, ok := studyRelPath(name)
+	if !ok {
 		return nil, ErrStudyNotFound
 	}
-	// Join under the allowlisted root only; never log the resulting path.
-	full := filepath.Join(root, base)
-	rel, err := filepath.Rel(root, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, ErrStudyNotFound
+	return readStudyPDFUnderRoot(root, rel)
+}
+
+// studyRelPath keeps the MIS relative path (including subdirs), rejecting absolute
+// paths, empty names, and any component that escapes the allowlisted root.
+// Paths are never logged by callers.
+func studyRelPath(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
 	}
-	info, err := os.Stat(full)
-	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > studyPDFMaxBytes {
-		return nil, ErrStudyUnavailable
+	cleaned := filepath.Clean(filepath.FromSlash(name))
+	if cleaned == "." || cleaned == ".." {
+		return "", false
 	}
-	blob, err := os.ReadFile(full)
+	if filepath.IsAbs(cleaned) {
+		return "", false
+	}
+	// Volume or rooted forms that filepath.IsAbs may miss on some platforms.
+	if vol := filepath.VolumeName(cleaned); vol != "" {
+		return "", false
+	}
+	if strings.HasPrefix(cleaned, string(filepath.Separator)) {
+		return "", false
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// readStudyPDFUnderRoot opens rel via os.Root (no Join/ReadFile of a host path),
+// requires a regular file, and caps the read at studyPDFMaxBytes+1.
+func readStudyPDFUnderRoot(root, rel string) ([]byte, error) {
+	dir, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, ErrStudyUnavailable
+	}
+	defer dir.Close()
+
+	f, err := dir.Open(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return nil, ErrStudyNotFound
+		}
+		// Path escapes, symlink outside root, or unsupported link → closed miss.
+		return nil, ErrStudyNotFound
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, ErrStudyUnavailable
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		return nil, ErrStudyNotFound
+	}
+	blob, err := io.ReadAll(io.LimitReader(f, int64(studyPDFMaxBytes)+1))
+	if err != nil {
+		return nil, ErrStudyUnavailable
+	}
+	if len(blob) == 0 || len(blob) > studyPDFMaxBytes {
+		return nil, ErrStudyNotFound
 	}
 	if !bytesLookLikePDF(blob) {
 		return nil, ErrStudyNotFound
@@ -367,7 +419,9 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 		list := studyListSQLFile
 		meta := studyMetaSQLFile
 		if !externalOK {
+			// Same policy for list and meta: do not reference a missing column.
 			list = strings.ReplaceAll(list, "AND ISNULL(ExternalFile, 0) = 0\n", "")
+			meta = strings.ReplaceAll(meta, "CAST(ISNULL(ExternalFile, 0) AS int)", "CAST(0 AS int)")
 		}
 		if !diskOK {
 			list = strings.ReplaceAll(list, ",\n  ISNULL(VIRTUAL_DISKS_ID, 0)", ",\n  CAST(0 AS int)")
