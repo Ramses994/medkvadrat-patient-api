@@ -32,6 +32,8 @@ type VisitResult struct {
 	ProtocolLabel string // human-readable EMR status; empty when unknown
 	SummaryText   string // joined non-empty sections; empty → UI placeholder
 	Sections      []VisitSection
+	Services      []VisitService
+	Referrals     []VisitReferral
 }
 
 // VisitSection is one non-empty block of a visit protocol (complaints, exam, orders, …).
@@ -110,6 +112,34 @@ WHERE p.PLANNING_ID = @id
 	out.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
 	out.ExamName = strings.TrimSpace(exam.String)
 	out.Arrived = arrived != 0
+	visitDay := visitDayFromStartsAt(out.StartsAt)
+	motID := int64(0)
+	withExtras := func() (VisitResult, error) {
+		out.Services = []VisitService{}
+		out.Referrals = []VisitReferral{}
+		dayUnique := false
+		if visitDay.Valid {
+			unique, uerr := planningDayUnique(ctx, r.db, patientID, planningID, visitDay)
+			if uerr != nil {
+				logVisitExtra("visit_day_unique", patientID, planningID)
+			} else {
+				dayUnique = unique
+			}
+		}
+		services, serr := loadVisitServices(ctx, r.db, patientID, planningID, motID, visitDay, dayUnique)
+		if serr != nil {
+			logVisitExtra("visit_services", patientID, planningID)
+		} else if services != nil {
+			out.Services = services
+		}
+		referrals, rerr := loadVisitReferrals(ctx, r.db, patientID, planningID, motID, visitDay, dayUnique)
+		if rerr != nil {
+			logVisitExtra("visit_referrals", patientID, planningID)
+		} else if referrals != nil {
+			out.Referrals = referrals
+		}
+		return out, nil
+	}
 
 	// TOP 2 detects an ambiguous visit: more than one live MOTCONSU row must not pick a protocol.
 	const motSelect = `
@@ -188,7 +218,7 @@ WHERE m.PATIENTS_ID = @pid
 			sql.Named("id", planningID),
 		)
 		if errors.Is(err, sql.ErrNoRows) {
-			return out, nil
+			return withExtras()
 		}
 		if err != nil {
 			return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
@@ -196,10 +226,10 @@ WHERE m.PATIENTS_ID = @pid
 		usedFallback = true
 	}
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
-		return out, nil
+		return withExtras()
 	}
 	if !chartPublished(hits[0].rec.String, hits[0].published == 1, hits[0].autoPublic == 1) {
-		return out, nil
+		return withExtras()
 	}
 	if usedFallback {
 		unique, err := r.unlinkedChartMatchesOnlyThisPlanning(ctx, patientID, planningID, hits[0].id.Int64)
@@ -207,15 +237,17 @@ WHERE m.PATIENTS_ID = @pid
 			return VisitResult{}, err
 		}
 		if !unique {
-			return out, nil
+			return withExtras()
 		}
 	}
-	motID := hits[0].id
+	motID = hits[0].id.Int64
 	recStatus, consStatus := hits[0].rec, hits[0].cons
 	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
-	extra, err := loadChartExtra(ctx, r.db, patientID, hits[0].id.Int64)
+	extra, err := loadChartExtra(ctx, r.db, patientID, motID)
 	if errors.Is(err, errChartUnavailable) {
-		return out, nil
+		// Chart is not patient-visible: do not bind extras by MOTCONSU_ID.
+		motID = 0
+		return withExtras()
 	}
 	if err != nil {
 		return VisitResult{}, err
@@ -223,11 +255,11 @@ WHERE m.PATIENTS_ID = @pid
 	out.HasProtocol = true
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
-	data22, err := r.loadData22(ctx, patientID, motID.Int64)
+	data22, err := r.loadData22(ctx, patientID, motID)
 	if err != nil {
 		return VisitResult{}, err
 	}
-	data24, err := r.loadData24(ctx, patientID, motID.Int64)
+	data24, err := r.loadData24(ctx, patientID, motID)
 	if err != nil {
 		return VisitResult{}, err
 	}
@@ -253,7 +285,7 @@ WHERE m.PATIENTS_ID = @pid
 		Procedures:       extra.Procedures,
 	})
 	out.SummaryText = joinSectionText(out.Sections)
-	return out, nil
+	return withExtras()
 }
 
 // visitMatchWindow is the half-open consultation window [start-30min, start+30min).
@@ -270,6 +302,14 @@ const visitAnchorExpr = `(CASE
     AND (p.HEURE / 100) < 24
     AND (p.HEURE % 100) < 60
   THEN DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), CAST(CAST(p.DATE_CONS AS date) AS datetime))
+  ELSE NULL
+END)`
+
+// visitCalendarDayExpr is the calendar day of a booking for day-uniqueness checks.
+// DATE_START wins; otherwise DATE_CONS counts even when HEURE is missing or invalid.
+const visitCalendarDayExpr = `(CASE
+  WHEN p.DATE_START IS NOT NULL THEN CAST(p.DATE_START AS date)
+  WHEN p.DATE_CONS IS NOT NULL THEN CAST(p.DATE_CONS AS date)
   ELSE NULL
 END)`
 
