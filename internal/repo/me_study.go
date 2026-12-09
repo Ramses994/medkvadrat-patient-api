@@ -221,14 +221,24 @@ func studyRelPath(name string) (string, bool) {
 	if name == "" {
 		return "", false
 	}
-	cleaned := filepath.Clean(filepath.FromSlash(name))
+	// Normalize separators so Windows-style paths fail closed on Linux CI too.
+	normalized := strings.ReplaceAll(name, `\`, `/`)
+	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "//") {
+		return "", false
+	}
+	if len(normalized) >= 2 && normalized[1] == ':' {
+		c := normalized[0]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			return "", false
+		}
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(normalized))
 	if cleaned == "." || cleaned == ".." {
 		return "", false
 	}
 	if filepath.IsAbs(cleaned) {
 		return "", false
 	}
-	// Volume or rooted forms that filepath.IsAbs may miss on some platforms.
 	if vol := filepath.VolumeName(cleaned); vol != "" {
 		return "", false
 	}
