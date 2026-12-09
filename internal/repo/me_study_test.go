@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,7 +15,32 @@ import (
 
 func init() {
 	loadStudySQL = func(context.Context, *sql.DB) (studySQL, error) {
-		return defaultStudySQL(), nil
+		return defaultStudySQLFile(), nil
+	}
+}
+
+func TestBuildStudySQL_FileNameSchema(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar",
+		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
+	})
+	if !ok || plan.mode != studyModeFile {
+		t.Fatalf("file schema plan=%+v ok=%v", plan, ok)
+	}
+	if !strings.Contains(plan.list, "FileName") || !strings.Contains(plan.list, "VIRTUAL_DISKS_ID") {
+		t.Fatal("list must use FileName and VIRTUAL_DISKS_ID")
+	}
+	// Avoid false positives from FileName containing "NAME".
+	for _, forbidden := range []string{" IMAGE", " IMAGE,", "NAME AS", "CAST(NAME", "EXT AS", "CAST(EXT", "SUBSTRING(IMAGE"} {
+		if strings.Contains(plan.list, forbidden) {
+			t.Fatalf("classic column %q must not appear for the file schema", forbidden)
+		}
+	}
+	if !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(plan.list, "ExternalFile") {
+		t.Fatal("publication and ExternalFile filters stay")
+	}
+	if !strings.Contains(plan.meta, "FileName") || plan.pdf != "" {
+		t.Fatal("file mode reads metadata, not a blob column")
 	}
 }
 
@@ -22,84 +49,37 @@ func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
 		"PUBLISHED": "bit", "EXTERNALFILE": "bit",
 	})
-	if !ok || plan.list != studyListSQL || plan.pdf != studyPDFSQL {
+	if !ok || plan.mode != studyModeBlob || plan.list != studyListSQLBlob || plan.pdf != studyPDFSQLBlob {
 		t.Fatal("classic IMAGES columns must keep the capped PDF query")
 	}
 }
 
 func TestBuildStudySQL_MissingPublishedStaysClosed(t *testing.T) {
 	plan, ok := buildStudySQL(map[string]string{
-		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
-		"EXTERNALFILE": "bit",
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar",
+		"EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
 	if !ok {
 		t.Fatal("a readable catalog without PUBLISHED is a closed plan, not a schema error")
 	}
-	if strings.Contains(plan.list, "PUBLISHED") || strings.Contains(plan.pdf, "PUBLISHED") ||
-		strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.pdf, "ExternalFile") ||
-		strings.Contains(plan.list, "IMAGE") || strings.Contains(plan.pdf, "IMAGE") {
-		t.Fatal("publication that cannot be checked must not query the table columns")
-	}
-	if !strings.Contains(plan.list, "1 = 0") || !strings.Contains(plan.pdf, "1 = 0") {
+	if strings.Contains(plan.list, "PUBLISHED") || !strings.Contains(plan.list, "1 = 0") {
 		t.Fatal("an unverified publication flag must match nothing")
 	}
 }
 
 func TestBuildStudySQL_MissingExternalFileKeepsPublished(t *testing.T) {
 	plan, ok := buildStudySQL(map[string]string{
-		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
-		"PUBLISHED": "bit",
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar",
+		"PUBLISHED": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
-	if !ok || !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(plan.pdf, "ISNULL(PUBLISHED, 0) = 1") {
+	if !ok || !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
 		t.Fatal("PUBLISHED must stay in the query when the catalog lists it")
 	}
-	if strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.pdf, "ExternalFile") {
-		t.Fatal("ExternalFile must not be queried when the catalog does not list it")
+	if strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.meta, "ExternalFile") {
+		t.Fatal("ExternalFile must not be queried in list or meta when the catalog does not list it")
 	}
-	if !strings.Contains(plan.pdf, "DATALENGTH(IMAGE)") || !strings.Contains(plan.pdf, "@max") {
-		t.Fatal("the blob cap stays when the binary column exists")
-	}
-}
-
-func TestBuildStudySQL_MissingName(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
-		"IMAGES_ID": "int", "PATIENTS_ID": "int", "EXT": "varchar", "IMAGE": "image", "PUBLISHED": "bit",
-	})
-	if !ok || strings.Contains(plan.list, "NAME") || !strings.Contains(plan.list, "= 'pdf'") {
-		t.Fatal("a missing NAME column must not be selected")
-	}
-}
-
-func TestBuildStudySQL_MissingImage(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
-		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "PUBLISHED": "bit",
-	})
-	if !ok || strings.Contains(plan.pdf, "DATALENGTH") || !strings.Contains(plan.pdf, "1 = 0") {
-		t.Fatal("without a binary column the PDF read must match nothing")
-	}
-	if !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
-		t.Fatal("the list still requires the publication flag")
-	}
-}
-
-func TestBuildStudySQL_NameWithoutExt(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
-		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "PICTURE": "varbinary", "PUBLISHED": "bit",
-	})
-	if !ok {
-		t.Fatal("expected a plan")
-	}
-	if strings.Contains(plan.list, "EXT") {
-		t.Fatal("missing EXT must not be selected")
-	}
-	if !strings.Contains(plan.list, "LIKE '%.pdf'") || !strings.Contains(plan.pdf, "DATALENGTH(PICTURE)") {
-		t.Fatalf("plan=%+v", plan)
-	}
-	if strings.Contains(plan.pdf, "PATH") || strings.Contains(plan.list, "ExternalFile") {
-		t.Fatal("a path column must not be read")
-	}
-	if !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
-		t.Fatal("PUBLISHED must stay in the query when the catalog lists it")
+	if !strings.Contains(plan.meta, "CAST(0 AS int)") {
+		t.Fatal("meta must still return a zero ExternalFile stand-in when the column is absent")
 	}
 }
 
@@ -114,7 +94,7 @@ func TestDiscoverStudySQL_CatalogErrorIsUnavailable(t *testing.T) {
 	if cache {
 		t.Fatal("a failed catalog read must be tried again")
 	}
-	if strings.Contains(plan.list, "PUBLISHED") || strings.Contains(plan.pdf, "ExternalFile") || !strings.Contains(plan.list, "1 = 0") {
+	if plan.mode != studyModeUnavailable || !strings.Contains(plan.list, "1 = 0") {
 		t.Fatal("an unverified catalog must not query publication columns")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -123,7 +103,7 @@ func TestDiscoverStudySQL_CatalogErrorIsUnavailable(t *testing.T) {
 }
 
 func TestBuildStudySQL_RejectsUnknownTable(t *testing.T) {
-	if _, ok := buildStudySQL(map[string]string{"NAME": "varchar"}); ok {
+	if _, ok := buildStudySQL(map[string]string{"FILENAME": "varchar"}); ok {
 		t.Fatal("IMAGES_ID and PATIENTS_ID are required")
 	}
 }
@@ -134,10 +114,10 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT"}).
-		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf").
-		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf").
-		AddRow(int64(6), "снимок.jpg", "jpg"))
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK"}).
+		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12)).
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12)).
+		AddRow(int64(6), "снимок.jpg", "jpg", int64(12)))
 	r := &MeRepo{db: db}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
@@ -154,7 +134,212 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	}
 }
 
-func TestStudyPDF_OwnerAndMagic(t *testing.T) {
+func TestStudyPDF_FileModeUnavailableWithoutAllowlist(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*Images_ID = @id`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("report.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyUnavailable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_FileModeReadsAllowlistedRoot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.pdf")
+	if err := os.WriteFile(path, []byte("%PDF-1.4\nok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*Images_ID = @id`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("report.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	got, err := r.StudyPDF(context.Background(), 7, 4)
+	if err != nil || string(got) != "%PDF-1.4\nok" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsPathEscape(t *testing.T) {
+	dir := t.TempDir()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("../secret.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyRelPath_KeepsSubdirRejectsEscape(t *testing.T) {
+	got, ok := studyRelPath(`folder/report.pdf`)
+	if !ok || got != filepath.Join("folder", "report.pdf") {
+		t.Fatalf("subdir path got=%q ok=%v", got, ok)
+	}
+	if _, ok := studyRelPath(`../secret.pdf`); ok {
+		t.Fatal("parent escape must fail")
+	}
+	if _, ok := studyRelPath(`/etc/passwd.pdf`); ok {
+		t.Fatal("absolute path must fail")
+	}
+	if _, ok := studyRelPath(`C:\windows\secret.pdf`); ok {
+		t.Fatal("volume path must fail")
+	}
+	if _, ok := studyRelPath(``); ok {
+		t.Fatal("empty name must fail")
+	}
+}
+
+func TestStudyPDF_FileModeUsesExactRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "folder")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Same base name in root must not be preferred over the MIS relative path.
+	if err := os.WriteFile(filepath.Join(dir, "report.pdf"), []byte("%PDF-1.4\nwrong"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "report.pdf"), []byte("%PDF-1.4\nok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow(`folder/report.pdf`, int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	got, err := r.StudyPDF(context.Background(), 7, 4)
+	if err != nil || string(got) != "%PDF-1.4\nok" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsSymlinkEscape(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "secret.pdf")
+	if err := os.WriteFile(target, []byte("%PDF-1.4\nleak"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pdf")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlink not supported")
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("link.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsOversized(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.pdf")
+	// Header plus just over the cap.
+	body := append([]byte("%PDF-1.4\n"), make([]byte, studyPDFMaxBytes)...)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("big.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestStudyPDF_FileModeRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "nested.pdf"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow("nested.pdf", int64(12), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
+	_, err = r.StudyPDF(context.Background(), 7, 4)
+	if !errors.Is(err, ErrStudyNotFound) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestMapStudyOpenError_NotFoundVsUnavailable(t *testing.T) {
+	if !errors.Is(mapStudyOpenError(os.ErrNotExist), ErrStudyNotFound) {
+		t.Fatal("missing file is 404")
+	}
+	if !errors.Is(mapStudyOpenError(fs.ErrNotExist), ErrStudyNotFound) {
+		t.Fatal("fs missing is 404")
+	}
+	escape := &os.PathError{Op: "openat", Path: "x", Err: errors.New("path escapes from parent")}
+	if !errors.Is(mapStudyOpenError(escape), ErrStudyNotFound) {
+		t.Fatal("path escape is policy 404")
+	}
+	if !errors.Is(mapStudyOpenError(os.ErrPermission), ErrStudyUnavailable) {
+		t.Fatal("permission is 503")
+	}
+	if !errors.Is(mapStudyOpenError(fs.ErrPermission), ErrStudyUnavailable) {
+		t.Fatal("fs permission is 503")
+	}
+	if !errors.Is(mapStudyOpenError(errors.New("i/o timeout")), ErrStudyUnavailable) {
+		t.Fatal("storage/io is 503")
+	}
+}
+
+func TestStudyPDF_BlobOwnerAndMagic(t *testing.T) {
+	prev := loadStudySQL
+	loadStudySQL = func(context.Context, *sql.DB) (studySQL, error) {
+		return defaultStudySQLBlob(), nil
+	}
+	t.Cleanup(func() { loadStudySQL = prev })
+
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +355,13 @@ func TestStudyPDF_OwnerAndMagic(t *testing.T) {
 	}
 }
 
-func TestStudyPDF_EmptyIsNotFound(t *testing.T) {
+func TestStudyPDF_BlobEmptyIsNotFound(t *testing.T) {
+	prev := loadStudySQL
+	loadStudySQL = func(context.Context, *sql.DB) (studySQL, error) {
+		return defaultStudySQLBlob(), nil
+	}
+	t.Cleanup(func() { loadStudySQL = prev })
+
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
 		t.Fatal(err)
@@ -227,57 +418,24 @@ func TestStudiesSQL_BindsPatient(t *testing.T) {
 	if strings.Count(body, "dbo.IMAGES") < 2 {
 		t.Fatal("metadata and reads must name dbo.IMAGES")
 	}
-	if !strings.Contains(body, "DATALENGTH(IMAGE)") || !strings.Contains(body, "@max") || !strings.Contains(body, "studyPDFMaxBytes") {
-		t.Fatal("pdf bytes must be capped in SQL before the blob is read")
-	}
-	listEnd := strings.Index(body, "func (r *MeRepo) StudyPDF")
-	list := body
-	if listEnd > 0 {
-		list = body[:listEnd]
-	}
-	if !strings.Contains(list, "SELECT TOP 100") || !strings.Contains(list, "= 'pdf'") {
-		t.Fatal("pdf filter must apply before TOP 100")
+	if !strings.Contains(body, "FileName") || !strings.Contains(body, "VIRTUAL_DISKS_ID") {
+		t.Fatal("file-based Medialog schema must be supported")
 	}
 	if !strings.Contains(body, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(body, "ISNULL(ExternalFile, 0) = 0") {
 		t.Fatal("published in-database images are the attachments the cabinet can show")
-	}
-	if !strings.Contains(body, "0x255044462D") {
-		t.Fatal("a PDF header must qualify an attachment whose name has no extension")
 	}
 	if studyPDFMaxBytes != 12<<20 {
 		t.Fatalf("cap=%d", studyPDFMaxBytes)
 	}
 }
 
-func TestStudyPDF_RejectsFalseHeader(t *testing.T) {
-	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
-	if err != nil {
-		t.Fatal(err)
+func TestParseVirtualDiskRoots(t *testing.T) {
+	got := ParseVirtualDiskRoots("12:/data/disk12, 0:/x, bad, 15:/data/disk15")
+	if len(got) != 2 || got[12] == "" || got[15] == "" {
+		t.Fatalf("%+v", got)
 	}
-	defer db.Close()
-	mock.ExpectQuery(`(?s)DATALENGTH\(IMAGE\)`).WillReturnRows(
-		sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte("%PDF_NOT_A_DOCUMENT")),
-	)
-	r := &MeRepo{db: db}
-	_, err = r.StudyPDF(context.Background(), 7, 4)
-	if !errors.Is(err, ErrStudyNotFound) {
-		t.Fatalf("err=%v", err)
-	}
-}
-
-func TestStudyPDF_OversizedSQLNull(t *testing.T) {
-	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	mock.ExpectQuery(`(?s)DATALENGTH\(IMAGE\) BETWEEN 1 AND @max`).WillReturnRows(
-		sqlmock.NewRows([]string{"IMAGE"}).AddRow(nil),
-	)
-	r := &MeRepo{db: db}
-	_, err = r.StudyPDF(context.Background(), 7, 4)
-	if !errors.Is(err, ErrStudyNotFound) {
-		t.Fatalf("err=%v", err)
+	if ParseVirtualDiskRoots("") != nil && len(ParseVirtualDiskRoots("")) != 0 {
+		t.Fatal("empty allowlist")
 	}
 }
 

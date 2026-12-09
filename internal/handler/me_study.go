@@ -56,6 +56,13 @@ func (h MeHandler) StudyFile(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Файл обследования недоступен.")
 			return
 		}
+		if errors.Is(err, repo.ErrStudyUnavailable) {
+			if h.Logger != nil {
+				h.Logger.Error("me study file failed", "patient_id", pid, "study_id", studyID, "class", "study_read")
+			}
+			response.Error(w, http.StatusServiceUnavailable, "STUDY_UNAVAILABLE", "Файл обследования временно недоступен.")
+			return
+		}
 		if h.Logger != nil {
 			h.Logger.Error("me study file failed", "patient_id", pid, "study_id", studyID, "class", "study_read")
 		}

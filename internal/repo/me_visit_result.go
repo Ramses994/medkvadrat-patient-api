@@ -64,7 +64,7 @@ type visitProtocolTexts struct {
 
 // VisitResultByPlanningID loads PLANNING (owner-checked) and optional MOTCONSU/DATA22/DATA24 texts (read-only).
 // A live MOTCONSU with this PLANNING_ID wins. When that id is empty, one chart in the half-open
-// window [booking-10min, booking+10min) may be used, and only when that chart matches this booking
+// window [booking-30min, booking+30min) may be used, and only when that chart matches this booking
 // alone for the same doctor. Any tie stays without a protocol.
 func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, planningID int64) (VisitResult, error) {
 	if patientID <= 0 || planningID <= 0 {
@@ -118,22 +118,25 @@ SELECT TOP 2
   ISNULL(m.REC_STATUS,''),
   ISNULL(m.CONS_STATUS,''),
   CAST(ISNULL(m.PUBLISHED, 0) AS int),
+  CAST(ISNULL(md.AUTO_PUBLIC, 0) AS int),
   CAST(m.MOTIF_DE_CONSULTATION AS nvarchar(max)),
   CAST(m.ISTORIQ_ZABOLEVANIQ AS nvarchar(max)),
   CAST(m.OBHIJ_OSMOTR AS nvarchar(max)),
   CAST(m.NAPRAV_KOMMENT AS nvarchar(max))
 FROM MOTCONSU m
+LEFT JOIN MODELS md ON md.Models_ID = m.MODELS_ID
 WHERE m.PATIENTS_ID = @pid
   AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')`
 	type motHit struct {
-		id        sql.NullInt64
-		rec       sql.NullString
-		cons      sql.NullString
-		published bitInt
-		motif     textValue
-		history   textValue
-		examText  textValue
-		napKom    textValue
+		id         sql.NullInt64
+		rec        sql.NullString
+		cons       sql.NullString
+		published  bitInt
+		autoPublic bitInt
+		motif      textValue
+		history    textValue
+		examText   textValue
+		napKom     textValue
 	}
 	loadHits := func(query string, args ...any) ([]motHit, error) {
 		rows, qerr := r.db.QueryContext(ctx, query, args...)
@@ -144,7 +147,7 @@ WHERE m.PATIENTS_ID = @pid
 		var got []motHit
 		for rows.Next() {
 			var h motHit
-			if qerr = rows.Scan(&h.id, &h.rec, &h.cons, &h.published, &h.motif, &h.history, &h.examText, &h.napKom); qerr != nil {
+			if qerr = rows.Scan(&h.id, &h.rec, &h.cons, &h.published, &h.autoPublic, &h.motif, &h.history, &h.examText, &h.napKom); qerr != nil {
 				return nil, qerr
 			}
 			got = append(got, h)
@@ -195,7 +198,7 @@ WHERE m.PATIENTS_ID = @pid
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
 		return out, nil
 	}
-	if !chartPublished(hits[0].rec.String, hits[0].published == 1) {
+	if !chartPublished(hits[0].rec.String, hits[0].published == 1, hits[0].autoPublic == 1) {
 		return out, nil
 	}
 	if usedFallback {
@@ -253,8 +256,8 @@ WHERE m.PATIENTS_ID = @pid
 	return out, nil
 }
 
-// visitMatchWindow is the half-open consultation window [start-10min, start+10min).
-const visitMatchWindow = 10 * time.Minute
+// visitMatchWindow is the half-open consultation window [start-30min, start+30min).
+const visitMatchWindow = 30 * time.Minute
 
 // visitAnchorExpr is the one booking clock used by the header and both searches.
 // DATE_START wins. Otherwise the calendar date of DATE_CONS (its clock is not added again)
@@ -273,11 +276,11 @@ END)`
 // visitInSlotSQL is the same half-open comparison in the forward and reverse search.
 const visitInSlotSQL = `
   ` + visitAnchorExpr + ` IS NOT NULL
-  AND m.DATE_CONSULTATION >= DATEADD(minute, -10, ` + visitAnchorExpr + `)
-  AND m.DATE_CONSULTATION < DATEADD(minute, 10, ` + visitAnchorExpr + `)`
+  AND m.DATE_CONSULTATION >= DATEADD(minute, -30, ` + visitAnchorExpr + `)
+  AND m.DATE_CONSULTATION < DATEADD(minute, 30, ` + visitAnchorExpr + `)`
 
 // consultationInPlanningWindow reports whether a chart time belongs to one booking.
-// A consultation exactly ten minutes after the booking is outside the window.
+// A consultation exactly thirty minutes after the booking is outside the window.
 func consultationInPlanningWindow(start, consultation time.Time) bool {
 	if start.IsZero() || consultation.IsZero() {
 		return false
@@ -340,14 +343,17 @@ type data24Line struct {
 func (r *MeRepo) loadData22(ctx context.Context, patientID, motID int64) ([]data22Line, error) {
 	rows, err := r.db.QueryContext(ctx, `
 SELECT
-  CAST(DIAGNOZ AS nvarchar(max)),
-  CAST(DIAGNOZ_STROKA AS nvarchar(max)),
-  CAST(OBOSNOVANIE_DIAGNOZA AS nvarchar(max)),
-  CAST(ITOG_ZABOLEVANIQ AS nvarchar(max)),
-  CAST(KOMMENTARIJ AS nvarchar(max))
-FROM DATA22
-WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid
-ORDER BY N_LINE, DATA22_ID`,
+  CAST(d.DIAGNOZ AS nvarchar(max)),
+  CAST(d.DIAGNOZ_STROKA AS nvarchar(max)),
+  CAST(d.OBOSNOVANIE_DIAGNOZA AS nvarchar(max)),
+  CAST(d.ITOG_ZABOLEVANIQ AS nvarchar(max)),
+  CAST(d.KOMMENTARIJ AS nvarchar(max)),
+  ISNULL(CAST(c.DESCRIPTION AS nvarchar(max)), ''),
+  ISNULL(CAST(c.CODE AS nvarchar(max)), '')
+FROM DATA22 d
+LEFT JOIN CIM10 c ON c.CIM10_ID = d.SS_LKA_CIM10
+WHERE d.MOTCONSU_ID = @mid AND d.PATIENTS_ID = @pid
+ORDER BY d.N_LINE, d.DATA22_ID`,
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
 	)
@@ -360,16 +366,13 @@ ORDER BY N_LINE, DATA22_ID`,
 	defer rows.Close()
 	var out []data22Line
 	for rows.Next() {
-		var diagnosis, diagnosisLine, basis, outcome, comment textValue
-		if err := rows.Scan(&diagnosis, &diagnosisLine, &basis, &outcome, &comment); err != nil {
+		var diagnosis, diagnosisLine, basis, outcome, comment, cimDesc, cimCode textValue
+		if err := rows.Scan(&diagnosis, &diagnosisLine, &basis, &outcome, &comment, &cimDesc, &cimCode); err != nil {
 			return nil, fmt.Errorf("visit data22: %w", err)
 		}
-		chosen := trimText(diagnosis)
-		if chosen == "" {
-			chosen = trimText(diagnosisLine)
-		}
+		chosen := chooseDiagnosisSource(trimText(diagnosis), trimText(diagnosisLine))
 		out = append(out, data22Line{
-			Diagnosis: chosen,
+			Diagnosis: resolveDiagnosisText(chosen, trimText(cimDesc), trimText(cimCode)),
 			Basis:     trimText(basis),
 			Outcome:   trimText(outcome),
 			Comment:   trimText(comment),
@@ -379,6 +382,49 @@ ORDER BY N_LINE, DATA22_ID`,
 		return nil, fmt.Errorf("visit data22: %w", err)
 	}
 	return out, nil
+}
+
+// looksNumericCode reports whether s is only ASCII digits (a bare catalog id, not visible text).
+func looksNumericCode(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// chooseDiagnosisSource picks visible EMR text from DIAGNOZ / DIAGNOZ_STROKA.
+// A numeric DIAGNOZ must not displace filled non-numeric DIAGNOZ_STROKA text.
+func chooseDiagnosisSource(diagnoz, stroka string) string {
+	if diagnoz != "" && !looksNumericCode(diagnoz) {
+		return diagnoz
+	}
+	if stroka != "" && !looksNumericCode(stroka) {
+		return stroka
+	}
+	if diagnoz != "" {
+		return diagnoz
+	}
+	return stroka
+}
+
+// resolveDiagnosisText keeps visible EMR text; a bare numeric code may use CIM10 DESCRIPTION/CODE.
+func resolveDiagnosisText(chosen, cimDescription, cimCode string) string {
+	if !looksNumericCode(chosen) {
+		return chosen
+	}
+	if cimDescription != "" {
+		return cimDescription
+	}
+	if cimCode != "" {
+		return cimCode
+	}
+	return chosen
 }
 
 func (r *MeRepo) loadData24(ctx context.Context, patientID, motID int64) ([]data24Line, error) {
@@ -455,12 +501,12 @@ func formatChartTime(value sql.NullTime) string {
 	return t.Format("02.01.2006 15:04")
 }
 
-// chartPublished is the cabinet rule for showing a chart.
-// PUBLISHED must be exactly 1, and the record must be signed (A) or not require a signature (W).
+// chartPublished is the cabinet rule for showing a chart (variant C).
+// The record must be signed (A) or not require a signature (W).
+// Visibility also needs PUBLISHED = 1 or MODELS.AUTO_PUBLIC = 1 for the chart model.
 // CONS_STATUS alone, including a completed visit, does not publish the document.
-// Callers pass published == (scanned PUBLISHED value == 1), never PUBLISHED != 0.
-func chartPublished(recStatus string, published bool) bool {
-	if !published {
+func chartPublished(recStatus string, published, autoPublic bool) bool {
+	if !published && !autoPublic {
 		return false
 	}
 	switch strings.ToUpper(strings.TrimSpace(recStatus)) {
@@ -575,27 +621,30 @@ func loadVisitChartExtra(ctx context.Context, db *sql.DB, patientID, motID int64
 	var general, epidemic, procedures textValue
 	var rec sql.NullString
 	var published bitInt
+	var autoPublic bitInt
 	err := db.QueryRowContext(ctx, `
 SELECT
-  CAST(OBHIJ_ANAMNEZ AS nvarchar(max)),
-  CAST(EPIDANAMNEZ AS nvarchar(max)),
-  CAST(MANIPULQCII AS nvarchar(max)),
-  ISNULL(REC_STATUS,''),
-  CAST(ISNULL(PUBLISHED, 0) AS int)
-FROM MOTCONSU
-WHERE MOTCONSU_ID = @mid
-  AND PATIENTS_ID = @pid
-  AND ISNULL(REC_STATUS,'') NOT IN ('D', 'X')`,
+  CAST(m.OBHIJ_ANAMNEZ AS nvarchar(max)),
+  CAST(m.EPIDANAMNEZ AS nvarchar(max)),
+  CAST(m.MANIPULQCII AS nvarchar(max)),
+  ISNULL(m.REC_STATUS,''),
+  CAST(ISNULL(m.PUBLISHED, 0) AS int),
+  CAST(ISNULL(md.AUTO_PUBLIC, 0) AS int)
+FROM MOTCONSU m
+LEFT JOIN MODELS md ON md.Models_ID = m.MODELS_ID
+WHERE m.MOTCONSU_ID = @mid
+  AND m.PATIENTS_ID = @pid
+  AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')`,
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
-	).Scan(&general, &epidemic, &procedures, &rec, &published)
+	).Scan(&general, &epidemic, &procedures, &rec, &published, &autoPublic)
 	if errors.Is(err, sql.ErrNoRows) {
 		return chartExtra{}, errChartUnavailable
 	}
 	if err != nil {
 		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", errors.Join(ErrVisitSchema, err))
 	}
-	if !chartPublished(rec.String, published == 1) {
+	if !chartPublished(rec.String, published == 1, autoPublic == 1) {
 		return chartExtra{}, errChartUnavailable
 	}
 	return chartExtra{
