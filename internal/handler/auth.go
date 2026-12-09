@@ -46,12 +46,12 @@ func IsWebClient(r *http.Request) bool {
 }
 
 // OTPRequestResult is the same for a known number, an unknown one and a card without e-mail.
+// Dev mode must not put a one-time code in this HTTP body; tests read it from the delivery channel.
 type OTPRequestResult struct {
 	RequestID string `json:"request_id"`
 	TTL       int    `json:"ttl"`
 	Message   string `json:"message"`
 	Delivery  string `json:"delivery"`
-	DevCode   string `json:"dev_code,omitempty"`
 }
 
 type Tokens struct {

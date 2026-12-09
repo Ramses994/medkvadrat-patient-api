@@ -236,9 +236,6 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 	if pilot {
 		res.Message = otpPilotMessage
 	}
-	if s.Config.Auth.Mode == "dev" && len(codes) == 1 {
-		res.DevCode = codes[0]
-	}
 	return res, nil
 }
 
@@ -322,29 +319,25 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	if email := strings.TrimSpace(p.Email); email != "" {
 		item.MaskedEmail = otp.MaskEmail(email)
 	}
-	// Replace placeholder row with a single-patient session bound to the delivered link.
-	s.deleteOTPRequestBestEffort(ctx, reqID, otpChannelMax)
 	final := []otp.AddressGroup{{
 		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
 		Candidates: []otp.CandidatesItem{item},
 	}}
-	reqID, err = s.createOTPRequest(ctx, phone, final, expiresAt, s.Config.Auth.Mode == "pilot")
-	if err != nil {
-		s.releaseReservationBestEffort(ctx, reservationID, otpChannelMax, reqID)
-		return handler.OTPRequestResult{}, err
+	candJSON, merr := json.Marshal(final)
+	hashJSON, herr := json.Marshal(codeHashes(final))
+	if merr != nil || herr != nil || otp.NewRepo(s.SQLite).SetCandidates(ctx, reqID, string(hashJSON), string(candJSON)) != nil {
+		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
+		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
+		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
 	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
 
-	res := handler.OTPRequestResult{
+	return handler.OTPRequestResult{
 		RequestID: reqID,
 		TTL:       ttl,
 		Message:   otpMaxSentMessage,
 		Delivery:  "max",
-	}
-	if s.Config.Auth.Mode == "dev" {
-		res.DevCode = code
-	}
-	return res, nil
+	}, nil
 }
 
 func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, allowed []int64) (maxbot.DeliverResult, error) {
@@ -413,10 +406,14 @@ func (s *Services) createOTPRequest(ctx context.Context, phone string, addresses
 		IssuedMode:     s.Config.Auth.Mode,
 	}
 	if err := otp.NewRepo(s.SQLite).Create(ctx, row); err != nil {
-		s.Logger.Error("otp request insert failed", "err", err)
+		s.Logger.Error("otp request insert failed", "class", "otp_store")
 		return "", apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
 	return reqID, nil
+}
+
+var spendOTPAttempt = func(r *otp.Repo, ctx context.Context, requestID string) (bool, error) {
+	return r.SpendAttempt(ctx, requestID)
 }
 
 func (s *Services) otpHMACSecret() string {
@@ -464,9 +461,9 @@ func (s *Services) otpVerify(ctx context.Context, client auth.Client, requestID,
 	if row.UsedAt.Valid {
 		return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
 	}
-	spent, err := otpRepo.SpendAttempt(ctx, requestID)
+	spent, err := spendOTPAttempt(otpRepo, ctx, requestID)
 	if err != nil {
-		s.Logger.Error("otp attempt update failed", "err", err)
+		s.Logger.Error("otp attempt update failed", "class", "otp_store")
 		return handler.OTPVerifyResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
 	if !spent {
@@ -1012,7 +1009,7 @@ func (s *Services) deliverOTPMail(ctx context.Context, job otpMailJob) error {
 	if err := s.enqueueOTPMail(job); err != nil {
 		s.cleanupEmailDelivery(ctx, job.requestID, job.reservationID)
 		s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "queue_failed", "request_id", job.requestID)
-		return apperr.New(http.StatusServiceUnavailable, "INTERNAL", "Не получилось отправить код, попробуйте позже")
+		return apperr.New(http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE", "Не получилось отправить код на e-mail. Попробуйте позже или выберите вход через MAX.")
 	}
 	select {
 	case n := <-job.result:

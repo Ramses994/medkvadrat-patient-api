@@ -164,7 +164,7 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := h.Svc.MeVisits(r.Context(), pid, from, to)
 	if err != nil {
-		h.Logger.Error("me visits failed", "err", err, "patient_id", pid)
+		h.Logger.Error("me visits failed", "class", "visit_read", "patient_id", pid)
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}

@@ -7,10 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// maxHTTP reuses connections. A new client per code would open a fresh socket every time.
+var maxHTTP = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        8,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 3 * time.Second,
+	},
+}
 
 var (
 	ErrNotLinked   = errors.New("max not linked")
@@ -61,7 +77,7 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 	}
 	httpClient := c.HTTP
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 8 * time.Second}
+		httpClient = maxHTTP
 	}
 	body, err := json.Marshal(deliverBody{
 		Phone:             phone,
@@ -75,23 +91,26 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 	url := strings.TrimRight(c.BaseURL, "/") + "/internal/otp/deliver"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return DeliverResult{}, fmt.Errorf("request: %w", err)
+		return DeliverResult{}, ErrUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return DeliverResult{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return DeliverResult{}, ErrUnavailable
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return DeliverResult{}, ErrUnavailable
+	}
 
 	switch resp.StatusCode {
 	case http.StatusOK:
 		var env okEnvelope
-		if err := json.Unmarshal(raw, &env); err != nil || env.Data == nil || env.Data.PatientID <= 0 {
-			return DeliverResult{}, fmt.Errorf("%w: bad ok body", ErrUnavailable)
+		if err := json.Unmarshal(raw, &env); err != nil || !env.Success || env.Data == nil || !env.Data.Delivered || env.Data.PatientID <= 0 {
+			return DeliverResult{}, ErrUnavailable
 		}
 		return DeliverResult{PatientID: env.Data.PatientID, UserID: env.Data.UserID}, nil
 	case http.StatusNotFound:

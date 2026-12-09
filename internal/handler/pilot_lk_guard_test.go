@@ -246,8 +246,11 @@ func TestPilotLKDeletePathAndAuditHaveNoPhone(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "entry_id") || !strings.Contains(logBuf.String(), "staff_id") {
 		t.Fatalf("safe audit missing: %q", logBuf.String())
 	}
-	if !strings.Contains(httpLog.String(), path) {
-		t.Fatalf("expected opaque path in http log: %q", httpLog.String())
+	if !strings.Contains(httpLog.String(), `route=http`) {
+		t.Fatalf("http log must use a fixed operation name: %q", httpLog.String())
+	}
+	if strings.Contains(httpLog.String(), path) {
+		t.Fatalf("raw request path must not appear in http log: %q", httpLog.String())
 	}
 }
 

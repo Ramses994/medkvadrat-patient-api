@@ -126,6 +126,6 @@ func (s RequireStaff) Wrap(next http.Handler) http.Handler {
 		}
 		ctx := staff.WithPrincipal(r.Context(), principal)
 		ctx = context.WithValue(ctx, staffCtxKey{}, principal.Login)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		ServeWithContext(w, r, ctx, next)
 	})
 }

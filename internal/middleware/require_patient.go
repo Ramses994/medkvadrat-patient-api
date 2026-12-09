@@ -46,6 +46,6 @@ func (m RequirePatient) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxKeyPatientID{}, claims.Sub)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		ServeWithContext(w, r, ctx, next)
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,12 +27,20 @@ type PlanningVisit struct {
 	Confirmation *string
 }
 
-func planningVisitSelect() string {
+// planningVisitSelect builds the shared PLANNING projection.
+// The TOP limit is concatenated as digits only: visitAnchorExpr contains SQL "%"
+// (HEURE % 100), so fmt.Sprintf must never format the full statement.
+func planningVisitSelect(limit int) string {
+	if limit <= 0 {
+		limit = 1
+	}
+	// Display and sort use the same booking clock as the visit protocol:
+	// DATE_START, else calendar DATE_CONS + valid HEURE. NULL DATE_START must scan safely.
 	return `
-SELECT TOP (%d)
+SELECT TOP (` + strconv.Itoa(limit) + `)
   p.PLANNING_ID,
-  CONVERT(varchar(16), p.DATE_START, 120) AS STARTS_AT,
-  CONVERT(varchar(19), p.DATE_START, 120) AS STARTS_AT_FULL,
+  CONVERT(varchar(16), ` + visitAnchorExpr + `, 120) AS STARTS_AT,
+  CONVERT(varchar(19), ` + visitAnchorExpr + `, 120) AS STARTS_AT_FULL,
   ISNULL(p.DUREE, 0) AS DURATION_MIN,
   CAST(ISNULL(p.CANCELLED, 0) AS int) AS CANCELLED,
   CAST(ISNULL(p.PATIENT_ARRIVEE, 0) AS int) AS ARRIVED,
@@ -52,9 +61,7 @@ LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
 `
 }
 
-// PlanningAppointments lists upcoming or past PLANNING rows for one patient.
-func (r *MeRepo) PlanningAppointments(ctx context.Context, patientID int64, now time.Time, kind string) ([]PlanningVisit, error) {
-	nowBound := now.In(moscowLocation()).Format(mssqlReminderBoundLayout)
+func planningAppointmentsSQL(kind string) (string, error) {
 	var window, order string
 	switch kind {
 	case "", "upcoming":
@@ -64,26 +71,38 @@ func (r *MeRepo) PlanningAppointments(ctx context.Context, patientID int64, now 
 		window = `p.DATE_START < CONVERT(datetime, @now, 126) AND p.DATE_START >= DATEADD(year, -3, CONVERT(datetime, @now, 126))`
 		order = `ORDER BY p.DATE_START DESC`
 	default:
-		return nil, fmt.Errorf("invalid kind")
+		return "", fmt.Errorf("invalid kind")
 	}
-	q := fmt.Sprintf(planningVisitSelect(), 200) + `
+	return planningVisitSelect(200) + `
 WHERE p.PATIENTS_ID = @pid
   AND ISNULL(p.STATUS, 0) = 0
   AND ` + window + `
-` + order
-	return scanPlanningVisits(ctx, r.db, q, sql.Named("pid", patientID), sql.Named("now", nowBound))
+` + order, nil
 }
 
-// PlanningVisits lists arrivals (PATIENT_ARRIVEE=1) in a DATE_CONS window, newest first.
-func (r *MeRepo) PlanningVisits(ctx context.Context, patientID int64, from, to time.Time) ([]PlanningVisit, error) {
-	q := fmt.Sprintf(planningVisitSelect(), 500) + `
+func planningVisitsSQL() string {
+	return planningVisitSelect(500) + `
 WHERE p.PATIENTS_ID = @pid
   AND ISNULL(p.STATUS, 0) = 0
   AND ISNULL(p.PATIENT_ARRIVEE, 0) = 1
   AND p.DATE_CONS >= CONVERT(date, @from, 23)
   AND p.DATE_CONS <= CONVERT(date, @to, 23)
-ORDER BY p.DATE_START DESC`
-	return scanPlanningVisits(ctx, r.db, q,
+ORDER BY ` + visitAnchorExpr + ` DESC`
+}
+
+// PlanningAppointments lists upcoming or past PLANNING rows for one patient.
+func (r *MeRepo) PlanningAppointments(ctx context.Context, patientID int64, now time.Time, kind string) ([]PlanningVisit, error) {
+	nowBound := now.In(moscowLocation()).Format(mssqlReminderBoundLayout)
+	q, err := planningAppointmentsSQL(kind)
+	if err != nil {
+		return nil, err
+	}
+	return scanPlanningVisits(ctx, r.db, q, sql.Named("pid", patientID), sql.Named("now", nowBound))
+}
+
+// PlanningVisits lists arrivals (PATIENT_ARRIVEE=1) in a DATE_CONS window, newest first.
+func (r *MeRepo) PlanningVisits(ctx context.Context, patientID int64, from, to time.Time) ([]PlanningVisit, error) {
+	return scanPlanningVisits(ctx, r.db, planningVisitsSQL(),
 		sql.Named("pid", patientID),
 		sql.Named("from", from.Format("2006-01-02")),
 		sql.Named("to", to.Format("2006-01-02")),
@@ -100,12 +119,18 @@ func scanPlanningVisits(ctx context.Context, db *sql.DB, q string, args ...any) 
 	for rows.Next() {
 		var v PlanningVisit
 		var cancelled, arrived bitInt
-		var nom, prenom, patronyme, exam sql.NullString
+		var starts, startsFull, nom, prenom, patronyme, exam sql.NullString
 		if err := rows.Scan(
-			&v.PlanningID, &v.StartsAt, &v.StartsAtFull, &v.DurationMin, &cancelled, &arrived,
+			&v.PlanningID, &starts, &startsFull, &v.DurationMin, &cancelled, &arrived,
 			&v.BranchID, &v.BranchCode, &v.MedecinsID, &nom, &prenom, &patronyme, &v.PlSubjID, &v.PlExamID, &exam,
 		); err != nil {
 			return nil, fmt.Errorf("scan planning visit: %w", err)
+		}
+		if starts.Valid {
+			v.StartsAt = starts.String
+		}
+		if startsFull.Valid {
+			v.StartsAtFull = startsFull.String
 		}
 		v.Cancelled = int(cancelled)
 		v.Arrived = int(arrived)

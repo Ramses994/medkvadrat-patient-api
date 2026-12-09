@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,8 +167,8 @@ func TestOTP_PilotOutsideWhitelistIsRefused(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("medialog queried: %v", err)
 	}
-	if len(sent) != 0 || res.DevCode != "" || res.RequestID != "" || otpRowCount(t, lite) != 0 {
-		t.Fatalf("mails=%d code in response=%v rows=%d", len(sent), res.DevCode != "", otpRowCount(t, lite))
+	if len(sent) != 0 || res.RequestID != "" || otpRowCount(t, lite) != 0 {
+		t.Fatalf("mails=%d rows=%d", len(sent), otpRowCount(t, lite))
 	}
 }
 
@@ -179,8 +180,8 @@ func TestOTP_PilotSeveralAddressesGetNoCode(t *testing.T) {
 	pilotMode(s)
 
 	res, err := requestOTP(s)
-	if err != nil || res.RequestID == "" || res.DevCode != "" || len(sent) != 0 {
-		t.Fatalf("err=%v mails=%d code in response=%v", err, len(sent), res.DevCode != "")
+	if err != nil || res.RequestID == "" || len(sent) != 0 {
+		t.Fatalf("err=%v mails=%d", err, len(sent))
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode); !isCode(err, 401, "OTP_INVALID") {
 		t.Fatalf("verify err=%v", err)
@@ -196,20 +197,30 @@ func TestOTP_ProdHidesTheCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.DevCode != "" || sent["a@example.com"] == "" {
-		t.Fatalf("code in response=%v mailed=%v", res.DevCode != "", sent["a@example.com"] != "")
+	if sent["a@example.com"] == "" || res.RequestID == "" {
+		t.Fatalf("prod must deliver through the channel only: mailed=%v", sent["a@example.com"] != "")
 	}
 }
 
-func TestOTP_DevShowsTheCode(t *testing.T) {
+func TestOTP_DevDeliversCodeThroughChannelOnly(t *testing.T) {
 	s, _, sent := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	s.Config.Auth.Mode = "dev"
 	res, err := requestOTP(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.DevCode == "" || res.DevCode != sent["a@example.com"] {
-		t.Fatal("dev mode should return the code")
+	if sent["a@example.com"] == "" || res.RequestID == "" {
+		t.Fatal("dev mode must still deliver the code through the channel")
+	}
+	body, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "dev_code") || strings.Contains(string(body), sent["a@example.com"]) {
+		t.Fatalf("HTTP OTP response must not carry the code: %s", body)
+	}
+	if _, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"]); err != nil {
+		t.Fatalf("verify with channel code: %v", err)
 	}
 }
 

@@ -15,6 +15,10 @@ var ErrVisitNotFound = errors.New("visit not found")
 // ErrVisitSchema means the column catalog could not be read. The visit stays an error.
 var ErrVisitSchema = errors.New("visit schema")
 
+// errChartUnavailable means the chart vanished or lost publication between reads.
+// The visit stays a header without a protocol and without a time fallback.
+var errChartUnavailable = errors.New("visit chart unavailable")
+
 // VisitResult is a patient-safe summary of an EMR visit linked to a PLANNING row.
 type VisitResult struct {
 	PlanningID    int64
@@ -42,10 +46,16 @@ type visitProtocolTexts struct {
 	History          string
 	Exam             string
 	Diagnosis        string
+	DiagnosisBasis   string
+	DiagnosisOutcome string
+	DiagnosisComment string
 	Therapy          string
-	Regimen          string
 	Recommendations  string
+	Orders           string
+	TreatmentPlan    string
 	FollowUp         string
+	NextVisit        string
+	ReturnComment    string
 	Referral         string
 	GeneralAnamnesis string
 	Epidemic         string
@@ -62,11 +72,12 @@ func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, plannin
 	}
 	var out VisitResult
 	var arrived bitInt
+	var starts sql.NullString
 	var nom, prenom, patronyme, exam sql.NullString
 	err := r.db.QueryRowContext(ctx, `
 SELECT
   p.PLANNING_ID,
-  CONVERT(varchar(19), p.DATE_START, 120),
+  CONVERT(varchar(19), `+visitAnchorExpr+`, 120),
   ISNULL(o.FM_ORG_ID, 0),
   ISNULL(o.CODE, ''),
   ISNULL(m.NOM,''), ISNULL(m.PRENOM,''), ISNULL(m.PATRONYME,''),
@@ -79,11 +90,12 @@ LEFT JOIN MEDECINS m ON m.MEDECINS_ID = ps.MEDECINS_ID
 LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
 WHERE p.PLANNING_ID = @id
   AND p.PATIENTS_ID = @pid
-  AND ISNULL(p.STATUS, 0) = 0`,
+  AND ISNULL(p.STATUS, 0) = 0
+  AND ISNULL(p.PATIENT_ARRIVEE, 0) = 1`,
 		sql.Named("id", planningID),
 		sql.Named("pid", patientID),
 	).Scan(
-		&out.PlanningID, &out.StartsAt, &out.BranchID, &out.BranchCode,
+		&out.PlanningID, &starts, &out.BranchID, &out.BranchCode,
 		&nom, &prenom, &patronyme, &exam, &arrived,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -91,6 +103,9 @@ WHERE p.PLANNING_ID = @id
 	}
 	if err != nil {
 		return VisitResult{}, fmt.Errorf("visit planning: %w", err)
+	}
+	if starts.Valid {
+		out.StartsAt = starts.String
 	}
 	out.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
 	out.ExamName = strings.TrimSpace(exam.String)
@@ -102,21 +117,23 @@ SELECT TOP 2
   m.MOTCONSU_ID,
   ISNULL(m.REC_STATUS,''),
   ISNULL(m.CONS_STATUS,''),
+  CAST(ISNULL(m.PUBLISHED, 0) AS int),
   CAST(m.MOTIF_DE_CONSULTATION AS nvarchar(max)),
   CAST(m.ISTORIQ_ZABOLEVANIQ AS nvarchar(max)),
   CAST(m.OBHIJ_OSMOTR AS nvarchar(max)),
   CAST(m.NAPRAV_KOMMENT AS nvarchar(max))
 FROM MOTCONSU m
 WHERE m.PATIENTS_ID = @pid
-  AND ISNULL(m.REC_STATUS,'') <> 'D'`
+  AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')`
 	type motHit struct {
-		id       sql.NullInt64
-		rec      sql.NullString
-		cons     sql.NullString
-		motif    textValue
-		history  textValue
-		examText textValue
-		napKom   textValue
+		id        sql.NullInt64
+		rec       sql.NullString
+		cons      sql.NullString
+		published bitInt
+		motif     textValue
+		history   textValue
+		examText  textValue
+		napKom    textValue
 	}
 	loadHits := func(query string, args ...any) ([]motHit, error) {
 		rows, qerr := r.db.QueryContext(ctx, query, args...)
@@ -127,7 +144,7 @@ WHERE m.PATIENTS_ID = @pid
 		var got []motHit
 		for rows.Next() {
 			var h motHit
-			if qerr = rows.Scan(&h.id, &h.rec, &h.cons, &h.motif, &h.history, &h.examText, &h.napKom); qerr != nil {
+			if qerr = rows.Scan(&h.id, &h.rec, &h.cons, &h.published, &h.motif, &h.history, &h.examText, &h.napKom); qerr != nil {
 				return nil, qerr
 			}
 			got = append(got, h)
@@ -140,44 +157,32 @@ WHERE m.PATIENTS_ID = @pid
 		sql.Named("id", planningID),
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
+		hits = nil
+		err = nil
 	}
 	if err != nil {
 		return VisitResult{}, fmt.Errorf("visit motconsu: %w", err)
 	}
 	usedFallback := false
-	if len(hits) == 0 && strings.TrimSpace(out.StartsAt) != "" {
-		// PLANNING_ID is often NULL or 0. Match the booking clock and the HEURE wall clock.
-		// Each window is [anchor-10min, anchor+10min): the far edge is excluded. Same doctor only.
+	// A live direct chart, published or not, blocks the time fallback.
+	if len(hits) == 0 {
+		// Empty PLANNING_ID only. Anchor is DATE_START, or HEURE on DATE_CONS when DATE_START is absent.
+		// The window is [anchor-10min, anchor+10min). The doctor must be the schedule resource.
 		hits, err = loadHits(motSelect+`
   AND (m.PLANNING_ID IS NULL OR m.PLANNING_ID = 0)
-  AND m.MEDECINS_ID = (
-    SELECT ps.MEDECINS_ID
+  AND EXISTS (
+    SELECT 1
     FROM PLANNING p
     INNER JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
-    WHERE p.PLANNING_ID = @id AND p.PATIENTS_ID = @pid
-  )
-  AND (
-    (
-      TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120) IS NOT NULL
-      AND m.DATE_CONSULTATION >= DATEADD(minute, -10, TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120))
-      AND m.DATE_CONSULTATION < DATEADD(minute, 10, TRY_CONVERT(datetime, CASE WHEN LEN(@start) = 16 THEN @start + ':00' ELSE @start END, 120))
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM PLANNING p
-      WHERE p.PLANNING_ID = @id
-        AND p.PATIENTS_ID = @pid
-        AND p.HEURE IS NOT NULL
-        AND p.HEURE <> 0
-        AND p.DATE_CONS IS NOT NULL
-        AND m.DATE_CONSULTATION >= DATEADD(minute, -10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
-        AND m.DATE_CONSULTATION < DATEADD(minute, 10, DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS))
-    )
+    WHERE p.PLANNING_ID = @id
+      AND p.PATIENTS_ID = @pid
+      AND ps.MEDECINS_ID IS NOT NULL
+      AND ps.MEDECINS_ID > 0
+      AND m.MEDECINS_ID = ps.MEDECINS_ID
+      AND `+visitInSlotSQL+`
   )`,
 			sql.Named("pid", patientID),
 			sql.Named("id", planningID),
-			sql.Named("start", out.StartsAt),
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return out, nil
@@ -188,6 +193,9 @@ WHERE m.PATIENTS_ID = @pid
 		usedFallback = true
 	}
 	if len(hits) != 1 || !hits[0].id.Valid || hits[0].id.Int64 <= 0 {
+		return out, nil
+	}
+	if !chartPublished(hits[0].rec.String, hits[0].published == 1) {
 		return out, nil
 	}
 	if usedFallback {
@@ -203,21 +211,20 @@ WHERE m.PATIENTS_ID = @pid
 	recStatus, consStatus := hits[0].rec, hits[0].cons
 	motif, history, examText, napKom := hits[0].motif, hits[0].history, hits[0].examText, hits[0].napKom
 	extra, err := loadChartExtra(ctx, r.db, patientID, hits[0].id.Int64)
+	if errors.Is(err, errChartUnavailable) {
+		return out, nil
+	}
 	if err != nil {
 		return VisitResult{}, err
 	}
 	out.HasProtocol = true
 	out.ProtocolLabel = protocolLabel(recStatus.String, consStatus.String)
 
-	data22, err := r.loadVisitColumns(ctx, `
-SELECT CAST(DIAGNOZ AS nvarchar(max)), CAST(KOMMENTARIJ AS nvarchar(max)), CAST(ITOG_ZABOLEVANIQ AS nvarchar(max))
-FROM DATA22 WHERE MOTCONSU_ID = @mid`, motID.Int64, 3, "visit data22")
+	data22, err := r.loadData22(ctx, patientID, motID.Int64)
 	if err != nil {
 		return VisitResult{}, err
 	}
-	data24, err := r.loadVisitColumns(ctx, `
-SELECT CAST(REKOMENDACII AS nvarchar(max)), CAST(NAZNAHENIQ_I_REKOMENDACII AS nvarchar(max)), CAST(PLAN_LEHENIQ AS nvarchar(max)), CAST(KOMMENTARIY_K_YAVKE2 AS nvarchar(max))
-FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
+	data24, err := r.loadData24(ctx, patientID, motID.Int64)
 	if err != nil {
 		return VisitResult{}, err
 	}
@@ -226,11 +233,17 @@ FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 		Complaints:       trimText(motif),
 		History:          trimText(history),
 		Exam:             trimText(examText),
-		Diagnosis:        joinColumn(data22, 0, 1, 2),
-		Therapy:          joinColumn(data24, 1),
-		Regimen:          joinColumn(data24, 2),
-		Recommendations:  joinColumn(data24, 0),
-		FollowUp:         joinColumn(data24, 3),
+		Diagnosis:        joinData22(data22, func(row data22Line) string { return row.Diagnosis }),
+		DiagnosisBasis:   joinData22(data22, func(row data22Line) string { return row.Basis }),
+		DiagnosisOutcome: joinData22(data22, func(row data22Line) string { return row.Outcome }),
+		DiagnosisComment: joinData22(data22, func(row data22Line) string { return row.Comment }),
+		Therapy:          joinData24(data24, func(row data24Line) string { return row.Therapy }),
+		Recommendations:  joinData24(data24, func(row data24Line) string { return row.Recommendations }),
+		Orders:           joinData24(data24, func(row data24Line) string { return row.Orders }),
+		TreatmentPlan:    joinData24(data24, func(row data24Line) string { return row.Plan }),
+		FollowUp:         joinData24(data24, func(row data24Line) string { return formatChartTime(row.ReturnAt) }),
+		NextVisit:        joinData24(data24, func(row data24Line) string { return formatChartTime(row.NextAt) }),
+		ReturnComment:    joinData24(data24, func(row data24Line) string { return row.ReturnComment }),
 		Referral:         trimText(napKom),
 		GeneralAnamnesis: extra.GeneralAnamnesis,
 		Epidemic:         extra.Epidemic,
@@ -242,6 +255,26 @@ FROM DATA24 WHERE MOTCONSU_ID = @mid`, motID.Int64, 4, "visit data24")
 
 // visitMatchWindow is the half-open consultation window [start-10min, start+10min).
 const visitMatchWindow = 10 * time.Minute
+
+// visitAnchorExpr is the one booking clock used by the header and both searches.
+// DATE_START wins. Otherwise the calendar date of DATE_CONS (its clock is not added again)
+// plus a valid HEURE: 0..2359, hour under 24, minute under 60. NULL means no time match.
+const visitAnchorExpr = `(CASE
+  WHEN p.DATE_START IS NOT NULL THEN p.DATE_START
+  WHEN p.DATE_CONS IS NOT NULL
+    AND p.HEURE IS NOT NULL
+    AND p.HEURE BETWEEN 0 AND 2359
+    AND (p.HEURE / 100) < 24
+    AND (p.HEURE % 100) < 60
+  THEN DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), CAST(CAST(p.DATE_CONS AS date) AS datetime))
+  ELSE NULL
+END)`
+
+// visitInSlotSQL is the same half-open comparison in the forward and reverse search.
+const visitInSlotSQL = `
+  ` + visitAnchorExpr + ` IS NOT NULL
+  AND m.DATE_CONSULTATION >= DATEADD(minute, -10, ` + visitAnchorExpr + `)
+  AND m.DATE_CONSULTATION < DATEADD(minute, 10, ` + visitAnchorExpr + `)`
 
 // consultationInPlanningWindow reports whether a chart time belongs to one booking.
 // A consultation exactly ten minutes after the booking is outside the window.
@@ -265,17 +298,7 @@ INNER JOIN MOTCONSU m ON m.MOTCONSU_ID = @mid AND m.PATIENTS_ID = p.PATIENTS_ID
 WHERE p.PATIENTS_ID = @pid
   AND ISNULL(p.STATUS, 0) = 0
   AND ps.MEDECINS_ID = m.MEDECINS_ID
-  AND (
-    (
-      p.DATE_START > DATEADD(minute, -10, m.DATE_CONSULTATION)
-      AND p.DATE_START <= DATEADD(minute, 10, m.DATE_CONSULTATION)
-    )
-    OR (
-      p.HEURE IS NOT NULL AND p.HEURE <> 0 AND p.DATE_CONS IS NOT NULL
-      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) > DATEADD(minute, -10, m.DATE_CONSULTATION)
-      AND DATEADD(MINUTE, (p.HEURE / 100) * 60 + (p.HEURE % 100), p.DATE_CONS) <= DATEADD(minute, 10, m.DATE_CONSULTATION)
-    )
-  )`,
+  AND `+visitInSlotSQL,
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
 	)
@@ -297,35 +320,155 @@ WHERE p.PATIENTS_ID = @pid
 	return len(ids) == 1 && ids[0] == planningID, nil
 }
 
-func (r *MeRepo) loadVisitColumns(ctx context.Context, query string, motID int64, n int, label string) ([][]string, error) {
-	rows, err := r.db.QueryContext(ctx, query, sql.Named("mid", motID))
+type data22Line struct {
+	Diagnosis string
+	Basis     string
+	Outcome   string
+	Comment   string
+}
+
+type data24Line struct {
+	Therapy         string
+	Recommendations string
+	Orders          string
+	Plan            string
+	ReturnAt        sql.NullTime
+	NextAt          sql.NullTime
+	ReturnComment   string
+}
+
+func (r *MeRepo) loadData22(ctx context.Context, patientID, motID int64) ([]data22Line, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT
+  CAST(DIAGNOZ AS nvarchar(max)),
+  CAST(DIAGNOZ_STROKA AS nvarchar(max)),
+  CAST(OBOSNOVANIE_DIAGNOZA AS nvarchar(max)),
+  CAST(ITOG_ZABOLEVANIQ AS nvarchar(max)),
+  CAST(KOMMENTARIJ AS nvarchar(max))
+FROM DATA22
+WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid
+ORDER BY N_LINE, DATA22_ID`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, fmt.Errorf("visit data22: %w", err)
 	}
 	defer rows.Close()
-	var out [][]string
+	var out []data22Line
 	for rows.Next() {
-		vals := make([]textValue, n)
-		dest := make([]any, n)
-		for i := range vals {
-			dest[i] = &vals[i]
+		var diagnosis, diagnosisLine, basis, outcome, comment textValue
+		if err := rows.Scan(&diagnosis, &diagnosisLine, &basis, &outcome, &comment); err != nil {
+			return nil, fmt.Errorf("visit data22: %w", err)
 		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("%s: %w", label, err)
+		chosen := trimText(diagnosis)
+		if chosen == "" {
+			chosen = trimText(diagnosisLine)
 		}
-		line := make([]string, n)
-		for i := range vals {
-			line[i] = trimText(vals[i])
-		}
-		out = append(out, line)
+		out = append(out, data22Line{
+			Diagnosis: chosen,
+			Basis:     trimText(basis),
+			Outcome:   trimText(outcome),
+			Comment:   trimText(comment),
+		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, fmt.Errorf("visit data22: %w", err)
 	}
 	return out, nil
+}
+
+func (r *MeRepo) loadData24(ctx context.Context, patientID, motID int64) ([]data24Line, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT
+  CAST(MEDIKAMENTOZNAQ_TERAPIQ AS nvarchar(max)),
+  CAST(REKOMENDACII AS nvarchar(max)),
+  CAST(NAZNAHENIQ_I_REKOMENDACII AS nvarchar(max)),
+  CAST(PLAN_LEHENIQ AS nvarchar(max)),
+  QVKA_K_VRAHU,
+  SLEDUYUSCHAYA_YAVKA,
+  CAST(KOMMENTARIY_K_YAVKE2 AS nvarchar(max))
+FROM DATA24
+WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid
+ORDER BY DATA24_ID`,
+		sql.Named("mid", motID),
+		sql.Named("pid", patientID),
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("visit data24: %w", err)
+	}
+	defer rows.Close()
+	var out []data24Line
+	for rows.Next() {
+		var therapy, recommendations, orders, plan, returnComment textValue
+		var returnAt, nextAt sql.NullTime
+		if err := rows.Scan(&therapy, &recommendations, &orders, &plan, &returnAt, &nextAt, &returnComment); err != nil {
+			return nil, fmt.Errorf("visit data24: %w", err)
+		}
+		out = append(out, data24Line{
+			Therapy:         trimText(therapy),
+			Recommendations: trimText(recommendations),
+			Orders:          trimText(orders),
+			Plan:            trimText(plan),
+			ReturnAt:        returnAt,
+			NextAt:          nextAt,
+			ReturnComment:   trimText(returnComment),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("visit data24: %w", err)
+	}
+	return out, nil
+}
+
+func joinData22(rows []data22Line, pick func(data22Line) string) string {
+	parts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		parts = append(parts, pick(row))
+	}
+	return joinNonEmpty(parts)
+}
+
+func joinData24(rows []data24Line, pick func(data24Line) string) string {
+	parts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		parts = append(parts, pick(row))
+	}
+	return joinNonEmpty(parts)
+}
+
+// formatChartTime shows a date. Midnight stays a date: the column does not confirm a clock time.
+func formatChartTime(value sql.NullTime) string {
+	if !value.Valid || value.Time.IsZero() {
+		return ""
+	}
+	t := value.Time
+	if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		return t.Format("02.01.2006")
+	}
+	return t.Format("02.01.2006 15:04")
+}
+
+// chartPublished is the cabinet rule for showing a chart.
+// PUBLISHED must be exactly 1, and the record must be signed (A) or not require a signature (W).
+// CONS_STATUS alone, including a completed visit, does not publish the document.
+// Callers pass published == (scanned PUBLISHED value == 1), never PUBLISHED != 0.
+func chartPublished(recStatus string, published bool) bool {
+	if !published {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(recStatus)) {
+	case "A", "W":
+		return true
+	default:
+		return false
+	}
 }
 
 func assembleVisitSections(t visitProtocolTexts) []VisitSection {
@@ -341,10 +484,16 @@ func assembleVisitSections(t visitProtocolTexts) []VisitSection {
 		{"exam", "Осмотр", t.Exam},
 		{"procedures", "Манипуляции", t.Procedures},
 		{"diagnosis", "Диагноз", t.Diagnosis},
+		{"diagnosis_basis", "Обоснование диагноза", t.DiagnosisBasis},
+		{"diagnosis_outcome", "Итог заболевания", t.DiagnosisOutcome},
+		{"diagnosis_comment", "Комментарий к диагнозу", t.DiagnosisComment},
 		{"therapy", "Медикаментозная терапия", t.Therapy},
-		{"regimen", "Режим", t.Regimen},
 		{"recommendations", "Рекомендации", t.Recommendations},
-		{"follow_up", "Комментарий к явке", t.FollowUp},
+		{"orders", "Назначения и рекомендации", t.Orders},
+		{"treatment_plan", "План лечения", t.TreatmentPlan},
+		{"follow_up", "Явка к врачу", t.FollowUp},
+		{"next_visit", "Следующая явка", t.NextVisit},
+		{"return_comment", "Комментарий к явке", t.ReturnComment},
 		{"referral", "Направления", t.Referral},
 	}
 	out := make([]VisitSection, 0, len(specs))
@@ -356,21 +505,6 @@ func assembleVisitSections(t visitProtocolTexts) []VisitSection {
 		out = append(out, VisitSection{Key: spec.key, Title: spec.title, Text: text})
 	}
 	return out
-}
-
-func joinColumn(rows [][]string, indexes ...int) string {
-	var parts []string
-	for _, row := range rows {
-		for _, idx := range indexes {
-			if idx < 0 || idx >= len(row) {
-				continue
-			}
-			if text := strings.TrimSpace(row[idx]); text != "" {
-				parts = append(parts, text)
-			}
-		}
-	}
-	return joinNonEmpty(parts)
 }
 
 func joinSectionText(sections []VisitSection) string {
@@ -439,21 +573,30 @@ var loadChartExtra = loadVisitChartExtra
 
 func loadVisitChartExtra(ctx context.Context, db *sql.DB, patientID, motID int64) (chartExtra, error) {
 	var general, epidemic, procedures textValue
+	var rec sql.NullString
+	var published bitInt
 	err := db.QueryRowContext(ctx, `
 SELECT
   CAST(OBHIJ_ANAMNEZ AS nvarchar(max)),
   CAST(EPIDANAMNEZ AS nvarchar(max)),
-  CAST(MANIPULQCII AS nvarchar(max))
+  CAST(MANIPULQCII AS nvarchar(max)),
+  ISNULL(REC_STATUS,''),
+  CAST(ISNULL(PUBLISHED, 0) AS int)
 FROM MOTCONSU
-WHERE MOTCONSU_ID = @mid AND PATIENTS_ID = @pid AND ISNULL(REC_STATUS,'') <> 'D'`,
+WHERE MOTCONSU_ID = @mid
+  AND PATIENTS_ID = @pid
+  AND ISNULL(REC_STATUS,'') NOT IN ('D', 'X')`,
 		sql.Named("mid", motID),
 		sql.Named("pid", patientID),
-	).Scan(&general, &epidemic, &procedures)
+	).Scan(&general, &epidemic, &procedures, &rec, &published)
 	if errors.Is(err, sql.ErrNoRows) {
-		return chartExtra{}, nil
+		return chartExtra{}, errChartUnavailable
 	}
 	if err != nil {
 		return chartExtra{}, fmt.Errorf("visit anamnesis: %w", errors.Join(ErrVisitSchema, err))
+	}
+	if !chartPublished(rec.String, published == 1) {
+		return chartExtra{}, errChartUnavailable
 	}
 	return chartExtra{
 		GeneralAnamnesis: trimText(general),

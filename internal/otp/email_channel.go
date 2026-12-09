@@ -27,6 +27,9 @@ func NewEmailChannel(cfg config.SMTPConfig) EmailChannel {
 func (c EmailChannel) Name() string { return "email" }
 
 func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) error {
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	host := c.cfg.Host
 	port := c.cfg.Port
 	if host == "" || port == 0 {
@@ -70,7 +73,7 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
 	// custom dialer for timeouts
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("smtp dial: %w", err)
@@ -108,10 +111,12 @@ func (c EmailChannel) Send(ctx context.Context, patient Patient, code string) er
 	defer client.Close()
 
 	if c.cfg.TLSMode == "starttls" {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-				return fmt.Errorf("smtp starttls: %w", err)
-			}
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return fmt.Errorf("smtp starttls: unsupported")
+		}
+		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
 		}
 	}
 

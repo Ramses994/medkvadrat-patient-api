@@ -73,6 +73,52 @@ func TestEmailChannel_SendStopsOnCancel(t *testing.T) {
 	}
 }
 
+func TestEmailChannel_StartTLSRequiredBeforeData(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sawData := make(chan struct{}, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, err := c.Write([]byte("220 ready\r\n")); err != nil {
+			return
+		}
+		br := bufio.NewReader(c)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			cmd := strings.ToUpper(strings.TrimSpace(line))
+			if strings.HasPrefix(cmd, "DATA") {
+				sawData <- struct{}{}
+				return
+			}
+			if _, err := c.Write([]byte("250 ok\r\n")); err != nil {
+				return
+			}
+		}
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	ch := NewEmailChannel(config.SMTPConfig{Host: host, Port: port, FromEmail: "from@example.test", TLSMode: "starttls"})
+	err = ch.Send(context.Background(), Patient{Email: "user@example.test"}, "123456")
+	if err == nil || !strings.Contains(err.Error(), "starttls") {
+		t.Fatalf("err=%v", err)
+	}
+	select {
+	case <-sawData:
+		t.Fatal("the letter must not be sent without STARTTLS")
+	default:
+	}
+}
+
 func TestEmailChannel_QuitEOFAfterDataAccepted(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

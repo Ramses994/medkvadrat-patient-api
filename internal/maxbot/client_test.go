@@ -27,6 +27,23 @@ func TestDeliver_OK(t *testing.T) {
 	}
 }
 
+func TestDeliver_OKRequiresDelivered(t *testing.T) {
+	for _, body := range []string{
+		`{"success":true,"data":{"delivered":false,"patient_id":11,"user_id":42}}`,
+		`{"success":false,"data":{"delivered":true,"patient_id":11,"user_id":42}}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		c := &Client{BaseURL: srv.URL, Token: "tok", HTTP: srv.Client()}
+		_, err := c.Deliver(context.Background(), "79990000000", "123456", 300, []int64{11})
+		srv.Close()
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("body %s err=%v", body, err)
+		}
+	}
+}
+
 func TestDeliver_NotLinked(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

@@ -73,6 +73,29 @@ VALUES(@rid, @phone, @hash, @cand, @att, @exp, @ver, @sel, @wl, @fmt, @mode)`,
 	return nil
 }
 
+// SetCandidates replaces the profiles on a request that was created before delivery.
+func (r *Repo) SetCandidates(ctx context.Context, requestID, codeHash, candidates string) error {
+	res, err := r.db.ExecContext(ctx, `
+UPDATE otp_requests
+SET code_hash = @hash, candidates = @cand
+WHERE request_id = @rid AND used_at IS NULL`,
+		sql.Named("rid", requestID),
+		sql.Named("hash", codeHash),
+		sql.Named("cand", candidates),
+	)
+	if err != nil {
+		return fmt.Errorf("update otp request: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update otp request: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("update otp request: missing")
+	}
+	return nil
+}
+
 func (r *Repo) Delete(ctx context.Context, requestID string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM otp_requests WHERE request_id = @rid`, sql.Named("rid", requestID))
 	return err
