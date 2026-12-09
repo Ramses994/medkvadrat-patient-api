@@ -1,12 +1,15 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 )
 
 func TestVisitResult_OK(t *testing.T) {
@@ -44,5 +47,51 @@ func TestVisitResult_ACLForeignPlanning(t *testing.T) {
 	h.VisitResult(w, r)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+type visitBillingSvc struct{ fakeMeSvc }
+
+func (visitBillingSvc) MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error) {
+	return repo.VisitResult{
+		PlanningID:  planningID,
+		StartsAt:    "2026-09-02 11:00",
+		Arrived:     true,
+		HasProtocol: true,
+		SummaryText: "осмотр",
+		Sections:    []repo.VisitSection{{Key: "exam", Title: "Осмотр", Text: "осмотр"}},
+		Services: []repo.VisitService{{
+			BillDetID: 1, BillID: 2, Name: "Криодеструкция бородавки", Quantity: 1,
+			TotalPrice: 2500, PriceToPay: 0, PaymentStatus: "paid", IsPaid: true, PaymentLabel: "Оплачено",
+		}},
+		Referrals: []repo.VisitReferral{{
+			PatdirecID: 77, Text: "ОАК", StatusLabel: "Создано", CreatedAt: "2026-07-08 10:00:00",
+		}},
+	}, nil
+}
+
+func TestVisitResult_ServicesAndReferralsJSON(t *testing.T) {
+	h := MeHandler{Svc: visitBillingSvc{}}
+	r := httptest.NewRequest(http.MethodGet, "/api/me/visits/55/result", nil)
+	r.SetPathValue("planning_id", "55")
+	r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+	w := httptest.NewRecorder()
+	h.VisitResult(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, need := range []string{
+		`"fm_billdet_id":1`, `"payment_status":"paid"`, `"is_paid":true`,
+		`"patdirec_id":77`, `"status_label":"Создано"`,
+	} {
+		if !strings.Contains(body, need) {
+			t.Fatalf("missing %s in %s", need, body)
+		}
+	}
+	for _, leak := range []string{"%v", "%q", "@", "+7"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("leak %q", leak)
+		}
 	}
 }

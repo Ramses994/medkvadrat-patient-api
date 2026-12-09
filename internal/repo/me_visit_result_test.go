@@ -17,6 +17,12 @@ func init() {
 	loadChartExtra = func(context.Context, *sql.DB, int64, int64) (chartExtra, error) {
 		return chartExtra{}, nil
 	}
+	loadVisitServices = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime) ([]VisitService, error) {
+		return nil, nil
+	}
+	loadVisitReferrals = func(context.Context, *sql.DB, int64, int64, int64, sql.NullTime) ([]VisitReferral, error) {
+		return nil, nil
+	}
 }
 
 func TestVisitResultByPlanningID_OwnerMismatch(t *testing.T) {

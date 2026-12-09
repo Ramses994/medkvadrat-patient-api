@@ -181,18 +181,40 @@ type meVisitSectionDTO struct {
 	Text  string `json:"text"`
 }
 
+type meVisitServiceDTO struct {
+	BillDetID     int64   `json:"fm_billdet_id"`
+	BillID        int64   `json:"fm_bill_id"`
+	Name          string  `json:"name"`
+	Quantity      float64 `json:"quantity"`
+	TotalPrice    float64 `json:"total_price"`
+	PriceToPay    float64 `json:"price_to_pay"`
+	PaymentStatus string  `json:"payment_status"`
+	IsPaid        bool    `json:"is_paid"`
+	PaymentLabel  string  `json:"payment_label"`
+}
+
+type meVisitReferralDTO struct {
+	PatdirecID  int64  `json:"patdirec_id"`
+	Text        string `json:"text"`
+	StatusLabel string `json:"status_label"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	ReadyAt     string `json:"ready_at,omitempty"`
+}
+
 type meVisitResultDTO struct {
-	PlanningID    int64               `json:"planning_id"`
-	StartsAt      string              `json:"starts_at"`
-	Branch        *meBranchDTO        `json:"branch,omitempty"`
-	Doctor        *meDoctorDTO        `json:"doctor,omitempty"`
-	ExamName      *string             `json:"exam_name,omitempty"`
-	Arrived       bool                `json:"arrived"`
-	HasProtocol   bool                `json:"has_protocol"`
-	ProtocolLabel string              `json:"protocol_label,omitempty"`
-	SummaryText   string              `json:"summary_text,omitempty"`
-	Sections      []meVisitSectionDTO `json:"sections,omitempty"`
-	EmptyMessage  string              `json:"empty_message,omitempty"`
+	PlanningID    int64                 `json:"planning_id"`
+	StartsAt      string                `json:"starts_at"`
+	Branch        *meBranchDTO          `json:"branch,omitempty"`
+	Doctor        *meDoctorDTO          `json:"doctor,omitempty"`
+	ExamName      *string               `json:"exam_name,omitempty"`
+	Arrived       bool                  `json:"arrived"`
+	HasProtocol   bool                  `json:"has_protocol"`
+	ProtocolLabel string                `json:"protocol_label,omitempty"`
+	SummaryText   string                `json:"summary_text,omitempty"`
+	Sections      []meVisitSectionDTO  `json:"sections,omitempty"`
+	Services      []meVisitServiceDTO  `json:"services"`
+	Referrals     []meVisitReferralDTO `json:"referrals"`
+	EmptyMessage  string               `json:"empty_message,omitempty"`
 }
 
 func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +251,8 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 		HasProtocol:   row.HasProtocol,
 		ProtocolLabel: row.ProtocolLabel,
 		SummaryText:   row.SummaryText,
+		Services:      []meVisitServiceDTO{},
+		Referrals:     []meVisitReferralDTO{},
 	}
 	if row.BranchID > 0 || row.BranchCode != "" {
 		out.Branch = &meBranchDTO{ID: row.BranchID, Name: row.BranchCode}
@@ -257,6 +281,34 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 	if !row.HasProtocol || strings.TrimSpace(row.SummaryText) == "" || len(out.Sections) == 0 {
 		out.EmptyMessage = "Результат приёма пока не заполнен в медицинской карте."
 		out.Sections = nil
+	}
+	if len(row.Services) > 0 {
+		out.Services = make([]meVisitServiceDTO, 0, len(row.Services))
+		for _, svc := range row.Services {
+			out.Services = append(out.Services, meVisitServiceDTO{
+				BillDetID:     svc.BillDetID,
+				BillID:        svc.BillID,
+				Name:          svc.Name,
+				Quantity:      svc.Quantity,
+				TotalPrice:    svc.TotalPrice,
+				PriceToPay:    svc.PriceToPay,
+				PaymentStatus: svc.PaymentStatus,
+				IsPaid:        svc.IsPaid,
+				PaymentLabel:  svc.PaymentLabel,
+			})
+		}
+	}
+	if len(row.Referrals) > 0 {
+		out.Referrals = make([]meVisitReferralDTO, 0, len(row.Referrals))
+		for _, ref := range row.Referrals {
+			out.Referrals = append(out.Referrals, meVisitReferralDTO{
+				PatdirecID:  ref.PatdirecID,
+				Text:        ref.Text,
+				StatusLabel: ref.StatusLabel,
+				CreatedAt:   ref.CreatedAt,
+				ReadyAt:     ref.ReadyAt,
+			})
+		}
 	}
 	response.OK(w, out)
 }
