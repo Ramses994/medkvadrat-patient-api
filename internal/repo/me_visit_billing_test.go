@@ -25,6 +25,7 @@ func TestClassifyServicePayment(t *testing.T) {
 		{"is_pay_full", servicePayFlags{IsPayFull: true, Total: nf(100), ToPay: nf(0)}, "paid", true},
 		{"paid_by_amount", servicePayFlags{Total: nf(100), ToPay: nf(100), PaidAmount: 100}, "paid", true},
 		{"partial_pay", servicePayFlags{Total: nf(100), ToPay: nf(40), PaidAmount: 60}, "unpaid", false},
+		{"partial_zero_due", servicePayFlags{Total: nf(100), ToPay: nf(0), PaidAmount: 40}, "unpaid", false},
 		{"any_payment_not_enough", servicePayFlags{Total: nf(100), ToPay: nf(100), PaidAmount: 10}, "unpaid", false},
 		{"zero_due_with_total", servicePayFlags{Total: nf(1500), ToPay: nf(0)}, "paid", true},
 		{"free_zero", servicePayFlags{Total: nf(0), ToPay: nf(0)}, "free", false},
@@ -32,7 +33,7 @@ func TestClassifyServicePayment(t *testing.T) {
 		{"unpaid", servicePayFlags{Total: nf(2000), ToPay: nf(2000)}, "unpaid", false},
 		{"null_amounts", servicePayFlags{}, "unknown", false},
 		{"null_total_zero_due", servicePayFlags{ToPay: nf(0)}, "unknown", false},
-		{"null_total_with_due", servicePayFlags{ToPay: nf(50), PaidAmount: 10}, "unpaid", false},
+		{"null_total_with_due", servicePayFlags{ToPay: nf(50), PaidAmount: 10}, "unknown", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,13 +73,15 @@ func TestLoadVisitServicesDB_PaymentVariants(t *testing.T) {
 		AddRow(int64(4), int64(12), "Отменённая услуга", 1.0, 500.0, 500.0, int64(1), int64(0), int64(0), int64(0), 0.0, int64(0)).
 		AddRow(int64(5), int64(13), "Оплата через FM_PAYMENTS", 1.0, 800.0, 800.0, int64(0), int64(0), int64(0), int64(0), 800.0, int64(0)).
 		AddRow(int64(6), int64(14), "Частичная оплата", 1.0, 1000.0, 400.0, int64(0), int64(0), int64(0), int64(0), 600.0, int64(0)).
-		AddRow(int64(7), int64(15), "Суммы неизвестны", 1.0, nil, nil, int64(0), int64(0), int64(0), int64(0), 0.0, int64(0)))
+		AddRow(int64(7), int64(15), "Частичная при нулевой доплате", 1.0, 1000.0, 0.0, int64(0), int64(0), int64(0), int64(0), 400.0, int64(0)).
+		AddRow(int64(8), int64(16), "Суммы неизвестны", 1.0, nil, nil, int64(0), int64(0), int64(0), int64(0), 0.0, int64(0)).
+		AddRow(int64(9), int64(17), "Нет total при due", 1.0, nil, 50.0, int64(0), int64(0), int64(0), int64(0), 10.0, int64(0)))
 
 	got, err := loadVisitServicesDB(context.Background(), db, 7, 55, 0, sql.NullTime{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 7 {
+	if len(got) != 9 {
 		t.Fatalf("n=%d", len(got))
 	}
 	if got[0].PaymentStatus != "paid" || !got[0].IsPaid || got[0].Name != "Криодеструкция бородавки" {
@@ -99,8 +102,14 @@ func TestLoadVisitServicesDB_PaymentVariants(t *testing.T) {
 	if got[5].PaymentStatus != "unpaid" || got[5].IsPaid {
 		t.Fatalf("partial %+v", got[5])
 	}
-	if got[6].PaymentStatus != "unknown" {
-		t.Fatalf("null sums %+v", got[6])
+	if got[6].PaymentStatus != "unpaid" || got[6].IsPaid {
+		t.Fatalf("partial zero due %+v", got[6])
+	}
+	if got[7].PaymentStatus != "unknown" || got[7].TotalPrice != nil || got[7].PriceToPay != nil {
+		t.Fatalf("null sums %+v", got[7])
+	}
+	if got[8].PaymentStatus != "unknown" || got[8].TotalPrice != nil || got[8].PriceToPay == nil {
+		t.Fatalf("null total with due %+v", got[8])
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -307,14 +316,46 @@ func TestPlanningVisitDayUniqueDB(t *testing.T) {
 	}
 	defer db.Close()
 	day := sql.NullTime{Valid: true, Time: time.Date(2026, 9, 2, 0, 0, 0, 0, time.Local)}
-	mock.ExpectQuery(`(?s)COUNT_BIG\(\*\)[\s\S]*FROM PLANNING p`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
+	mock.ExpectQuery(`(?s)COUNT_BIG\(\*\)[\s\S]*FROM PLANNING p[\s\S]*DATE_CONS`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
 	ok, err := planningVisitDayUniqueDB(context.Background(), db, 7, 55, day)
 	if err != nil || !ok {
 		t.Fatalf("unique=%v err=%v", ok, err)
 	}
-	mock.ExpectQuery(`(?s)COUNT_BIG\(\*\)[\s\S]*FROM PLANNING p`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(2))
+	mock.ExpectQuery(`(?s)COUNT_BIG\(\*\)[\s\S]*FROM PLANNING p[\s\S]*DATE_CONS`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(2))
 	ok, err = planningVisitDayUniqueDB(context.Background(), db, 7, 55, day)
 	if err != nil || ok {
 		t.Fatalf("unique=%v err=%v", ok, err)
+	}
+}
+
+func TestVisitCalendarDayExpr_CountsDateConsWithoutHeure(t *testing.T) {
+	if !strings.Contains(visitCalendarDayExpr, "DATE_CONS") {
+		t.Fatal("DATE_CONS required for calendar day")
+	}
+	if strings.Contains(visitCalendarDayExpr, "HEURE") {
+		t.Fatal("calendar day must not require HEURE")
+	}
+}
+
+func TestLoadVisitServicesDB_DateFallbackOffWhenDayNotUnique(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	day := sql.NullTime{Valid: true, Time: time.Date(2026, 9, 2, 0, 0, 0, 0, time.Local)}
+	// dayUnique=false: unlinked same-day bills must not attach to the timed visit.
+	mock.ExpectQuery(`(?s)FROM FM_BILLDET d[\s\S]*@day_unique`).WillReturnRows(sqlmock.NewRows([]string{
+		"DET", "BILL", "NAME", "CNT", "TOTAL", "TOPAY", "CANCEL", "AUTO", "FREE", "PAYFULL", "PAIDAMT", "PAYBAD",
+	}).AddRow(int64(1), int64(10), "Привязанная услуга", 1.0, 100.0, 0.0, int64(0), int64(0), int64(0), int64(1), 0.0, int64(0)))
+	got, err := loadVisitServicesDB(context.Background(), db, 7, 55, 0, day, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "Привязанная услуга" {
+		t.Fatalf("%+v", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

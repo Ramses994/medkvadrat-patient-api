@@ -305,6 +305,14 @@ const visitAnchorExpr = `(CASE
   ELSE NULL
 END)`
 
+// visitCalendarDayExpr is the calendar day of a booking for day-uniqueness checks.
+// DATE_START wins; otherwise DATE_CONS counts even when HEURE is missing or invalid.
+const visitCalendarDayExpr = `(CASE
+  WHEN p.DATE_START IS NOT NULL THEN CAST(p.DATE_START AS date)
+  WHEN p.DATE_CONS IS NOT NULL THEN CAST(p.DATE_CONS AS date)
+  ELSE NULL
+END)`
+
 // visitInSlotSQL is the same half-open comparison in the forward and reverse search.
 const visitInSlotSQL = `
   ` + visitAnchorExpr + ` IS NOT NULL

@@ -15,9 +15,9 @@ type VisitService struct {
 	BillID        int64
 	Name          string
 	Quantity      float64
-	TotalPrice    float64
-	PriceToPay    float64
-	PaymentStatus string // paid | unpaid | free | cancelled | unknown
+	TotalPrice    *float64 // nil preserves SQL NULL through JSON
+	PriceToPay    *float64 // nil preserves SQL NULL through JSON
+	PaymentStatus string   // paid | unpaid | free | cancelled | unknown
 	IsPaid        bool
 	PaymentLabel  string
 }
@@ -61,6 +61,13 @@ func classifyServicePayment(f servicePayFlags) (status string, isPaid bool, labe
 	if paidByAmount {
 		return "paid", true, "Оплачено"
 	}
+	// Partial net payment must win over a zero PRICE_TO_PAY before that branch marks paid.
+	partialPay := f.Total.Valid && f.Total.Float64 > 0 &&
+		f.PaidAmount > payAmountEpsilon &&
+		f.PaidAmount+payAmountEpsilon < f.Total.Float64
+	if partialPay {
+		return "unpaid", false, "Не оплачено"
+	}
 	if f.ToPay.Valid && f.ToPay.Float64 == 0 && f.Total.Valid && f.Total.Float64 > 0 {
 		return "paid", true, "Оплачено"
 	}
@@ -68,6 +75,9 @@ func classifyServicePayment(f servicePayFlags) (status string, isPaid bool, labe
 		return "free", false, "Без оплаты"
 	}
 	if f.ToPay.Valid && f.ToPay.Float64 > 0 {
+		if !f.Total.Valid {
+			return "unknown", false, "Статус оплаты неизвестен"
+		}
 		return "unpaid", false, "Не оплачено"
 	}
 	return "unknown", false, "Статус оплаты неизвестен"
@@ -229,10 +239,12 @@ ORDER BY d.FM_BILLDET_ID`,
 			PaymentLabel:  label,
 		}
 		if total.Valid {
-			item.TotalPrice = total.Float64
+			v := total.Float64
+			item.TotalPrice = &v
 		}
 		if toPay.Valid {
-			item.PriceToPay = toPay.Float64
+			v := toPay.Float64
+			item.PriceToPay = &v
 		}
 		out = append(out, item)
 	}
@@ -335,8 +347,8 @@ SELECT COUNT_BIG(*)
 FROM PLANNING p
 WHERE p.PATIENTS_ID = @pid
   AND ISNULL(p.STATUS, 0) = 0
-  AND `+visitAnchorExpr+` IS NOT NULL
-  AND CAST(`+visitAnchorExpr+` AS date) = @visit_day`,
+  AND `+visitCalendarDayExpr+` IS NOT NULL
+  AND `+visitCalendarDayExpr+` = @visit_day`,
 		sql.Named("pid", patientID),
 		sql.Named("visit_day", nullDate(visitDay)),
 	).Scan(&n)

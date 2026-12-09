@@ -182,15 +182,15 @@ type meVisitSectionDTO struct {
 }
 
 type meVisitServiceDTO struct {
-	BillDetID     int64   `json:"fm_billdet_id"`
-	BillID        int64   `json:"fm_bill_id"`
-	Name          string  `json:"name"`
-	Quantity      float64 `json:"quantity"`
-	TotalPrice    float64 `json:"total_price"`
-	PriceToPay    float64 `json:"price_to_pay"`
-	PaymentStatus string  `json:"payment_status"`
-	IsPaid        bool    `json:"is_paid"`
-	PaymentLabel  string  `json:"payment_label"`
+	BillDetID     int64    `json:"fm_billdet_id"`
+	BillID        int64    `json:"fm_bill_id"`
+	Name          string   `json:"name"`
+	Quantity      float64  `json:"quantity"`
+	TotalPrice    *float64 `json:"total_price"`
+	PriceToPay    *float64 `json:"price_to_pay"`
+	PaymentStatus string   `json:"payment_status"`
+	IsPaid        bool     `json:"is_paid"`
+	PaymentLabel  string   `json:"payment_label"`
 }
 
 type meVisitReferralDTO struct {
