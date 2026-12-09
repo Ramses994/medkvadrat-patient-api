@@ -489,6 +489,7 @@ def _run_deadline_line_test(
     mid_delay_s: float,
     finish_delay_s: float,
     expect_ok: bool,
+    force_no_epochrealtime: bool = False,
 ) -> int:
     """Send a mid char before the deadline, then finish the line before/after it."""
     if len(marker) < 4:
@@ -497,13 +498,16 @@ def _run_deadline_line_test(
     part1, part2 = marker[:mid], marker[mid:]
     ok_token = b"DEADLINE_BEFORE_OK" if expect_ok else b"DEADLINE_OK"
     fail_token = b"FAIL_EARLY" if expect_ok else b"FAIL_LATE"
+    force_export = (
+        "SMOKE_FORCE_NO_EPOCHREALTIME=1\n" if force_no_epochrealtime else ""
+    )
     if expect_ok:
         script = f"""
 set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
 OTP_PROMPT=1
 SMOKE_OTP_READ_TIMEOUT={timeout_s}
-set +e
+{force_export}set +e
 code="$(smoke_read_otp_code)"
 rc=$?
 set -e
@@ -519,7 +523,7 @@ set -euo pipefail
 source "{root}/dev-smoke-lib.sh"
 OTP_PROMPT=1
 SMOKE_OTP_READ_TIMEOUT={timeout_s}
-set +e
+{force_export}set +e
 code="$(smoke_read_otp_code)"
 rc=$?
 set -e
@@ -597,7 +601,9 @@ fi
     return 0
 
 
-def run_deadline_before_test(root: str, marker: str, rec_path: str) -> int:
+def run_deadline_before_test(
+    root: str, marker: str, rec_path: str, *, force_no_epochrealtime: bool = False
+) -> int:
     """Line finished before the fractional deadline must be accepted."""
     # timeout=1s; mid char at once; finish ~0.3s later (well under deadline).
     return _run_deadline_line_test(
@@ -608,10 +614,13 @@ def run_deadline_before_test(root: str, marker: str, rec_path: str) -> int:
         mid_delay_s=0.05,
         finish_delay_s=0.25,
         expect_ok=True,
+        force_no_epochrealtime=force_no_epochrealtime,
     )
 
 
-def run_deadline_exceeded_test(root: str, marker: str, rec_path: str) -> int:
+def run_deadline_exceeded_test(
+    root: str, marker: str, rec_path: str, *, force_no_epochrealtime: bool = False
+) -> int:
     """Line finished after the fractional deadline must be rejected."""
     # timeout=1s; mid char early; finish after ~1.2s total (> deadline).
     return _run_deadline_line_test(
@@ -622,6 +631,7 @@ def run_deadline_exceeded_test(root: str, marker: str, rec_path: str) -> int:
         mid_delay_s=0.05,
         finish_delay_s=1.15,
         expect_ok=False,
+        force_no_epochrealtime=force_no_epochrealtime,
     )
 
 
@@ -646,6 +656,18 @@ def main() -> int:
         if len(sys.argv) != 5:
             return 2
         return run_deadline_exceeded_test(sys.argv[2], sys.argv[3], sys.argv[4])
+    if len(sys.argv) >= 2 and sys.argv[1] == "--deadline-before-no-epoch":
+        if len(sys.argv) != 5:
+            return 2
+        return run_deadline_before_test(
+            sys.argv[2], sys.argv[3], sys.argv[4], force_no_epochrealtime=True
+        )
+    if len(sys.argv) >= 2 and sys.argv[1] == "--deadline-exceeded-no-epoch":
+        if len(sys.argv) != 5:
+            return 2
+        return run_deadline_exceeded_test(
+            sys.argv[2], sys.argv[3], sys.argv[4], force_no_epochrealtime=True
+        )
     if len(sys.argv) >= 2 and sys.argv[1] in (
         "--sigterm",
         "--sigterm-noecho",

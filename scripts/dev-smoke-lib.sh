@@ -159,14 +159,37 @@ smoke_validate_uint() {
 }
 
 # Fractional wall clock for OTP read deadlines. Prefer EPOCHREALTIME (bash 5+);
-# fall back to integer SECONDS when unavailable.
+# otherwise date/python3/perl. Never fall back to integer SECONDS (whole-second
+# skew). On failure prints only CONFIG (no paths/raw values) and returns 1.
+# SMOKE_FORCE_NO_EPOCHREALTIME=1 skips EPOCHREALTIME for self-tests.
 smoke_now() {
-  if [[ -n "${EPOCHREALTIME-}" ]]; then
+  local ts=""
+  if [[ -z "${SMOKE_FORCE_NO_EPOCHREALTIME-}" && -n "${EPOCHREALTIME-}" ]]; then
     printf '%s\n' "$EPOCHREALTIME"
     return 0
   fi
-  printf '%s\n' "$SECONDS"
-  return 0
+  # GNU date; reject literal %N (non-GNU date).
+  ts="$(date +%s.%N 2>/dev/null || true)"
+  if [[ "$ts" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    printf '%s\n' "$ts"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    ts="$(python3 -c 'import time; print("%.6f" % time.time())' 2>/dev/null || true)"
+    if [[ "$ts" =~ ^[0-9]+\.[0-9]+$ ]]; then
+      printf '%s\n' "$ts"
+      return 0
+    fi
+  fi
+  if command -v perl >/dev/null 2>&1; then
+    ts="$(perl -MTime::HiRes=time -e 'printf "%.6f\n", time' 2>/dev/null || true)"
+    if [[ "$ts" =~ ^[0-9]+\.[0-9]+$ ]]; then
+      printf '%s\n' "$ts"
+      return 0
+    fi
+  fi
+  printf '%s\n' "CONFIG" >&2
+  return 1
 }
 
 smoke_time_add() {
@@ -204,10 +227,10 @@ smoke_read_line_accum() {
   if [[ "$silent" == "1" ]]; then
     read_base=( -rs -n 1 )
   fi
-  now="$(smoke_now)"
+  now="$(smoke_now)" || { _smoke_out=""; return 1; }
   deadline="$(smoke_time_add "$now" "$limit")"
   while true; do
-    now="$(smoke_now)"
+    now="$(smoke_now)" || { _smoke_out=""; return 1; }
     if smoke_time_gt "$now" "$deadline"; then
       break
     fi
@@ -230,7 +253,7 @@ smoke_read_line_accum() {
     if (( rc == 0 )); then
       # bash read -n treats newline as a delimiter and yields an empty chunk.
       if [[ -z "$chunk" || "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
-        now="$(smoke_now)"
+        now="$(smoke_now)" || { _smoke_out=""; return 1; }
         # Accept the line only if the newline arrived at/before the deadline.
         if smoke_time_le "$now" "$deadline"; then
           completed=1
@@ -247,7 +270,7 @@ smoke_read_line_accum() {
     # Timeout / interrupted slice: keep any rare partial char, then continue.
     if [[ -n "$chunk" ]]; then
       if [[ "$chunk" == $'\n' || "$chunk" == $'\r' ]]; then
-        now="$(smoke_now)"
+        now="$(smoke_now)" || { _smoke_out=""; return 1; }
         if smoke_time_le "$now" "$deadline"; then
           completed=1
         fi

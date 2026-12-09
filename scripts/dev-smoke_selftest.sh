@@ -201,6 +201,18 @@ eof_rc=$?
 set -e
 [[ "$eof_rc" -ne 0 && -z "$out" ]] || fail "EOF without newline must not return a code"
 
+# Fractional smoke_now without EPOCHREALTIME (date/python/perl); never SECONDS.
+set +e
+err=$(mktemp)
+out=$(SMOKE_FORCE_NO_EPOCHREALTIME=1 smoke_now 2>"$err")
+now_rc=$?
+set -e
+err_txt=$(cat "$err" 2>/dev/null || true)
+rm -f "$err"
+[[ "$now_rc" -eq 0 && "$out" =~ ^[0-9]+\.[0-9]+$ ]] || fail "smoke_now fallback must yield fractional time"
+[[ "$err_txt" != *CONFIG* ]] || fail "smoke_now fallback unexpectedly CONFIG"
+[[ "$err_txt" != */* && "$err_txt" != *EPOCH* ]] || fail "smoke_now fallback leaked diagnostic text"
+
 # 6) Silent OTP prompt on a pty: entered code must not appear in the session transcript.
 # Requires a Unix pty (Linux CI). Windows Python has no termios — skip there.
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/null 2>&1; then
@@ -328,6 +340,31 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import pty, termios' >/dev/
   rm -f "$rec"
   [[ "$pty_dl_rc" -eq 0 ]] || fail "pty deadline exceeded rc=$pty_dl_rc len=${#dl_transcript}"
   [[ "$dl_transcript" != *lateotp99* ]] || fail "late otp leaked into pty transcript"
+
+  # Same boundaries without EPOCHREALTIME (date/python/perl fractional fallback).
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --deadline-before-no-epoch "$ROOT" "earlyotp2" "$rec"
+  pty_db_rc=$?
+  trap - PIPE
+  set -e
+  db_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_db_rc" -eq 0 ]] || fail "pty deadline before no-epoch rc=$pty_db_rc len=${#db_transcript}"
+  [[ "$db_transcript" != *earlyotp2* ]] || fail "early otp no-epoch leaked into pty transcript"
+
+  rec=$(mktemp)
+  set +e
+  trap '' PIPE
+  python3 "${ROOT}/dev-smoke_pty_test.py" --deadline-exceeded-no-epoch "$ROOT" "lateotp88" "$rec"
+  pty_dl_rc=$?
+  trap - PIPE
+  set -e
+  dl_transcript=$(cat "$rec" 2>/dev/null || true)
+  rm -f "$rec"
+  [[ "$pty_dl_rc" -eq 0 ]] || fail "pty deadline exceeded no-epoch rc=$pty_dl_rc len=${#dl_transcript}"
+  [[ "$dl_transcript" != *lateotp88* ]] || fail "late otp no-epoch leaked into pty transcript"
 else
   echo "selftest note: pty unavailable; otp prompt echo check skipped" >&2
 fi
