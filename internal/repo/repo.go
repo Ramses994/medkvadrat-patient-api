@@ -1,6 +1,9 @@
 package repo
 
-import "database/sql"
+import (
+	"database/sql"
+	"os"
+)
 
 type Repos struct {
 	Patient  *PatientRepo
@@ -20,6 +23,9 @@ func New(db *sql.DB) Repos {
 		Motconsu: &MotconsuRepo{db: db},
 		Health:   &HealthRepo{db: db},
 		Catalog:  &CatalogRepo{db: db},
-		Me:       &MeRepo{db: db},
+		Me: &MeRepo{
+			db:        db,
+			diskRoots: ParseVirtualDiskRoots(os.Getenv("LK_VIRTUAL_DISK_ROOTS")),
+		},
 	}
 }

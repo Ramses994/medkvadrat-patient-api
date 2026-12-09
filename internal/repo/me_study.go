@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -12,16 +15,49 @@ import (
 // ErrStudyNotFound means the attachment is missing, empty, or not owned by the patient.
 var ErrStudyNotFound = errors.New("study not found")
 
+// ErrStudyUnavailable means metadata is visible but bytes cannot be read safely
+// (no allowlisted virtual-disk root, or the file cannot be opened without leaking details).
+var ErrStudyUnavailable = errors.New("study unavailable")
+
 const studyPDFMaxBytes = 12 << 20
 
-const studyListSQL = `
+// File-based Medialog IMAGES (FileName + VIRTUAL_DISKS_ID), no IMAGE/NAME/EXT columns.
+const studyListSQLFile = `
+SELECT TOP 100
+  Images_ID,
+  ISNULL(CAST(FileName AS varchar(200)), ''),
+  CASE
+    WHEN LOWER(ISNULL(FileName, '')) LIKE '%.pdf' THEN 'pdf'
+    ELSE ''
+  END,
+  ISNULL(VIRTUAL_DISKS_ID, 0)
+FROM dbo.IMAGES
+WHERE PATIENTS_ID = @pid
+  AND ISNULL(PUBLISHED, 0) = 1
+  AND ISNULL(ExternalFile, 0) = 0
+  AND LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
+ORDER BY Images_ID DESC`
+
+const studyMetaSQLFile = `
+SELECT
+  ISNULL(CAST(FileName AS varchar(200)), ''),
+  ISNULL(VIRTUAL_DISKS_ID, 0),
+  CAST(ISNULL(ExternalFile, 0) AS int),
+  CAST(ISNULL(PUBLISHED, 0) AS int)
+FROM dbo.IMAGES
+WHERE Images_ID = @id
+  AND PATIENTS_ID = @pid`
+
+// Classic blob schema kept for older catalogs that still expose IMAGE/NAME/EXT.
+const studyListSQLBlob = `
 SELECT TOP 100
   IMAGES_ID,
   ISNULL(CAST(NAME AS varchar(200)), ''),
   CASE
     WHEN SUBSTRING(IMAGE, 1, 5) = 0x255044462D THEN 'pdf'
     ELSE ISNULL(CAST(EXT AS varchar(16)), '')
-  END
+  END,
+  CAST(0 AS int)
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
@@ -33,7 +69,7 @@ WHERE PATIENTS_ID = @pid
   )
 ORDER BY IMAGES_ID DESC`
 
-const studyPDFSQL = `
+const studyPDFSQLBlob = `
 SELECT CASE
   WHEN DATALENGTH(IMAGE) BETWEEN 1 AND @max THEN IMAGE
   ELSE NULL
@@ -44,13 +80,27 @@ WHERE IMAGES_ID = @id
   AND ISNULL(PUBLISHED, 0) = 1
   AND ISNULL(ExternalFile, 0) = 0`
 
+type studyMode int
+
+const (
+	studyModeUnavailable studyMode = iota
+	studyModeBlob
+	studyModeFile
+)
+
 type studySQL struct {
 	list string
-	pdf  string
+	pdf  string // blob read; empty for file mode
+	meta string // file-mode metadata
+	mode studyMode
 }
 
-func defaultStudySQL() studySQL {
-	return studySQL{list: studyListSQL, pdf: studyPDFSQL}
+func defaultStudySQLFile() studySQL {
+	return studySQL{list: studyListSQLFile, meta: studyMetaSQLFile, mode: studyModeFile}
+}
+
+func defaultStudySQLBlob() studySQL {
+	return studySQL{list: studyListSQLBlob, pdf: studyPDFSQLBlob, mode: studyModeBlob}
 }
 
 // Study is a patient-owned PDF attachment. Title is a fixed label, never a filename.
@@ -76,9 +126,9 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	defer rows.Close()
 	out := make([]Study, 0)
 	for rows.Next() {
-		var id int64
+		var id, diskID int64
 		var name, ext string
-		if err := rows.Scan(&id, &name, &ext); err != nil {
+		if err := rows.Scan(&id, &name, &ext, &diskID); err != nil {
 			return nil, fmt.Errorf("visit studies: %w", err)
 		}
 		if id <= 0 || !looksPDF(name, ext) {
@@ -95,6 +145,7 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 
 // StudyPDF returns PDF bytes for one attachment owned by patientID.
 // A missing, empty, oversized, or non-PDF payload is ErrStudyNotFound.
+// When the stand has no allowlisted virtual-disk root, file-mode reads return ErrStudyUnavailable.
 func (r *MeRepo) StudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {
 	if patientID <= 0 || studyID <= 0 {
 		return nil, ErrStudyNotFound
@@ -103,8 +154,19 @@ func (r *MeRepo) StudyPDF(ctx context.Context, patientID, studyID int64) ([]byte
 	if err != nil {
 		return nil, fmt.Errorf("visit study pdf: %w", err)
 	}
+	switch plan.mode {
+	case studyModeBlob:
+		return r.studyPDFBlob(ctx, plan, patientID, studyID)
+	case studyModeFile:
+		return r.studyPDFFile(ctx, plan, patientID, studyID)
+	default:
+		return nil, ErrStudyNotFound
+	}
+}
+
+func (r *MeRepo) studyPDFBlob(ctx context.Context, plan studySQL, patientID, studyID int64) ([]byte, error) {
 	var blob []byte
-	err = r.db.QueryRowContext(ctx, plan.pdf,
+	err := r.db.QueryRowContext(ctx, plan.pdf,
 		sql.Named("max", studyPDFMaxBytes),
 		sql.Named("id", studyID),
 		sql.Named("pid", patientID),
@@ -119,6 +181,67 @@ func (r *MeRepo) StudyPDF(ctx context.Context, patientID, studyID int64) ([]byte
 		return nil, ErrStudyNotFound
 	}
 	return blob, nil
+}
+
+func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, studyID int64) ([]byte, error) {
+	var name string
+	var diskID int64
+	var external, published bitInt
+	err := r.db.QueryRowContext(ctx, plan.meta,
+		sql.Named("id", studyID),
+		sql.Named("pid", patientID),
+	).Scan(&name, &diskID, &external, &published)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrStudyNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("visit study pdf: %w", err)
+	}
+	if published != 1 || external != 0 || !looksPDF(name, filepathExt(name)) {
+		return nil, ErrStudyNotFound
+	}
+	root, ok := r.diskRoot(diskID)
+	if !ok {
+		return nil, ErrStudyUnavailable
+	}
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil, ErrStudyNotFound
+	}
+	// Join under the allowlisted root only; never log the resulting path.
+	full := filepath.Join(root, base)
+	rel, err := filepath.Rel(root, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, ErrStudyNotFound
+	}
+	info, err := os.Stat(full)
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > studyPDFMaxBytes {
+		return nil, ErrStudyUnavailable
+	}
+	blob, err := os.ReadFile(full)
+	if err != nil {
+		return nil, ErrStudyUnavailable
+	}
+	if !bytesLookLikePDF(blob) {
+		return nil, ErrStudyNotFound
+	}
+	return blob, nil
+}
+
+func (r *MeRepo) diskRoot(diskID int64) (string, bool) {
+	if r == nil || diskID <= 0 || len(r.diskRoots) == 0 {
+		return "", false
+	}
+	root, ok := r.diskRoots[diskID]
+	if !ok || strings.TrimSpace(root) == "" {
+		return "", false
+	}
+	return root, true
+}
+
+func filepathExt(name string) string {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(strings.TrimSpace(name))), ".")
+	return ext
 }
 
 func looksPDF(name, ext string) bool {
@@ -158,7 +281,7 @@ var (
 )
 
 // loadStudySQL reads dbo.IMAGES columns once and keeps the PDF query on columns that exist.
-// Tests replace this so sqlmock sees the classic NAME/EXT/IMAGE statement.
+// Tests replace this so sqlmock sees a fixed plan.
 var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
 	studySQLMu.Lock()
 	defer studySQLMu.Unlock()
@@ -177,8 +300,10 @@ var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
 // checked, so the list and the PDF stay empty instead of failing the request.
 func unavailableStudySQL() studySQL {
 	return studySQL{
-		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)) WHERE 1 = 0",
+		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)), CAST(0 AS int) WHERE 1 = 0",
 		pdf:  "SELECT CAST(NULL AS varbinary(8)) WHERE 1 = 0",
+		meta: "SELECT CAST('' AS varchar(200)), CAST(0 AS int), CAST(0 AS int), CAST(0 AS int) WHERE 1 = 0",
+		mode: studyModeUnavailable,
 	}
 }
 
@@ -223,6 +348,8 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	}
 	_, nameOK := cols["NAME"]
 	_, extOK := cols["EXT"]
+	_, fileNameOK := cols["FILENAME"]
+	_, diskOK := cols["VIRTUAL_DISKS_ID"]
 	_, externalOK := cols["EXTERNALFILE"]
 	blob := ""
 	for _, candidate := range []string{"IMAGE", "PICTURE", "IMAGE_DATA", "FILE_DATA", "CONTENT"} {
@@ -234,9 +361,25 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 			break
 		}
 	}
-	if nameOK && extOK && blob == "IMAGE" && externalOK {
-		return defaultStudySQL(), true
+
+	// Real Medialog stand: FileName + VIRTUAL_DISKS_ID, no IMAGE blob.
+	if fileNameOK && blob == "" {
+		list := studyListSQLFile
+		meta := studyMetaSQLFile
+		if !externalOK {
+			list = strings.ReplaceAll(list, "AND ISNULL(ExternalFile, 0) = 0\n", "")
+		}
+		if !diskOK {
+			list = strings.ReplaceAll(list, ",\n  ISNULL(VIRTUAL_DISKS_ID, 0)", ",\n  CAST(0 AS int)")
+			meta = strings.ReplaceAll(meta, "ISNULL(VIRTUAL_DISKS_ID, 0)", "CAST(0 AS int)")
+		}
+		return studySQL{list: list, meta: meta, mode: studyModeFile}, true
 	}
+
+	if nameOK && extOK && blob == "IMAGE" && externalOK {
+		return defaultStudySQLBlob(), true
+	}
+
 	nameExpr := "CAST('' AS varchar(200))"
 	extExpr := "CAST('' AS varchar(16))"
 	var preds []string
@@ -253,6 +396,9 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	} else if extOK {
 		extExpr = "ISNULL(CAST(EXT AS varchar(16)), '')"
 		preds = append(preds, "LOWER(REPLACE(LTRIM(RTRIM(ISNULL(EXT, ''))), '.', '')) = 'pdf'")
+	} else if fileNameOK {
+		nameExpr = "ISNULL(CAST(FileName AS varchar(200)), '')"
+		preds = append(preds, "LOWER(ISNULL(FileName, '')) LIKE '%.pdf'")
 	}
 	if blob != "" {
 		preds = append(preds, "SUBSTRING("+blob+", 1, 5) = 0x255044462D")
@@ -266,10 +412,42 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	if externalOK {
 		where += " AND ISNULL(ExternalFile, 0) = 0"
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + " FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
-	pdf := "SELECT CAST(NULL AS varbinary(8)) FROM dbo.IMAGES WHERE IMAGES_ID = @id AND PATIENTS_ID = @pid AND 1 = 0"
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
 	if blob != "" {
-		pdf = "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
+		pdf := "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
+		return studySQL{list: list, pdf: pdf, mode: studyModeBlob}, true
 	}
-	return studySQL{list: list, pdf: pdf}, true
+	meta := "SELECT " + nameExpr + ", CAST(0 AS int), CAST(0 AS int), CAST(ISNULL(PUBLISHED, 0) AS int) FROM dbo.IMAGES WHERE Images_ID = @id AND PATIENTS_ID = @pid"
+	return studySQL{list: list, meta: meta, mode: studyModeFile}, true
+}
+
+// ParseVirtualDiskRoots parses LK_VIRTUAL_DISK_ROOTS as "id:/abs/path,id2:/abs/path2".
+// Paths are never logged by callers; invalid entries are skipped.
+func ParseVirtualDiskRoots(raw string) map[int64]string {
+	out := map[int64]string{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idStr, path, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(idStr), 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		path = strings.TrimSpace(path)
+		// Accept Unix roots even when unit tests run on Windows; Windows drive roots stay IsAbs.
+		if path == "" || (!filepath.IsAbs(path) && !strings.HasPrefix(path, "/")) {
+			continue
+		}
+		clean := filepath.Clean(path)
+		if clean == string(filepath.Separator) {
+			continue
+		}
+		out[id] = clean
+	}
+	return out
 }

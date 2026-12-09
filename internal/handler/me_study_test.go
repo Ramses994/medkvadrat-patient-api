@@ -11,12 +11,19 @@ import (
 	"testing"
 
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
 )
 
 type studyErrSvc struct{ fakeMeSvc }
 
 func (studyErrSvc) MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {
 	return nil, errors.New("dial tcp 10.1.1.9:1433 login failed for user sa password secret")
+}
+
+type studyUnavailableSvc struct{ fakeMeSvc }
+
+func (studyUnavailableSvc) MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {
+	return nil, repo.ErrStudyUnavailable
 }
 
 func TestStudyFile_InlineNoStore(t *testing.T) {
@@ -86,6 +93,29 @@ func TestStudyFile_DBErrorLogHasNoRaw(t *testing.T) {
 		}
 	}
 	if !strings.Contains(logText, "study_read") || !strings.Contains(logText, "patient_id=1548055") {
+		t.Fatalf("log %s", logText)
+	}
+}
+
+func TestStudyFile_UnavailableWithoutDisk(t *testing.T) {
+	var buf bytes.Buffer
+	h := MeHandler{Svc: studyUnavailableSvc{}, Logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	r := httptest.NewRequest(http.MethodGet, "/api/me/studies/7/file", nil)
+	r.SetPathValue("study_id", "7")
+	r = r.WithContext(middleware.WithPatientID(r.Context(), 1548055))
+	w := httptest.NewRecorder()
+	h.StudyFile(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "STUDY_UNAVAILABLE") {
+		t.Fatalf("body %s", w.Body.String())
+	}
+	logText := buf.String()
+	if strings.Contains(logText, "FileName") || strings.Contains(logText, "/data") || strings.Contains(w.Body.String(), "/data") {
+		t.Fatalf("path leak log=%s body=%s", logText, w.Body.String())
+	}
+	if !strings.Contains(logText, "study_read") || !strings.Contains(logText, "study_id=7") {
 		t.Fatalf("log %s", logText)
 	}
 }

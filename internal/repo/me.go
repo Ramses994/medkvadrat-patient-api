@@ -20,7 +20,8 @@ type Profile struct {
 }
 
 type MeRepo struct {
-	db *sql.DB
+	db        *sql.DB
+	diskRoots map[int64]string // virtual_disks_id → absolute root from LK_VIRTUAL_DISK_ROOTS
 }
 
 func (r *MeRepo) Profile(ctx context.Context, patientID int64) (Profile, error) {
