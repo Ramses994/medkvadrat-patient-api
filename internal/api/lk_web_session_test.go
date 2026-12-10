@@ -62,7 +62,7 @@ func (e webEnv) otpRequest(t *testing.T, ids ...int64) string {
 	t.Helper()
 	items := make([]otp.CandidatesItem, 0, len(ids))
 	for _, id := range ids {
-		items = append(items, otp.CandidatesItem{PatientID: id, FullName: "Profile", MaskedEmail: "a***@example.com"})
+		items = append(items, otp.CandidatesItem{PatientID: id, FullName: "Profile"})
 	}
 	hash := otp.HashCodeHMAC(webCode, e.cfg.OTP.HMACSecret)
 	groups, _ := json.Marshal([]otp.AddressGroup{{CodeHash: hash, Candidates: items}})
@@ -121,6 +121,15 @@ func refreshCookie(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
 		}
 	}
 	return found
+}
+
+func selectTokenOf(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	tok, _ := dataOf(t, w)["select_token"].(string)
+	if tok == "" {
+		t.Fatalf("missing select_token in %s", w.Body.String())
+	}
+	return tok
 }
 
 func dataOf(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
@@ -303,8 +312,9 @@ func TestWebSession_SelectPatientSetsCookie(t *testing.T) {
 	if w.Code != http.StatusOK || refreshCookie(t, w) != nil || !strings.Contains(w.Body.String(), "patient_candidates") {
 		t.Fatalf("verify with candidates %d %s", w.Code, w.Body.String())
 	}
+	st := selectTokenOf(t, w)
 	w = e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/select-patient", web: true, origin: webOrigin,
-		body: `{"request_id":"` + rid + `","patient_id":12}`})
+		body: `{"select_token":"` + st + `","patient_id":12}`})
 	if w.Code != http.StatusOK {
 		t.Fatalf("select %d %s", w.Code, w.Body.String())
 	}
@@ -323,7 +333,7 @@ func TestWebSession_ForeignOriginForbidden(t *testing.T) {
 	rid := e.otpRequest(t, 11, 12)
 	routes := []webReq{
 		{method: http.MethodPost, path: "/api/auth/otp/verify", body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`},
-		{method: http.MethodPost, path: "/api/auth/otp/select-patient", body: `{"request_id":"` + rid + `","patient_id":12}`},
+		{method: http.MethodPost, path: "/api/auth/otp/select-patient", body: `{"select_token":"unused","patient_id":12}`},
 		{method: http.MethodPost, path: "/api/auth/refresh", cookie: c.Value},
 		{method: http.MethodPost, path: "/api/auth/logout", cookie: c.Value},
 	}
@@ -374,7 +384,7 @@ func TestWebSession_EmptyOriginsForbidAll(t *testing.T) {
 	rid := e.otpRequest(t, 11, 12)
 	routes := []webReq{
 		{method: http.MethodPost, path: "/api/auth/otp/verify", body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`},
-		{method: http.MethodPost, path: "/api/auth/otp/select-patient", body: `{"request_id":"` + rid + `","patient_id":12}`},
+		{method: http.MethodPost, path: "/api/auth/otp/select-patient", body: `{"select_token":"unused","patient_id":12}`},
 		{method: http.MethodPost, path: "/api/auth/refresh", cookie: c.Value},
 		{method: http.MethodPost, path: "/api/auth/logout", cookie: c.Value},
 	}
@@ -762,8 +772,9 @@ func TestWebSession_AccessTokenOmitsPhone(t *testing.T) {
 	if w.Code != http.StatusOK || refreshCookie(t, w) != nil {
 		t.Fatalf("verify candidates %d %s", w.Code, w.Body.String())
 	}
+	st := selectTokenOf(t, w)
 	w = e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/select-patient", web: true, origin: webOrigin,
-		body: `{"request_id":"` + rid + `","patient_id":12}`})
+		body: `{"select_token":"` + st + `","patient_id":12}`})
 	if w.Code != http.StatusOK {
 		t.Fatalf("select %d %s", w.Code, w.Body.String())
 	}
@@ -803,8 +814,9 @@ func TestMobileSession_AccessTokenKeepsPhone(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("verify candidates %d %s", w.Code, w.Body.String())
 	}
+	st := selectTokenOf(t, w)
 	w = e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/select-patient",
-		body: `{"request_id":"` + rid + `","patient_id":12}`})
+		body: `{"select_token":"` + st + `","patient_id":12}`})
 	if w.Code != http.StatusOK {
 		t.Fatalf("select %d %s", w.Code, w.Body.String())
 	}

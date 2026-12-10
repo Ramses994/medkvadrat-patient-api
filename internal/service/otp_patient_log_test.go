@@ -49,7 +49,7 @@ func TestOTP_StoreFailureLogHasNoRaw(t *testing.T) {
 	if err := lite.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.createOTPRequest(context.Background(), "79990000000", nil, time.Now().Add(time.Minute), false)
+	_, err := s.createOTPRequest(context.Background(), "79990000000", nil, time.Now().Add(time.Minute), false, "email")
 	if err == nil {
 		t.Fatal("expected insert error")
 	}

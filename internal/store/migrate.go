@@ -243,6 +243,18 @@ CREATE TABLE IF NOT EXISTS schedule_call_mark_log (
 	if err := ensureColumn(ctx, db, "otp_requests", "issued_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureColumn(ctx, db, "otp_requests", "select_proof_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "select_proof_expires_at", "DATETIME"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "issued_delivery", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_otp_select_proof ON otp_requests(select_proof_hash)`); err != nil {
+		return fmt.Errorf("otp select proof index: %w", err)
+	}
 	if err := ensureColumn(ctx, db, "refresh_tokens", "issued_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}

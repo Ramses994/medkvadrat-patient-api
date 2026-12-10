@@ -46,7 +46,10 @@ func TestOTP_PilotSelectExpiresAfterSwitchToProd(t *testing.T) {
 		t.Fatalf("verify err=%v candidates=%d", err, len(verified.Candidates))
 	}
 	s.Config.Auth.Mode = "prod"
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11); !isCode(err, 401, "OTP_EXPIRED") {
+	if verified.SelectToken == "" {
+		t.Fatal("missing select_token")
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_EXPIRED") {
 		t.Fatalf("select err=%v", err)
 	}
 	if n := tokenCount(t, lite); n != 0 {

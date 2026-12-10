@@ -82,11 +82,14 @@ func TestOTP_SharedMailboxSelectsOnce(t *testing.T) {
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token issued before the choice")
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22)
+	if verified.SelectToken == "" {
+		t.Fatal("missing select_token")
+	}
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
 		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11); !isCode(err, 401, "OTP_INVALID") {
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_INVALID") {
 		t.Fatalf("second select err=%v", err)
 	}
 	if tokenCount(t, lite) != 1 {
@@ -118,13 +121,16 @@ func TestOTP_SelectRefusesProfileOfAnotherAddress(t *testing.T) {
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token issued before the choice")
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); err == nil || !(isCode(err, 403, "FORBIDDEN") || isCode(err, 401, "OTP_INVALID")) {
+	if verified.SelectToken == "" {
+		t.Fatal("missing select_token")
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); err == nil || !(isCode(err, 403, "FORBIDDEN") || isCode(err, 401, "OTP_INVALID")) {
 		t.Fatalf("other address err=%v", err)
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("other address received a token")
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11)
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 || tokenCount(t, lite) != 1 {
 		t.Fatalf("select err=%v tokens=%d", err, tokenCount(t, lite))
 	}
@@ -157,7 +163,7 @@ func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
 		wg.Add(1)
 		go func(id int64) {
 			defer wg.Done()
-			_, err := s.OTPSelectPatient(context.Background(), res.RequestID, id)
+			_, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, id)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {

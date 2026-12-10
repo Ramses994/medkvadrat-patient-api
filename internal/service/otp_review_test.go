@@ -15,7 +15,7 @@ import (
 
 func TestOTP_OldFormatPendingIsRefused(t *testing.T) {
 	s, lite, _ := otpService(t, nil)
-	cands := `[{"patient_id":11,"full_name":"Profile","masked_email":"a***@example.com"}]`
+	cands := `[{"patient_id":11,"full_name":"Profile"}]`
 	insertOldOTPRow(t, lite, "old-pending", otp.HashCodeHMAC("123456", "test-secret"), cands, false, 0)
 
 	_, err := s.OTPVerify(context.Background(), "old-pending", "123456")
@@ -33,7 +33,8 @@ func TestOTP_OldFormatSelectedIsRefused(t *testing.T) {
 	insertOldOTPRow(t, lite, "old-selected", otp.HashCodeHMAC("123456", "test-secret"), cands, true, 11)
 
 	for _, id := range []int64{11, 22} {
-		if _, err := s.OTPSelectPatient(context.Background(), "old-selected", id); !isCode(err, 401, "OTP_EXPIRED") {
+		// Old rows have no select_proof — selection by legacy request id is refused.
+		if _, err := s.OTPSelectPatient(context.Background(), "old-selected", id); !isCode(err, 401, "OTP_INVALID") {
 			t.Fatalf("select %d err=%v", id, err)
 		}
 	}

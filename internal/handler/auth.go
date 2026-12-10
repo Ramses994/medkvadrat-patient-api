@@ -15,11 +15,11 @@ import (
 type AuthService interface {
 	OTPRequest(ctx context.Context, phone string, ip string, channel string) (OTPRequestResult, error)
 	OTPVerify(ctx context.Context, requestID, code string) (OTPVerifyResult, error)
-	OTPSelectPatient(ctx context.Context, requestID string, patientID int64) (Tokens, error)
+	OTPSelectPatient(ctx context.Context, selectToken string, patientID int64) (Tokens, error)
 	Refresh(ctx context.Context, refresh string) (Tokens, error)
 	Logout(ctx context.Context, refresh string) error
 	WebOTPVerify(ctx context.Context, requestID, code, previousRefresh string) (OTPVerifyResult, error)
-	WebOTPSelectPatient(ctx context.Context, requestID string, patientID int64, previousRefresh string) (Tokens, error)
+	WebOTPSelectPatient(ctx context.Context, selectToken string, patientID int64, previousRefresh string) (Tokens, error)
 	WebRefresh(ctx context.Context, refresh, expectedSession string) (Tokens, error)
 	// WebLogout revokes the cookie session unless expectedSession is set and differs (then ClearCookie is false).
 	WebLogout(ctx context.Context, refresh, expectedSession string) (clearCookie bool, err error)
@@ -71,19 +71,19 @@ type WebTokens struct {
 }
 
 type Candidate struct {
-	PatientID   int64  `json:"patient_id"`
-	FullName    string `json:"full_name"`
-	MaskedEmail string `json:"masked_email"`
+	PatientID int64  `json:"patient_id"`
+	Label     string `json:"label"`
 }
 
 type OTPVerifyResult struct {
 	// If tokens are present -> login complete (single candidate).
-	// If candidates present -> client must call select-patient.
+	// If candidates present -> client must call select-patient with select_token.
 	Access           string      `json:"access,omitempty"`
 	Refresh          string      `json:"refresh,omitempty"`
 	AccessExpiresIn  int         `json:"access_expires_in,omitempty"`
 	RefreshExpiresIn int         `json:"refresh_expires_in,omitempty"`
 	Session          string      `json:"session,omitempty"`
+	SelectToken      string      `json:"select_token,omitempty"`
 	Candidates       []Candidate `json:"patient_candidates,omitempty"`
 }
 
@@ -163,15 +163,15 @@ func (h AuthHandler) OTPVerify(w http.ResponseWriter, r *http.Request) {
 
 func (h AuthHandler) OTPSelectPatient(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		RequestID string `json:"request_id"`
-		PatientID int64  `json:"patient_id"`
+		SelectToken string `json:"select_token"`
+		PatientID   int64  `json:"patient_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		response.Error(w, http.StatusBadRequest, "VALIDATION", "Невалидный JSON")
 		return
 	}
-	if body.RequestID == "" || body.PatientID == 0 {
-		response.Error(w, http.StatusBadRequest, "VALIDATION", "request_id и patient_id обязательны")
+	if strings.TrimSpace(body.SelectToken) == "" || body.PatientID == 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "select_token и patient_id обязательны")
 		return
 	}
 	web := IsWebClient(r)
@@ -182,9 +182,9 @@ func (h AuthHandler) OTPSelectPatient(w http.ResponseWriter, r *http.Request) {
 		if c, cerr := r.Cookie(RefreshCookie); cerr == nil {
 			prev = c.Value
 		}
-		tok, err = h.Svc.WebOTPSelectPatient(r.Context(), body.RequestID, body.PatientID, prev)
+		tok, err = h.Svc.WebOTPSelectPatient(r.Context(), body.SelectToken, body.PatientID, prev)
 	} else {
-		tok, err = h.Svc.OTPSelectPatient(r.Context(), body.RequestID, body.PatientID)
+		tok, err = h.Svc.OTPSelectPatient(r.Context(), body.SelectToken, body.PatientID)
 	}
 	if err != nil {
 		var ae *apperr.AppError

@@ -215,7 +215,7 @@ func Load() (Config, error) {
 			Password:  os.Getenv("SMTP_PASSWORD"),
 			FromName:  strings.TrimSpace(getEnv("SMTP_FROM_NAME", "МедКвадрат")),
 			FromEmail: strings.TrimSpace(getEnv("SMTP_FROM_EMAIL", "")),
-			TLSMode:   strings.ToLower(strings.TrimSpace(getEnv("SMTP_TLS", "starttls"))),
+			TLSMode:   normalizeSMTPTLS(getEnv("SMTP_TLS", "starttls")),
 		},
 		MaxBotInternalURL: strings.TrimSpace(os.Getenv("MAX_BOT_INTERNAL_URL")),
 		BotInternalToken:  strings.TrimSpace(os.Getenv("BOT_INTERNAL_TOKEN")),
@@ -437,6 +437,23 @@ func getEnv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// normalizeSMTPTLS: unset/empty → starttls (Compose default); explicit none/off → plain SMTP (:25 relay).
+func normalizeSMTPTLS(raw string) string {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	switch t {
+	case "":
+		return "starttls"
+	case "none", "off", "false", "0":
+		return "none"
+	case "ssl", "smtps":
+		return "tls"
+	case "start_tls":
+		return "starttls"
+	default:
+		return t
+	}
 }
 
 func firstNonEmpty(a, b string) string {
