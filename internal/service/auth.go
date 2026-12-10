@@ -955,31 +955,42 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 }
 
 func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requestID string, patientID int64, phone, previousRefresh, proofHash string) (handler.Tokens, error) {
-	now := time.Now()
-	tx, err := s.SQLite.BeginTx(ctx, nil)
+	conn, err := s.SQLite.Conn(ctx)
 	if err != nil {
 		return handler.Tokens{}, err
 	}
-	defer tx.Rollback()
-	// Re-check pilot allow on the same TX/conn as Consume (avoids SQLite MaxOpenConns=1 deadlock).
-	if err := s.assertOTPPhoneAllowedOn(ctx, tx, phone); err != nil {
+	defer conn.Close()
+	// BEGIN IMMEDIATE takes the write lock before we sample "now" for TTL checks.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return handler.Tokens{}, err
 	}
-	if err := otp.NewRepo(s.SQLite).Consume(ctx, tx, requestID, patientID, now, proofHash); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	now := time.Now()
+	// Re-check pilot allow on the same conn as Consume (avoids SQLite MaxOpenConns=1 deadlock).
+	if err := s.assertOTPPhoneAllowedOn(ctx, conn, phone); err != nil {
+		return handler.Tokens{}, err
+	}
+	if err := otp.NewRepo(s.SQLite).Consume(ctx, conn, requestID, patientID, now, proofHash); err != nil {
 		return handler.Tokens{}, err
 	}
 	if client == auth.ClientWeb {
-		if err := s.revokeLiveWebCookie(ctx, tx, previousRefresh, now); err != nil {
+		if err := s.revokeLiveWebCookie(ctx, conn, previousRefresh, now); err != nil {
 			return handler.Tokens{}, err
 		}
 	}
-	tok, err := s.issueTokensExec(ctx, tx, client, patientID, phone, "", time.Time{})
+	tok, err := s.issueTokensExec(ctx, conn, client, patientID, phone, "", time.Time{})
 	if err != nil {
 		return handler.Tokens{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return handler.Tokens{}, err
 	}
+	committed = true
 	return tok, nil
 }
 

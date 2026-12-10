@@ -245,17 +245,23 @@ WHERE request_id=@rid AND verified_at IS NULL AND used_at IS NULL`,
 	return n == 1, err
 }
 
+// execer is *sql.Tx or *sql.Conn inside BEGIN IMMEDIATE.
+type execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 // Consume marks the request used and records the profile. It succeeds once, in the caller's transaction.
 // When proofHash is non-empty, the row must still carry that select proof and both expiries must be strictly after t.
 // When proofHash is empty, the row must have no select proof (single-candidate completion).
-func (r *Repo) Consume(ctx context.Context, tx *sql.Tx, requestID string, patientID int64, t time.Time, proofHash string) error {
+// t must be taken after the write lock is held so a wait for BEGIN IMMEDIATE cannot extend a lapsed TTL.
+func (r *Repo) Consume(ctx context.Context, exec execer, requestID string, patientID int64, t time.Time, proofHash string) error {
 	now := t.UTC()
 	var (
 		res sql.Result
 		err error
 	)
 	if proofHash != "" {
-		res, err = tx.ExecContext(ctx, `
+		res, err = exec.ExecContext(ctx, `
 UPDATE otp_requests
 SET used_at=@t, selected_patient=@p, select_proof_hash='', select_proof_expires_at=NULL
 WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
@@ -270,7 +276,7 @@ WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
 			sql.Named("now", now),
 		)
 	} else {
-		res, err = tx.ExecContext(ctx, `
+		res, err = exec.ExecContext(ctx, `
 UPDATE otp_requests
 SET used_at=@t, selected_patient=@p, select_proof_hash='', select_proof_expires_at=NULL
 WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL

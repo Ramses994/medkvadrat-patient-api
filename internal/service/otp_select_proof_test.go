@@ -312,6 +312,65 @@ func TestOTP_SelectProofExactExpiry(t *testing.T) {
 	}
 }
 
+func TestOTP_ConsumeTTLSampledAfterWriteLock(t *testing.T) {
+	s, lite, sent := otpService(t, []otpRow{
+		{id: 11, email: "family@example.com"},
+		{id: 22, email: "family@example.com"},
+	})
+	lite.SetMaxOpenConns(2)
+	if _, err := lite.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	res, err := requestOTP(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
+	if err != nil || verified.SelectToken == "" {
+		t.Fatalf("verify err=%v", err)
+	}
+	exp := time.Now().UTC().Add(250 * time.Millisecond)
+	hash := otp.HashSelectProof(verified.SelectToken)
+	if _, err := lite.Exec(
+		`UPDATE otp_requests SET expires_at=?, select_proof_expires_at=? WHERE select_proof_hash=?`,
+		exp, exp, hash,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	hold, err := lite.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hold.Close() })
+	if _, err := hold.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = hold.ExecContext(context.Background(), "ROLLBACK") })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
+		done <- err
+	}()
+	time.Sleep(400 * time.Millisecond)
+	if _, err := hold.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !isCode(err, 401, "OTP_INVALID") && !isCode(err, 401, "OTP_EXPIRED") {
+			t.Fatalf("select after lock-wait expiry err=%v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("select hung")
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatalf("tokens=%d", tokenCount(t, lite))
+	}
+}
+
 func TestOTP_SelectProofReplacedOnReverify(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{
 		{id: 11, email: "family@example.com"},
