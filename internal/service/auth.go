@@ -223,28 +223,36 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 			recipients = append(recipients, otpMailRecipient{email: g.email, code: codes[i]})
 		}
 		if len(recipients) == 0 {
+			s.cleanupEmailDelivery(ctx, reqID, reservationID)
 			if len(pats) > 0 {
-				s.cleanupEmailDelivery(ctx, reqID, reservationID)
 				s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "email_missing", "request_id", reqID)
 				return handler.OTPRequestResult{}, apperr.New(http.StatusUnprocessableEntity, "EMAIL_MISSING", "В медицинской карте не указан e-mail. Выберите вход через MAX.")
 			}
-		} else if err := s.deliverOTPMail(ctx, otpMailJob{
+			// No adult card / nothing to mail: do not claim email delivery.
+			s.Logger.Info("otp.send.audit", "channel", otpChannelEmail, "outcome", "skipped_no_card")
+			return handler.OTPRequestResult{
+				RequestID: reqID,
+				TTL:       ttl,
+				Message:   otpEmailNoDeliveryMessage,
+				Delivery:  otpDeliveryNone,
+			}, nil
+		}
+		if err := s.deliverOTPMail(ctx, otpMailJob{
 			requestID:     reqID,
 			reservationID: reservationID,
 			recipients:    recipients,
 			expiresAt:     expiresAt,
 		}); err != nil {
 			return handler.OTPRequestResult{}, err
-		} else {
-			mailed = len(recipients) > 0
 		}
+		mailed = true
 	}
 
 	res := handler.OTPRequestResult{
 		RequestID: reqID,
 		TTL:       ttl,
 		Message:   otpSentMessage,
-		Delivery:  "email",
+		Delivery:  otpDeliveryNone,
 	}
 	if usePilotCode {
 		res.Message = otpPilotMessage
@@ -560,8 +568,8 @@ func (s *Services) otpSelectPatient(ctx context.Context, client auth.Client, sel
 	if !addressHasPatient(groups, patientID) {
 		return handler.Tokens{}, apperr.New(http.StatusForbidden, "FORBIDDEN", "Forbidden")
 	}
-	// Allow re-check runs inside consumeAndIssue (same TX as Consume).
-	tok, err := s.consumeAndIssue(ctx, client, row.RequestID, patientID, row.Phone, previousRefresh)
+	// Allow + TTL + proof hash are enforced inside consumeAndIssue (same TX as Consume).
+	tok, err := s.consumeAndIssue(ctx, client, row.RequestID, patientID, row.Phone, previousRefresh, proofHash)
 	if err != nil {
 		if errors.Is(err, otp.ErrConsumed) {
 			return handler.Tokens{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
@@ -577,17 +585,38 @@ func (s *Services) otpSelectPatient(ctx context.Context, client auth.Client, sel
 
 // assertOTPPhoneAllowed re-checks pilot whitelist at login completion (not only at OTP request).
 func (s *Services) assertOTPPhoneAllowed(ctx context.Context, phone string) error {
+	return s.assertOTPPhoneAllowedOn(ctx, s.SQLite, phone)
+}
+
+// assertOTPPhoneAllowedOn runs the allow check on q so it can share an open SQLite transaction.
+func (s *Services) assertOTPPhoneAllowedOn(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, phone string) error {
 	if !s.Config.Auth.WhitelistRequired() {
 		return nil
 	}
 	allowed := inList(s.Config.Auth.PilotWhitelist, phone)
 	if !allowed && s.LKWhitelist != nil {
-		ok, err := s.LKWhitelist.Allows(ctx, s.Config.Auth.PilotWhitelist, phone)
-		if err != nil {
-			s.Logger.Error("lk whitelist lookup failed", "class", "pilot_lk_allow_failed")
-			return apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		type allowOn interface {
+			AllowsOn(ctx context.Context, q interface {
+				QueryRowContext(context.Context, string, ...any) *sql.Row
+			}, envPhones []string, phone string) (bool, error)
 		}
-		allowed = ok
+		if on, ok := s.LKWhitelist.(allowOn); ok && q != nil {
+			ok, err := on.AllowsOn(ctx, q, s.Config.Auth.PilotWhitelist, phone)
+			if err != nil {
+				s.Logger.Error("lk whitelist lookup failed", "class", "pilot_lk_allow_failed")
+				return apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+			}
+			allowed = ok
+		} else {
+			ok, err := s.LKWhitelist.Allows(ctx, s.Config.Auth.PilotWhitelist, phone)
+			if err != nil {
+				s.Logger.Error("lk whitelist lookup failed", "class", "pilot_lk_allow_failed")
+				return apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+			}
+			allowed = ok
+		}
 	}
 	if !allowed {
 		return apperr.New(http.StatusForbidden, "PILOT_ONLY", "Личный кабинет пока недоступен")
@@ -879,10 +908,14 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 		return handler.OTPVerifyResult{}, err
 	}
 	if len(cands) == 1 {
-		tok, err := s.consumeAndIssue(ctx, client, requestID, cands[0].PatientID, phone, previousRefresh)
+		tok, err := s.consumeAndIssue(ctx, client, requestID, cands[0].PatientID, phone, previousRefresh, "")
 		if err != nil {
 			if errors.Is(err, otp.ErrConsumed) {
 				return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
+			}
+			var ae *apperr.AppError
+			if errors.As(err, &ae) {
+				return handler.OTPVerifyResult{}, ae
 			}
 			return handler.OTPVerifyResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		}
@@ -921,18 +954,18 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	return handler.OTPVerifyResult{SelectToken: plain, Candidates: out}, nil
 }
 
-func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requestID string, patientID int64, phone, previousRefresh string) (handler.Tokens, error) {
+func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requestID string, patientID int64, phone, previousRefresh, proofHash string) (handler.Tokens, error) {
 	now := time.Now()
 	tx, err := s.SQLite.BeginTx(ctx, nil)
 	if err != nil {
 		return handler.Tokens{}, err
 	}
 	defer tx.Rollback()
-	// Re-check pilot allow inside the same transaction as Consume so a revoked allow cannot race a session.
-	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
+	// Re-check pilot allow on the same TX/conn as Consume (avoids SQLite MaxOpenConns=1 deadlock).
+	if err := s.assertOTPPhoneAllowedOn(ctx, tx, phone); err != nil {
 		return handler.Tokens{}, err
 	}
-	if err := otp.NewRepo(s.SQLite).Consume(ctx, tx, requestID, patientID, now); err != nil {
+	if err := otp.NewRepo(s.SQLite).Consume(ctx, tx, requestID, patientID, now, proofHash); err != nil {
 		return handler.Tokens{}, err
 	}
 	if client == auth.ClientWeb {
@@ -1022,10 +1055,11 @@ func uniqueOTPCode(taken []string) (string, error) {
 
 const (
 	otpSentMessage         = "Если номер зарегистрирован в клинике, код отправлен на e-mail из карточки"
-	otpPilotMessage        = "Введите код доступа пилота"
-	otpMaxSentMessage      = "Если номер привязан к MAX, код отправлен в мессенджер"
-	otpMaxNoDeliveryMessage = "Код в MAX не отправлен. Получите код на e-mail или привяжите номер в боте."
-	otpDeliveryNone        = "none"
+	otpPilotMessage          = "Введите код доступа пилота"
+	otpMaxSentMessage        = "Если номер привязан к MAX, код отправлен в мессенджер"
+	otpMaxNoDeliveryMessage  = "Код в MAX не отправлен. Получите код на e-mail или привяжите номер в боте."
+	otpEmailNoDeliveryMessage = "Код на e-mail не отправлен. Проверьте данные карты или выберите вход через MAX."
+	otpDeliveryNone          = "none"
 )
 
 func otpDelivery(mode, channel string) string {
@@ -1039,12 +1073,13 @@ func otpDelivery(mode, channel string) string {
 }
 
 // staleOTPRow is true for a row written before per-address codes, in another AUTH_MODE,
-// or as an opaque pilot code after SMTP was enabled (pilot requests must be reissued).
+// or as an opaque pilot / pre-migration row after SMTP was enabled (must be reissued).
 func (s *Services) staleOTPRow(row otp.RequestRow) bool {
 	if row.Format != otp.FormatAddresses || row.IssuedMode != s.Config.Auth.Mode {
 		return true
 	}
-	if row.IssuedDelivery == "pilot" && s.smtpConfigured() {
+	// Empty issued_delivery is the pre-column default: treat like pilot when SMTP is on.
+	if s.smtpConfigured() && (row.IssuedDelivery == "pilot" || row.IssuedDelivery == "") {
 		return true
 	}
 	return false

@@ -94,6 +94,19 @@ func TestOTP_Max_NoAdultCard_DeliveryNone(t *testing.T) {
 	}
 }
 
+func TestOTP_Email_NoCard_WithSMTP_DeliveryNone(t *testing.T) {
+	s, _, _ := otpService(t, []otpRow{})
+	s.Config.SMTP.Host = "smtp.example.test"
+	s.Config.SMTP.TLSMode = "none"
+	res, err := requestOTP(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Delivery != otpDeliveryNone {
+		t.Fatalf("delivery=%q", res.Delivery)
+	}
+}
+
 func TestOTP_Max_NotLinked_StillEmailHint(t *testing.T) {
 	s, _, _ := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	s.MaxOTP = &mockMaxOTP{err: maxbot.ErrNotLinked}

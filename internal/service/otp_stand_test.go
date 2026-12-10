@@ -116,7 +116,7 @@ func TestOTPRequest_ProdAnswersAlike(t *testing.T) {
 					if status != http.StatusOK {
 						t.Fatalf("status=%d body=%s", status, body)
 					}
-					if !strings.Contains(body, "Если номер зарегистрирован в клинике") {
+					if !strings.Contains(body, `"delivery":"none"`) {
 						t.Fatalf("body=%s", body)
 					}
 					if finished.Load() {

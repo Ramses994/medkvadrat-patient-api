@@ -246,15 +246,42 @@ WHERE request_id=@rid AND verified_at IS NULL AND used_at IS NULL`,
 }
 
 // Consume marks the request used and records the profile. It succeeds once, in the caller's transaction.
-func (r *Repo) Consume(ctx context.Context, tx *sql.Tx, requestID string, patientID int64, t time.Time) error {
-	res, err := tx.ExecContext(ctx, `
+// When proofHash is non-empty, the row must still carry that select proof and both expiries must be strictly after t.
+// When proofHash is empty, the row must have no select proof (single-candidate completion).
+func (r *Repo) Consume(ctx context.Context, tx *sql.Tx, requestID string, patientID int64, t time.Time, proofHash string) error {
+	now := t.UTC()
+	var (
+		res sql.Result
+		err error
+	)
+	if proofHash != "" {
+		res, err = tx.ExecContext(ctx, `
 UPDATE otp_requests
 SET used_at=@t, selected_patient=@p, select_proof_hash='', select_proof_expires_at=NULL
-WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL`,
-		sql.Named("t", t.UTC()),
-		sql.Named("p", patientID),
-		sql.Named("rid", requestID),
-	)
+WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
+  AND select_proof_hash=@h
+  AND select_proof_expires_at IS NOT NULL
+  AND select_proof_expires_at > @now
+  AND expires_at > @now`,
+			sql.Named("t", now),
+			sql.Named("p", patientID),
+			sql.Named("rid", requestID),
+			sql.Named("h", proofHash),
+			sql.Named("now", now),
+		)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+UPDATE otp_requests
+SET used_at=@t, selected_patient=@p, select_proof_hash='', select_proof_expires_at=NULL
+WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
+  AND COALESCE(select_proof_hash,'') = ''
+  AND expires_at > @now`,
+			sql.Named("t", now),
+			sql.Named("p", patientID),
+			sql.Named("rid", requestID),
+			sql.Named("now", now),
+		)
+	}
 	if err != nil {
 		return err
 	}
