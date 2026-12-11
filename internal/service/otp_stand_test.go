@@ -173,15 +173,22 @@ func TestOTP_PilotWhitelistAnswersAlike(t *testing.T) {
 			}
 			bodies[name] = body
 
-			_, err := s.OTPVerify(context.Background(), id, testPilotCode)
-			if name == "one address" {
+			verified, err := s.OTPVerify(context.Background(), id, testPilotCode)
+			switch name {
+			case "one address":
 				if err != nil || tokenCount(t, lite) != 1 {
 					t.Fatalf("verify err=%v", err)
 				}
-				return
-			}
-			if !isCode(err, 401, "OTP_INVALID") || tokenCount(t, lite) != 0 {
-				t.Fatalf("verify err=%v tokens=%d", err, tokenCount(t, lite))
+			case "no card":
+				if !isCode(err, 401, "OTP_INVALID") || tokenCount(t, lite) != 0 {
+					t.Fatalf("verify err=%v tokens=%d", err, tokenCount(t, lite))
+				}
+			case "several addresses":
+				if err != nil || verified.SelectToken == "" || len(verified.Candidates) != 2 || tokenCount(t, lite) != 0 {
+					t.Fatalf("verify err=%v candidates=%d tokens=%d", err, len(verified.Candidates), tokenCount(t, lite))
+				}
+			default:
+				t.Fatalf("unexpected case %q", name)
 			}
 		})
 	}

@@ -156,16 +156,24 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 		)
 	}
 	// Variant C: with SMTP configured, keep multi-mailbox groups in pilot and send real codes.
-	// Without SMTP, pilot still collapses multi-group requests for opaque pilot-code login.
+	// Without SMTP, opaque pilot code is phone-scoped: merge every adult card into one group
+	// so one code unlocks the profile chooser for the whole phone (not a single mailbox).
 	mailViaSMTP := s.smtpConfigured()
 	usePilotCode := pilot && !mailViaSMTP
 	if usePilotCode && len(groups) != 1 {
-		reason := "several_addresses"
 		if len(pats) == 0 {
-			reason = "no_card"
+			s.Logger.Warn("otp pilot request has no address", "reason", "no_card")
+			groups = nil
+		} else {
+			merged := &otpProfileGroup{}
+			for _, p := range pats {
+				merged.candidates = append(merged.candidates, otp.CandidatesItem{
+					PatientID: p.PatientID,
+					FullName:  p.FullName,
+				})
+			}
+			groups = []*otpProfileGroup{merged}
 		}
-		s.Logger.Warn("otp pilot request has no address", "reason", reason)
-		groups = nil
 	}
 
 	secret := s.otpHMACSecret()
@@ -507,6 +515,12 @@ func (s *Services) otpVerify(ctx context.Context, client auth.Client, requestID,
 	if n != 1 {
 		return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
 	}
+	// Profile chooser is phone-scoped: any valid mailbox/pilot/MAX code for this request
+	// lists every adult card captured on the OTP row (union of address groups), not only
+	// the matched mailbox. Codes remain per-mailbox for delivery; selection is per phone.
+	if all := candidatesAcrossAddressGroups(groups); len(all) > 0 {
+		matched.Candidates = all
+	}
 	if !row.VerifiedAt.Valid {
 		locked, err := otpRepo.LockAddress(ctx, requestID, matched, now)
 		if err != nil {
@@ -525,9 +539,28 @@ func (s *Services) otpVerify(ctx context.Context, client auth.Client, requestID,
 			if n != 1 {
 				return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
 			}
+			if all := candidatesAcrossAddressGroups(groups); len(all) > 0 {
+				matched.Candidates = all
+			}
 		}
 	}
 	return s.finishVerified(ctx, client, requestID, row.Phone, matched.Candidates, previousRefresh)
+}
+
+// candidatesAcrossAddressGroups dedupes every candidate stored on the OTP request.
+func candidatesAcrossAddressGroups(groups []otp.AddressGroup) []otp.CandidatesItem {
+	out := make([]otp.CandidatesItem, 0)
+	seen := make(map[int64]struct{})
+	for _, g := range groups {
+		for _, c := range g.Candidates {
+			if _, ok := seen[c.PatientID]; ok {
+				continue
+			}
+			seen[c.PatientID] = struct{}{}
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (s *Services) OTPSelectPatient(ctx context.Context, selectToken string, patientID int64) (handler.Tokens, error) {

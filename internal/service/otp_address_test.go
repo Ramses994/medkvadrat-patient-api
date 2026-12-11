@@ -35,17 +35,27 @@ func TestOTP_CodeOpensOnlyItsAddress(t *testing.T) {
 		t.Fatal("empty address was mailed")
 	}
 
+	// One mailbox code still unlocks the phone-scoped chooser (all adult cards on the number).
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("token patient=%d access empty=%v", tokenPatient(t, lite), verified.Access == "")
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("other profile err=%v", err)
+	// Empty-email cards are omitted from prod address groups; both mailed adults must appear.
+	if verified.Access != "" || verified.SelectToken == "" || !ids[11] || !ids[22] || ids[33] {
+		t.Fatalf("want phone-scoped mailed adults, got access=%q ids=%v", verified.Access, ids)
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11); !isCode(err, 401, "OTP_INVALID") {
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("token before select")
+	}
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 401, "OTP_INVALID") {
 		t.Fatalf("second select err=%v", err)
 	}
 	if n := tokenCount(t, lite); n != 1 || tokenPatient(t, lite) != 11 {
@@ -97,7 +107,7 @@ func TestOTP_SharedMailboxSelectsOnce(t *testing.T) {
 	}
 }
 
-func TestOTP_SelectRefusesProfileOfAnotherAddress(t *testing.T) {
+func TestOTP_SelectAllowsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{
 		{id: 11, email: "a@example.com"},
 		{id: 12, email: "a@example.com"},
@@ -115,7 +125,7 @@ func TestOTP_SelectRefusesProfileOfAnotherAddress(t *testing.T) {
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
-	if verified.Access != "" || len(ids) != 2 || !ids[11] || !ids[12] {
+	if verified.Access != "" || len(ids) != 3 || !ids[11] || !ids[12] || !ids[22] {
 		t.Fatalf("access empty=%v candidates=%v", verified.Access == "", ids)
 	}
 	if tokenCount(t, lite) != 0 {
@@ -124,15 +134,9 @@ func TestOTP_SelectRefusesProfileOfAnotherAddress(t *testing.T) {
 	if verified.SelectToken == "" {
 		t.Fatal("missing select_token")
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); err == nil || !(isCode(err, 403, "FORBIDDEN") || isCode(err, 401, "OTP_INVALID")) {
-		t.Fatalf("other address err=%v", err)
-	}
-	if tokenCount(t, lite) != 0 {
-		t.Fatal("other address received a token")
-	}
-	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 || tokenCount(t, lite) != 1 {
-		t.Fatalf("select err=%v tokens=%d", err, tokenCount(t, lite))
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 || tokenCount(t, lite) != 1 {
+		t.Fatalf("select other-mailbox profile err=%v tokens=%d patient=%d", err, tokenCount(t, lite), tokenPatient(t, lite))
 	}
 }
 
