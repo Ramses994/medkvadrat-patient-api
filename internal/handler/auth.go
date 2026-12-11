@@ -76,8 +76,9 @@ type Candidate struct {
 }
 
 type OTPVerifyResult struct {
-	// If tokens are present -> login complete (single candidate).
-	// If candidates present -> client must call select-patient with select_token.
+	// Mobile single-candidate: tokens present, login complete.
+	// Web (any candidate count) and mobile multi-candidate: patient_candidates + select_token;
+	// client must call select-patient (web issues the session cookie only there).
 	Access           string      `json:"access,omitempty"`
 	Refresh          string      `json:"refresh,omitempty"`
 	AccessExpiresIn  int         `json:"access_expires_in,omitempty"`

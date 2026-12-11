@@ -146,11 +146,25 @@ func dataOf(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 
 func webLogin(t *testing.T, e webEnv) (*httptest.ResponseRecorder, *http.Cookie) {
 	t.Helper()
+	return webLoginWithCookie(t, e, "")
+}
+
+func webLoginWithCookie(t *testing.T, e webEnv, prevCookie string) (*httptest.ResponseRecorder, *http.Cookie) {
+	t.Helper()
 	rid := e.otpRequest(t, 11)
 	w := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
-		body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
+		cookie: prevCookie, body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
 	if w.Code != http.StatusOK {
 		t.Fatalf("verify %d %s", w.Code, w.Body.String())
+	}
+	if refreshCookie(t, w) != nil {
+		t.Fatal("verify must not set lk_refresh for web single profile")
+	}
+	st := selectTokenOf(t, w)
+	w = e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/select-patient", web: true, origin: webOrigin,
+		cookie: prevCookie, body: `{"select_token":"` + st + `","patient_id":11}`})
+	if w.Code != http.StatusOK {
+		t.Fatalf("select %d %s", w.Code, w.Body.String())
 	}
 	c := refreshCookie(t, w)
 	if c == nil || c.Value == "" {
@@ -159,7 +173,29 @@ func webLogin(t *testing.T, e webEnv) (*httptest.ResponseRecorder, *http.Cookie)
 	return w, c
 }
 
-func TestWebSession_VerifySetsHttpOnlyCookieAndHidesRefresh(t *testing.T) {
+func TestWebSession_SingleProfileVerifyUsesSelectTokenWithoutCookie(t *testing.T) {
+	e := newWebEnv(t)
+	rid := e.otpRequest(t, 11)
+	w := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
+		body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
+	if w.Code != http.StatusOK {
+		t.Fatalf("verify %d %s", w.Code, w.Body.String())
+	}
+	if refreshCookie(t, w) != nil {
+		t.Fatal("verify must not set cookie")
+	}
+	data := dataOf(t, w)
+	if _, ok := data["access"]; ok {
+		t.Fatal("access on verify")
+	}
+	st := selectTokenOf(t, w)
+	cands, _ := data["patient_candidates"].([]any)
+	if st == "" || len(cands) != 1 {
+		t.Fatalf("data=%v", data)
+	}
+}
+
+func TestWebSession_SelectPatientSetsHttpOnlyCookieAndHidesRefresh(t *testing.T) {
 	e := newWebEnv(t)
 	w, c := webLogin(t, e)
 	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != "/api/auth" || c.MaxAge != 0 {
@@ -578,11 +614,8 @@ func TestWebSession_LoginRevokesRotatedCookieSession(t *testing.T) {
 		t.Fatalf("refresh A %d", w.Code)
 	}
 	// Login B with rotated-away cookie R0 must still kill sid A (R1 dies).
-	rid := e.otpRequest(t, 11)
-	wB := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
-		cookie: r0.Value, body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
-	cB := refreshCookie(t, wB)
-	if wB.Code != http.StatusOK || cB == nil {
+	wB, cB := webLoginWithCookie(t, e, r0.Value)
+	if cB == nil {
 		t.Fatalf("login B with R0: %d %s", wB.Code, wB.Body.String())
 	}
 	dead := e.do(webReq{method: http.MethodPost, path: "/api/auth/refresh", web: true, origin: webOrigin, cookie: r1.Value})
@@ -599,11 +632,8 @@ func TestWebSession_LoginRevokesRotatedCookieSession(t *testing.T) {
 	_, r0b := webLogin(t, e2)
 	w2 := e2.do(webReq{method: http.MethodPost, path: "/api/auth/refresh", web: true, origin: webOrigin, cookie: r0b.Value})
 	r1b := refreshCookie(t, w2)
-	rid2 := e2.otpRequest(t, 11)
-	wB2 := e2.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
-		cookie: r1b.Value, body: `{"request_id":"` + rid2 + `","code":"` + webCode + `"}`})
-	cB2 := refreshCookie(t, wB2)
-	if wB2.Code != http.StatusOK || cB2 == nil {
+	wB2, cB2 := webLoginWithCookie(t, e2, r1b.Value)
+	if cB2 == nil {
 		t.Fatalf("login B with R1: %d", wB2.Code)
 	}
 	old := e2.do(webReq{method: http.MethodPost, path: "/api/auth/refresh", web: true, origin: webOrigin, cookie: r0b.Value})
@@ -623,13 +653,7 @@ func TestWebSession_LoginRevokesPreviousCookieSession(t *testing.T) {
 	if sidA == "" {
 		t.Fatal("no session A")
 	}
-	rid := e.otpRequest(t, 11)
-	wB := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
-		cookie: cA.Value, body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
-	if wB.Code != http.StatusOK {
-		t.Fatalf("login B %d %s", wB.Code, wB.Body.String())
-	}
-	cB := refreshCookie(t, wB)
+	wB, cB := webLoginWithCookie(t, e, cA.Value)
 	sidB, _ := dataOf(t, wB)["session"].(string)
 	if cB == nil || sidB == "" || sidB == sidA {
 		t.Fatalf("session B cookie=%v sid=%q", cB != nil, sidB)
@@ -648,12 +672,9 @@ func TestWebSession_RefreshSessionMismatchConflict(t *testing.T) {
 	e := newWebEnv(t)
 	wA, cA := webLogin(t, e)
 	sidA, _ := dataOf(t, wA)["session"].(string)
-	rid := e.otpRequest(t, 11)
-	wB := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
-		cookie: cA.Value, body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
-	cB := refreshCookie(t, wB)
+	wB, cB := webLoginWithCookie(t, e, cA.Value)
 	sidB, _ := dataOf(t, wB)["session"].(string)
-	if wB.Code != http.StatusOK || cB == nil || sidB == "" {
+	if cB == nil || sidB == "" {
 		t.Fatalf("login B %d", wB.Code)
 	}
 	before := cB.Value
@@ -676,11 +697,8 @@ func TestWebSession_LogoutSessionMismatchLeavesCookie(t *testing.T) {
 	e := newWebEnv(t)
 	wA, cA := webLogin(t, e)
 	sidA, _ := dataOf(t, wA)["session"].(string)
-	rid := e.otpRequest(t, 11)
-	wB := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
-		cookie: cA.Value, body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`})
-	cB := refreshCookie(t, wB)
-	if wB.Code != http.StatusOK || cB == nil {
+	wB, cB := webLoginWithCookie(t, e, cA.Value)
+	if cB == nil {
 		t.Fatalf("login B %d", wB.Code)
 	}
 	out := e.do(webReq{method: http.MethodPost, path: "/api/auth/logout", web: true, origin: webOrigin,

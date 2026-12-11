@@ -907,7 +907,9 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
 		return handler.OTPVerifyResult{}, err
 	}
-	if len(cands) == 1 {
+	// Mobile keeps one-shot tokens for a single candidate. Web always uses a one-time
+	// select_token so verify never Set-Cookie; cookie is issued only from select-patient.
+	if len(cands) == 1 && client != auth.ClientWeb {
 		tok, err := s.consumeAndIssue(ctx, client, requestID, cands[0].PatientID, phone, previousRefresh, "")
 		if err != nil {
 			if errors.Is(err, otp.ErrConsumed) {
