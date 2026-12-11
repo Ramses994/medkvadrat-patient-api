@@ -55,13 +55,16 @@ func TestOTP_AdultFilter_TwoAdultsAndChildSelect(t *testing.T) {
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token before select")
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 13); !isCode(err, 403, "FORBIDDEN") {
+	if verified.SelectToken == "" {
+		t.Fatal("missing select_token")
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 13); !isCode(err, 403, "FORBIDDEN") {
 		t.Fatalf("child select err=%v", err)
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("child select issued a token")
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11)
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
 		t.Fatalf("adult select err=%v patient=%d", err, tokenPatient(t, lite))
 	}

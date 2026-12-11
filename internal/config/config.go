@@ -215,7 +215,6 @@ func Load() (Config, error) {
 			Password:  os.Getenv("SMTP_PASSWORD"),
 			FromName:  strings.TrimSpace(getEnv("SMTP_FROM_NAME", "МедКвадрат")),
 			FromEmail: strings.TrimSpace(getEnv("SMTP_FROM_EMAIL", "")),
-			TLSMode:   strings.ToLower(strings.TrimSpace(getEnv("SMTP_TLS", "starttls"))),
 		},
 		MaxBotInternalURL: strings.TrimSpace(os.Getenv("MAX_BOT_INTERNAL_URL")),
 		BotInternalToken:  strings.TrimSpace(os.Getenv("BOT_INTERNAL_TOKEN")),
@@ -253,6 +252,13 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Auth.PilotWhitelist = whitelist
+
+	tlsMode, err := normalizeSMTPTLS(getEnv("SMTP_TLS", "starttls"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return Config{}, err
+	}
+	cfg.SMTP.TLSMode = tlsMode
 
 	if err := cfg.validate(); err != nil {
 		// Avoid leaking secrets; print only which vars are missing.
@@ -437,6 +443,22 @@ func getEnv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// normalizeSMTPTLS: unset/empty → starttls (Compose default); explicit none/off → plain SMTP (:25 relay).
+// Unknown values fail startup (do not silently accept arbitrary modes).
+func normalizeSMTPTLS(raw string) (string, error) {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	switch t {
+	case "", "starttls", "start_tls":
+		return "starttls", nil
+	case "none", "off", "false", "0":
+		return "none", nil
+	case "tls", "ssl", "smtps":
+		return "tls", nil
+	default:
+		return "", fmt.Errorf("SMTP_TLS: неизвестное значение")
+	}
 }
 
 func firstNonEmpty(a, b string) string {
