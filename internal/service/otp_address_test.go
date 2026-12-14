@@ -35,28 +35,16 @@ func TestOTP_CodeOpensOnlyItsAddress(t *testing.T) {
 		t.Fatal("empty address was mailed")
 	}
 
-	// One mailbox code still unlocks the phone-scoped chooser (all adult cards on the number).
+	// One mailbox code unlocks only that address group (not other mailboxes on the phone).
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("verify err=%v patient=%d", err, tokenPatient(t, lite))
 	}
-	ids := map[int64]bool{}
-	for _, c := range verified.Candidates {
-		ids[c.PatientID] = true
+	if len(verified.Candidates) != 0 || verified.SelectToken != "" {
+		t.Fatalf("single mailbox must not expose foreign candidates: n=%d", len(verified.Candidates))
 	}
-	// Empty-email cards are omitted from prod address groups; both mailed adults must appear.
-	if verified.Access != "" || verified.SelectToken == "" || !ids[11] || !ids[22] || ids[33] {
-		t.Fatalf("want phone-scoped mailed adults, got access=%q ids=%v", verified.Access, ids)
-	}
-	if tokenCount(t, lite) != 0 {
-		t.Fatal("token before select")
-	}
-	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
-	}
-	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("second select err=%v", err)
+	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
+		t.Fatalf("other mailbox select err=%v", err)
 	}
 	if n := tokenCount(t, lite); n != 1 || tokenPatient(t, lite) != 11 {
 		t.Fatalf("tokens=%d patient=%d", n, tokenPatient(t, lite))
@@ -107,7 +95,7 @@ func TestOTP_SharedMailboxSelectsOnce(t *testing.T) {
 	}
 }
 
-func TestOTP_SelectAllowsOtherMailboxProfileOnSamePhone(t *testing.T) {
+func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{
 		{id: 11, email: "a@example.com"},
 		{id: 12, email: "a@example.com"},
@@ -125,18 +113,22 @@ func TestOTP_SelectAllowsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
-	if verified.Access != "" || len(ids) != 3 || !ids[11] || !ids[12] || !ids[22] {
+	// Confirmed mailbox only: both adults on a@, not the other mailbox.
+	if verified.Access != "" || verified.SelectToken == "" || len(ids) != 2 || !ids[11] || !ids[12] || ids[22] {
 		t.Fatalf("access empty=%v candidates=%v", verified.Access == "", ids)
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token issued before the choice")
 	}
-	if verified.SelectToken == "" {
-		t.Fatal("missing select_token")
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("other mailbox select err=%v", err)
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 || tokenCount(t, lite) != 1 {
-		t.Fatalf("select other-mailbox profile err=%v tokens=%d patient=%d", err, tokenCount(t, lite), tokenPatient(t, lite))
+	if tokenCount(t, lite) != 0 {
+		t.Fatalf("tokens=%d want 0 after rejected foreign select", tokenCount(t, lite))
+	}
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 12)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 12 || tokenCount(t, lite) != 1 {
+		t.Fatalf("select allowed mailbox profile err=%v tokens=%d patient=%d", err, tokenCount(t, lite), tokenPatient(t, lite))
 	}
 }
 

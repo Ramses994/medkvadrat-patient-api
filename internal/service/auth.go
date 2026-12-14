@@ -515,12 +515,8 @@ func (s *Services) otpVerify(ctx context.Context, client auth.Client, requestID,
 	if n != 1 {
 		return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
 	}
-	// Profile chooser is phone-scoped: any valid mailbox/pilot/MAX code for this request
-	// lists every adult card captured on the OTP row (union of address groups), not only
-	// the matched mailbox. Codes remain per-mailbox for delivery; selection is per phone.
-	if all := candidatesAcrossAddressGroups(groups); len(all) > 0 {
-		matched.Candidates = all
-	}
+	// select_token / one-shot login is scoped to the confirmed address group only.
+	// Proving one mailbox must not unlock adults from another mailbox on the same phone.
 	if !row.VerifiedAt.Valid {
 		locked, err := otpRepo.LockAddress(ctx, requestID, matched, now)
 		if err != nil {
@@ -539,28 +535,9 @@ func (s *Services) otpVerify(ctx context.Context, client auth.Client, requestID,
 			if n != 1 {
 				return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
 			}
-			if all := candidatesAcrossAddressGroups(groups); len(all) > 0 {
-				matched.Candidates = all
-			}
 		}
 	}
 	return s.finishVerified(ctx, client, requestID, row.Phone, matched.Candidates, previousRefresh)
-}
-
-// candidatesAcrossAddressGroups dedupes every candidate stored on the OTP request.
-func candidatesAcrossAddressGroups(groups []otp.AddressGroup) []otp.CandidatesItem {
-	out := make([]otp.CandidatesItem, 0)
-	seen := make(map[int64]struct{})
-	for _, g := range groups {
-		for _, c := range g.Candidates {
-			if _, ok := seen[c.PatientID]; ok {
-				continue
-			}
-			seen[c.PatientID] = struct{}{}
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 func (s *Services) OTPSelectPatient(ctx context.Context, selectToken string, patientID int64) (handler.Tokens, error) {

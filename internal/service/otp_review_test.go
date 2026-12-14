@@ -59,22 +59,11 @@ func TestOTP_EmailCaseBeforeAtIsAnotherAddress(t *testing.T) {
 		t.Fatalf("mails=%d, each address needs its own code", len(sent))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["Ivan@Mail.ru"])
-	if err != nil || verified.Access != "" || verified.SelectToken == "" || len(verified.Candidates) != 2 {
-		t.Fatalf("verify err=%v access=%q candidates=%d", err, verified.Access, len(verified.Candidates))
+	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("verify err=%v", err)
 	}
-	ids := map[int64]bool{}
-	for _, c := range verified.Candidates {
-		ids[c.PatientID] = true
-	}
-	if !ids[11] || !ids[22] {
-		t.Fatalf("phone-scoped candidates=%v", ids)
-	}
-	if tokenCount(t, lite) != 0 {
-		t.Fatal("token before select")
-	}
-	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("select other-case mailbox profile err=%v patient=%d", err, tokenPatient(t, lite))
+	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
+		t.Fatalf("other address err=%v", err)
 	}
 	if n := tokenCount(t, lite); n != 1 {
 		t.Fatalf("tokens=%d", n)
@@ -126,18 +115,8 @@ func TestOTP_CodesInOneRequestDiffer(t *testing.T) {
 		t.Fatal("codes in one request must differ")
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, "222222")
-	if err != nil || verified.Access != "" || verified.SelectToken == "" || len(verified.Candidates) != 3 {
-		t.Fatalf("verify err=%v access=%q candidates=%d", err, verified.Access, len(verified.Candidates))
-	}
-	ids := map[int64]bool{}
-	for _, c := range verified.Candidates {
-		ids[c.PatientID] = true
-	}
-	if !ids[11] || !ids[22] || !ids[33] {
-		t.Fatalf("phone-scoped candidates=%v", ids)
-	}
-	if tokenCount(t, lite) != 0 {
-		t.Fatal("token before select")
+	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 22 {
+		t.Fatalf("verify err=%v", err)
 	}
 }
 
