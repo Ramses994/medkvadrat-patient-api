@@ -38,13 +38,13 @@ func TestOTP_CodeOpensOnlyItsAddress(t *testing.T) {
 	// One mailbox code unlocks only that address group (not other mailboxes on the phone).
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
 	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("verify err=%v patient=%d", err, tokenPatient(t, lite))
+		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
 	}
 	if len(verified.Candidates) != 0 || verified.SelectToken != "" {
 		t.Fatalf("single mailbox must not expose foreign candidates: n=%d", len(verified.Candidates))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("other mailbox select err=%v", err)
+		t.Fatalf("other mailbox select class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 1 || tokenPatient(t, lite) != 11 {
 		t.Fatalf("tokens=%d patient=%d", n, tokenPatient(t, lite))
@@ -107,7 +107,7 @@ func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
@@ -115,20 +115,20 @@ func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	}
 	// Confirmed mailbox only: both adults on a@, not the other mailbox.
 	if verified.Access != "" || verified.SelectToken == "" || len(ids) != 2 || !ids[11] || !ids[12] || ids[22] {
-		t.Fatalf("access empty=%v candidates=%v", verified.Access == "", ids)
+		t.Fatalf("access_empty=%t cand_n=%d has11=%t has12=%t has22=%t", verified.Access == "", len(ids), ids[11], ids[12], ids[22])
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token issued before the choice")
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 403, "FORBIDDEN") {
-		t.Fatalf("other mailbox select err=%v", err)
+		t.Fatalf("other mailbox select class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatalf("tokens=%d want 0 after rejected foreign select", tokenCount(t, lite))
 	}
 	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 12)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 12 || tokenCount(t, lite) != 1 {
-		t.Fatalf("select allowed mailbox profile err=%v tokens=%d patient=%d", err, tokenCount(t, lite), tokenPatient(t, lite))
+		t.Fatalf("select allowed class=%s tokens=%d patient=%d", otpErrClass(err), tokenCount(t, lite), tokenPatient(t, lite))
 	}
 }
 
@@ -327,4 +327,16 @@ func tokenCount(t *testing.T, db *sql.DB) int {
 func isCode(err error, status int, code string) bool {
 	var ae *apperr.AppError
 	return errors.As(err, &ae) && ae.Status == status && ae.Code == code
+}
+
+// otpErrClass reports only status/code (or "nil"/"other") — never raw error text.
+func otpErrClass(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	var ae *apperr.AppError
+	if errors.As(err, &ae) {
+		return ae.Code
+	}
+	return "other"
 }

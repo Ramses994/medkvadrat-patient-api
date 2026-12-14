@@ -60,10 +60,10 @@ func TestOTP_EmailCaseBeforeAtIsAnotherAddress(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["Ivan@Mail.ru"])
 	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("other address err=%v", err)
+		t.Fatalf("other address class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 1 {
 		t.Fatalf("tokens=%d", n)
@@ -116,7 +116,7 @@ func TestOTP_CodesInOneRequestDiffer(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, "222222")
 	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
 	}
 }
 
