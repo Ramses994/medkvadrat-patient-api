@@ -42,6 +42,29 @@ func TestBuildStudySQL_FileNameSchema(t *testing.T) {
 	if !strings.Contains(plan.meta, "FileName") || plan.pdf != "" {
 		t.Fatal("file mode reads metadata, not a blob column")
 	}
+	if strings.Contains(plan.meta, "FOLDER") {
+		t.Fatal("FOLDER must not appear in meta when the catalog does not list it")
+	}
+}
+
+func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar", "FOLDER": "varchar",
+		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
+	})
+	if !ok || plan.mode != studyModeFile {
+		t.Fatalf("file+folder schema plan=%+v ok=%v", plan, ok)
+	}
+	if !strings.Contains(plan.meta, "FOLDER") || !strings.Contains(plan.meta, "FileName") {
+		t.Fatal("meta must concatenate FOLDER and FileName for on-disk relative paths")
+	}
+	if !strings.Contains(plan.meta, "CAST(FOLDER AS varchar(400))") {
+		t.Fatal("FOLDER must be cast before concatenation")
+	}
+	// List keeps basename FileName for titles; folder join is only for the PDF open path.
+	if strings.Contains(plan.list, "FOLDER") {
+		t.Fatal("list must not require FOLDER")
+	}
 }
 
 func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
@@ -234,6 +257,32 @@ func TestStudyPDF_FileModeUsesExactRelativePath(t *testing.T) {
 	)
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	got, err := r.StudyPDF(context.Background(), 7, 4)
+	if err != nil || string(got) != "%PDF-1.4\nok" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestStudyPDF_FileModeReadsFolderJoinedWindowsRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "2026-06", "1587578")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "report.pdf"), []byte("%PDF-1.4\nok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Meta returns FOLDER + FileName the way Medialog stores it (backslash separators).
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow(`2026-06\1587578\report.pdf`, int64(2), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{2: dir}}
+	got, err := r.StudyPDF(context.Background(), 1587578, 4)
 	if err != nil || string(got) != "%PDF-1.4\nok" {
 		t.Fatalf("got %q err %v", got, err)
 	}

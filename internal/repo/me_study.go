@@ -50,6 +50,18 @@ FROM dbo.IMAGES
 WHERE Images_ID = @id
   AND PATIENTS_ID = @pid`
 
+// studyMetaSQLFileWithFolder prepends IMAGES.FOLDER to FileName for on-disk relative paths.
+// Medialog stores basenames in FileName and the YYYY-MM\<patient>\ prefix in FOLDER.
+const studyMetaSQLFileWithFolder = `
+SELECT
+  ISNULL(CAST(FOLDER AS varchar(400)), '') + ISNULL(CAST(FileName AS varchar(200)), ''),
+  ISNULL(VIRTUAL_DISKS_ID, 0),
+  CAST(ISNULL(ExternalFile, 0) AS int),
+  CAST(ISNULL(PUBLISHED, 0) AS int)
+FROM dbo.IMAGES
+WHERE Images_ID = @id
+  AND PATIENTS_ID = @pid`
+
 // Classic blob schema kept for older catalogs that still expose IMAGE/NAME/EXT.
 const studyListSQLBlob = `
 SELECT TOP 100
@@ -199,7 +211,8 @@ func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, stu
 	if err != nil {
 		return nil, fmt.Errorf("visit study pdf: %w", err)
 	}
-	if published != 1 || external != 0 || !looksPDF(name, filepathExt(name)) {
+	baseName := filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, `/`))
+	if published != 1 || external != 0 || !looksPDF(baseName, filepathExt(baseName)) {
 		return nil, ErrStudyNotFound
 	}
 	root, ok := r.diskRoot(diskID)
@@ -433,6 +446,7 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	_, nameOK := cols["NAME"]
 	_, extOK := cols["EXT"]
 	_, fileNameOK := cols["FILENAME"]
+	_, folderOK := cols["FOLDER"]
 	_, diskOK := cols["VIRTUAL_DISKS_ID"]
 	_, externalOK := cols["EXTERNALFILE"]
 	blob := ""
@@ -450,6 +464,10 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	if fileNameOK && blob == "" {
 		list := studyListSQLFile
 		meta := studyMetaSQLFile
+		if folderOK {
+			// On-disk layout is FOLDER + FileName (FOLDER already ends with separator).
+			meta = studyMetaSQLFileWithFolder
+		}
 		if !externalOK {
 			// Same policy for list and meta: do not reference a missing column.
 			list = strings.ReplaceAll(list, "AND ISNULL(ExternalFile, 0) = 0\n", "")
