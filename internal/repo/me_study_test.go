@@ -494,7 +494,7 @@ func TestParseVirtualDiskRoots(t *testing.T) {
 }
 
 func TestClassifyStudy_KDL(t *testing.T) {
-	kind, title := classifyStudy("КДЛ (Результат исследования).pdf")
+	kind, title := classifyStudy("КДЛ (Результат исследования).pdf", "")
 	if kind != "lab" || title != "Лабораторное исследование" {
 		t.Fatalf("%s %s", kind, title)
 	}
@@ -533,47 +533,79 @@ func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
 
 func TestClassifyStudy_TokenBoundariesAndPriority(t *testing.T) {
 	cases := []struct {
-		raw      string
+		doc      string
+		catalog  string
 		wantKind string
 	}{
-		{"кт грудной клетки", "ct"},
-		{"КТ", "ct"},
-		{"мрт головного", "mri"},
-		{"узи органов", "uzi"},
-		{"холтер суточный", "holter"},
-		{"эхокг", "echo"},
-		{"электрокардиография", "ecg"}, // must not become ct via substring "кт"
-		{"пакет документов", "study"},
-		{"факт осмотра", "study"},
-		{"неизвестный тип", "study"},
+		{"кт грудной клетки", "", "ct"},
+		{"КТ", "", "ct"},
+		{"мрт головного", "", "mri"},
+		{"узи органов", "", "uzi"},
+		{"холтер суточный", "", "holter"},
+		{"эхокг", "", "echo"},
+		{"электрокардиография", "", "ecg"}, // must not become ct via substring "кт"
+		{"пакет документов", "", "study"},
+		{"факт осмотра", "", "study"},
+		{"неизвестный тип", "", "study"},
 	}
 	for i, tc := range cases {
-		kind, _ := classifyStudy(tc.raw)
+		kind, _ := classifyStudy(tc.doc, tc.catalog)
 		if kind != tc.wantKind {
 			t.Fatalf("case %d kind=%s", i, kind)
 		}
 	}
 }
 
-func TestClassifyStudy_ConflictNeutral(t *testing.T) {
-	// Document-level conflict → neutral (do not pick either side).
-	kind, title := classifyStudy("ФГДС и спирометрия")
-	if kind != "study" || title != "Обследование" {
-		t.Fatalf("doc_conflict kind=%s title=%s", kind, title)
+func TestClassifyStudy_DocAndCatalogSeparate(t *testing.T) {
+	cases := []struct {
+		name      string
+		doc       string
+		catalog   string
+		wantKind  string
+		wantTitle string
+	}{
+		{
+			name: "doc_conflict_neutral",
+			doc:  "ФГДС и спирометрия", catalog: "",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+		{
+			name: "doc_dual_tokens_neutral",
+			doc:  "УЗИ КТ", catalog: "",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+		{
+			name: "catalog_conflict_neutral",
+			doc:  "результат.pdf", catalog: "лабораторный рентген",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+		{
+			name: "doc_wins_over_conflicting_catalog",
+			doc:  "КДЛ результат.pdf", catalog: "рентген папка",
+			wantKind: "lab", wantTitle: "Лабораторное исследование",
+		},
+		{
+			name: "catalog_only_when_doc_empty",
+			doc:  "результат.pdf", catalog: "ультразвуковые исследования",
+			wantKind: "uzi", wantTitle: "УЗИ",
+		},
+		{
+			name: "no_merge_across_args",
+			// Concatenation would invent a dual hit; separate args stay neutral only if one side conflicts.
+			doc: "результат.pdf", catalog: "лабораторный",
+			wantKind: "lab", wantTitle: "Лабораторное исследование",
+		},
+		{
+			name: "doc_ambiguous_ignores_catalog",
+			doc:  "УЗИ и КТ", catalog: "ультразвуковые исследования",
+			wantKind: "study", wantTitle: "Обследование",
+		},
 	}
-	kind, title = classifyStudy("УЗИ КТ")
-	if kind != "study" || title != "Обследование" {
-		t.Fatalf("doc_dual kind=%s title=%s", kind, title)
-	}
-	// Catalog-level conflict when no unique document hit.
-	kind, title = classifyStudy("лабораторный рентген")
-	if kind != "study" || title != "Обследование" {
-		t.Fatalf("cat_conflict kind=%s title=%s", kind, title)
-	}
-	// Document hit wins over broader catalog wording.
-	kind, title = classifyStudy("КДЛ лабораторный анализ")
-	if kind != "lab" || title != "Лабораторное исследование" {
-		t.Fatalf("doc_over_cat kind=%s title=%s", kind, title)
+	for i, tc := range cases {
+		kind, title := classifyStudy(tc.doc, tc.catalog)
+		if kind != tc.wantKind || title != tc.wantTitle {
+			t.Fatalf("check=%d class=%s kind=%s title=%s", i+1, tc.name, kind, title)
+		}
 	}
 }
 

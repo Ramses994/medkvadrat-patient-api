@@ -181,8 +181,8 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 		if id <= 0 || !looksPDF(name, ext) {
 			continue
 		}
-		classifySrc := strings.TrimSpace(folder + " " + name)
-		kind, title := classifyStudy(classifySrc)
+		// Document (FileName) and catalog (FOLDER) stay separate — never concatenated before classify.
+		kind, title := classifyStudy(name, folder)
 		out = append(out, Study{
 			ID:           id,
 			Kind:         kind,
@@ -523,11 +523,26 @@ type studyClassHit struct {
 	title string
 }
 
-func classifyStudy(name string) (kind, title string) {
+// classifyStudy scores document (FileName) and catalog (FOLDER) independently.
+// Unique document wins; otherwise unique catalog; credible conflicts → neutral.
+func classifyStudy(doc, catalog string) (kind, title string) {
+	docs := collectDocumentStudyHits(doc)
+	if hit, ok := uniqueStudyClass(docs); ok {
+		return hit.kind, hit.title
+	}
+	if len(docs) > 1 {
+		return "study", "Обследование"
+	}
+	cats := collectCatalogStudyHits(catalog)
+	if hit, ok := uniqueStudyClass(cats); ok {
+		return hit.kind, hit.title
+	}
+	return "study", "Обследование"
+}
+
+func collectDocumentStudyHits(name string) []studyClassHit {
 	n := strings.ToLower(foldYo(name))
 	toks := studyNameTokens(n)
-
-	// 1) Document-specific signals (narrow). Ambiguity → neutral.
 	var docs []studyClassHit
 	if strings.Contains(n, "холтер") || strings.Contains(n, "holter") {
 		docs = append(docs, studyClassHit{"holter", "Холтер"})
@@ -556,22 +571,17 @@ func classifyStudy(name string) (kind, title string) {
 	if hasStudyToken(toks, "rg") {
 		docs = append(docs, studyClassHit{"xray", "Рентген"})
 	}
-	if strings.Contains(n, "фгдс") || strings.Contains(n, "спиро") {
-		if strings.Contains(n, "фгдс") {
-			docs = append(docs, studyClassHit{"endo", "Эндоскопия"})
-		}
-		if strings.Contains(n, "спиро") {
-			docs = append(docs, studyClassHit{"spiro", "Спирометрия"})
-		}
+	if strings.Contains(n, "фгдс") {
+		docs = append(docs, studyClassHit{"endo", "Эндоскопия"})
 	}
-	if hit, ok := uniqueStudyClass(docs); ok {
-		return hit.kind, hit.title
+	if strings.Contains(n, "спиро") {
+		docs = append(docs, studyClassHit{"spiro", "Спирометрия"})
 	}
-	if len(docs) > 1 {
-		return "study", "Обследование"
-	}
+	return docs
+}
 
-	// 2) Broader catalog categories when no single document hit.
+func collectCatalogStudyHits(name string) []studyClassHit {
+	n := strings.ToLower(foldYo(name))
 	var cats []studyClassHit
 	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") {
 		cats = append(cats, studyClassHit{"lab", "Лабораторное исследование"})
@@ -588,10 +598,7 @@ func classifyStudy(name string) (kind, title string) {
 	if strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп") {
 		cats = append(cats, studyClassHit{"endo", "Эндоскопия"})
 	}
-	if hit, ok := uniqueStudyClass(cats); ok {
-		return hit.kind, hit.title
-	}
-	return "study", "Обследование"
+	return cats
 }
 
 func uniqueStudyClass(hits []studyClassHit) (studyClassHit, bool) {
