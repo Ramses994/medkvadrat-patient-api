@@ -502,7 +502,7 @@ func TestClassifyStudy_KDL(t *testing.T) {
 func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	day := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC)
@@ -513,7 +513,7 @@ func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("study_read")
 	}
 	if len(got) != 3 {
 		t.Fatalf("n=%d", len(got))
