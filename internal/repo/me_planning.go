@@ -82,16 +82,22 @@ WHERE p.PATIENTS_ID = @pid
 ` + order, nil
 }
 
-func planningVisitsSQL() string {
-	// History feed: arrived visits only — no cancelled, no waitlist, doctor assigned.
-	// Diagnostic PDFs stay on GET /api/me/studies, not here.
-	return planningVisitSelect(500) + `
-WHERE p.PATIENTS_ID = @pid
+// planningHistoryVisibilitySQL is the shared SELECT-only gate for history list and visit result.
+// Waitlist exam ids are applied in Go via IsWaitlistExam (name LIKE already covered here).
+func planningHistoryVisibilitySQL() string {
+	return `
   AND ISNULL(p.STATUS, 0) = 0
   AND ISNULL(p.CANCELLED, 0) = 0
   AND ISNULL(p.PATIENT_ARRIVEE, 0) = 1
   AND ps.MEDECINS_ID IS NOT NULL AND ps.MEDECINS_ID > 0
-  AND ISNULL(ex.NAME, '') NOT LIKE N'%ожидан%'
+  AND ISNULL(ex.NAME, '') NOT LIKE N'%ожидан%'`
+}
+
+func planningVisitsSQL() string {
+	// History feed: arrived visits only — no cancelled, no waitlist, doctor assigned.
+	// Diagnostic PDFs stay on GET /api/me/studies, not here.
+	return planningVisitSelect(500) + `
+WHERE p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL() + `
   AND p.DATE_CONS >= CONVERT(date, @from, 23)
   AND p.DATE_CONS <= CONVERT(date, @to, 23)
 ORDER BY ` + visitAnchorExpr + ` DESC`

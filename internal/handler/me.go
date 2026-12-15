@@ -252,6 +252,11 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
+	// Same visibility as history list: configured waitlist exam ids are not patient visits.
+	if repo.IsWaitlistExam(row.ExamName, row.PlExamID, h.WaitlistExamIDs) {
+		response.Error(w, http.StatusNotFound, "NOT_FOUND", "Запись не найдена")
+		return
+	}
 	out := meVisitResultDTO{
 		PlanningID:    row.PlanningID,
 		StartsAt:      row.StartsAt,

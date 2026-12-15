@@ -147,14 +147,27 @@ func TestPlanningSQL_KeepsHeureModuloAndLimits(t *testing.T) {
 
 func TestPlanningVisitsSQL_HistoryFilters(t *testing.T) {
 	q := planningVisitsSQL()
-	for _, want := range []string{
-		"ISNULL(p.CANCELLED, 0) = 0",
-		"ps.MEDECINS_ID IS NOT NULL",
-		"NOT LIKE N'%ожидан%'",
-		"PATIENT_ARRIVEE",
-	} {
-		if !strings.Contains(q, want) {
-			t.Fatalf("missing filter class %q", want)
+	checks := []struct {
+		class string
+		frag  string
+	}{
+		{"cancelled", "ISNULL(p.CANCELLED, 0) = 0"},
+		{"doctor", "ps.MEDECINS_ID IS NOT NULL"},
+		{"waitlist_name", "NOT LIKE N'%ожидан%'"},
+		{"arrived", "PATIENT_ARRIVEE"},
+		{"status", "ISNULL(p.STATUS, 0) = 0"},
+	}
+	for i, c := range checks {
+		if !strings.Contains(q, c.frag) {
+			t.Fatalf("history_filter_missing class=%s check=%d", c.class, i+1)
+		}
+	}
+	vr := `
+WHERE p.PLANNING_ID = @id
+  AND p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL()
+	for i, c := range checks {
+		if !strings.Contains(vr, c.frag) {
+			t.Fatalf("visit_result_filter_missing class=%s check=%d", c.class, i+1)
 		}
 	}
 }

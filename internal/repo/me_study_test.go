@@ -555,6 +555,55 @@ func TestClassifyStudy_TokenBoundariesAndPriority(t *testing.T) {
 	}
 }
 
+func TestClassifyStudy_ConflictNeutral(t *testing.T) {
+	// Document-level conflict → neutral (do not pick either side).
+	kind, title := classifyStudy("ФГДС и спирометрия")
+	if kind != "study" || title != "Обследование" {
+		t.Fatalf("doc_conflict kind=%s title=%s", kind, title)
+	}
+	kind, title = classifyStudy("УЗИ КТ")
+	if kind != "study" || title != "Обследование" {
+		t.Fatalf("doc_dual kind=%s title=%s", kind, title)
+	}
+	// Catalog-level conflict when no unique document hit.
+	kind, title = classifyStudy("лабораторный рентген")
+	if kind != "study" || title != "Обследование" {
+		t.Fatalf("cat_conflict kind=%s title=%s", kind, title)
+	}
+	// Document hit wins over broader catalog wording.
+	kind, title = classifyStudy("КДЛ лабораторный анализ")
+	if kind != "lab" || title != "Лабораторное исследование" {
+		t.Fatalf("doc_over_cat kind=%s title=%s", kind, title)
+	}
+}
+
+func TestStudyListAvailability_UnavailableRootNotUnknown(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal("mock_init")
+	}
+	defer db.Close()
+	missing := filepath.Join(t.TempDir(), "absent-root")
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(
+		sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+			AddRow(int64(4), "ЭКГ.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil, "").
+			AddRow(int64(5), "КДЛ.pdf", "pdf", int64(12), time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC), nil, ""),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: missing}}
+	got, err := r.StudiesByPatient(context.Background(), 7)
+	if err != nil {
+		t.Fatal("study_read")
+	}
+	if len(got) != 2 {
+		t.Fatalf("n=%d", len(got))
+	}
+	for i, s := range got {
+		if s.Availability != StudyUnavailable {
+			t.Fatalf("availability_check=%d got=%s", i+1, s.Availability)
+		}
+	}
+}
+
 func TestDisambiguateSameDayStudyDescriptions(t *testing.T) {
 	day := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
 	studies := []Study{

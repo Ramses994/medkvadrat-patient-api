@@ -164,6 +164,7 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	}
 	defer rows.Close()
 	out := make([]Study, 0)
+	rootOK := map[int64]bool{} // per-list cache of disk root readability
 	for rows.Next() {
 		var id, diskID int64
 		var name, ext, folder string
@@ -188,7 +189,7 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 			Title:        title,
 			StudyDate:    pickStudyDate(consult, created),
 			Description:  studyDescription(kind),
-			Availability: r.studyListAvailability(plan.mode, diskID),
+			Availability: r.studyListAvailability(plan.mode, diskID, rootOK),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -275,18 +276,32 @@ func studyDayKey(t *time.Time) string {
 	return t.UTC().Format("2006-01-02")
 }
 
-func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64) string {
+func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64, rootOK map[int64]bool) string {
 	switch mode {
 	case studyModeBlob:
 		// Blob rows in the published list are readable without a virtual-disk root.
 		return StudyAvailable
 	case studyModeFile:
-		root, ok := r.diskRoot(diskID)
-		if !ok {
-			return StudyUnavailable
+		if rootOK != nil {
+			if ok, seen := rootOK[diskID]; seen {
+				if !ok {
+					return StudyUnavailable
+				}
+				return StudyUnknown
+			}
 		}
-		// Mapped but missing/unreadable root → unavailable (no path leakage).
-		if _, err := os.Stat(root); err != nil {
+		root, mapped := r.diskRoot(diskID)
+		ok := false
+		if mapped {
+			if _, err := os.Stat(root); err == nil {
+				ok = true
+			}
+		}
+		if rootOK != nil {
+			rootOK[diskID] = ok
+		}
+		if !ok {
+			// Missing allowlist entry or unreadable mount → unavailable (never unknown).
 			return StudyUnavailable
 		}
 		// Root exists; concrete file is not probed on the list path.
@@ -360,6 +375,10 @@ func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, stu
 	}
 	root, ok := r.diskRoot(diskID)
 	if !ok {
+		return nil, ErrStudyUnavailable
+	}
+	// Storage down / mount missing → 503, never a false 404 for a missing host root.
+	if _, err := os.Stat(root); err != nil {
 		return nil, ErrStudyUnavailable
 	}
 	rel, ok := studyRelPath(name)
@@ -499,35 +518,93 @@ func looksPDF(name, ext string) bool {
 	return baseName != "" && !strings.Contains(baseName, ".")
 }
 
+type studyClassHit struct {
+	kind  string
+	title string
+}
+
 func classifyStudy(name string) (kind, title string) {
 	n := strings.ToLower(foldYo(name))
 	toks := studyNameTokens(n)
-	switch {
-	case strings.Contains(n, "холтер") || strings.Contains(n, "holter"):
-		return "holter", "Холтер"
-	case strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi"):
-		return "echo", "ЭхоКГ"
-	case hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард"):
-		return "ecg", "ЭКГ"
-	case hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
-		return "lab", "Лабораторное исследование"
-	case hasStudyToken(toks, "узи") || strings.Contains(n, "ультраз"):
-		return "uzi", "УЗИ"
-	case strings.Contains(n, "маммо") || hasStudyToken(toks, "ммг"):
-		return "mmg", "Маммография"
-	case strings.Contains(n, "флюор") || strings.Contains(n, "рентген") || hasStudyToken(toks, "rg"):
-		return "xray", "Рентген"
-	case hasStudyToken(toks, "мрт") || hasStudyToken(toks, "mri"):
-		return "mri", "МРТ"
-	case strings.Contains(n, "компьютерн") || hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct"):
-		return "ct", "КТ"
-	case strings.Contains(n, "фгдс") || strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп"):
-		return "endo", "Эндоскопия"
-	case strings.Contains(n, "спиро"):
-		return "spiro", "Спирометрия"
-	default:
+
+	// 1) Document-specific signals (narrow). Ambiguity → neutral.
+	var docs []studyClassHit
+	if strings.Contains(n, "холтер") || strings.Contains(n, "holter") {
+		docs = append(docs, studyClassHit{"holter", "Холтер"})
+	}
+	if strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi") {
+		docs = append(docs, studyClassHit{"echo", "ЭхоКГ"})
+	}
+	if hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард") {
+		docs = append(docs, studyClassHit{"ecg", "ЭКГ"})
+	}
+	if hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") {
+		docs = append(docs, studyClassHit{"lab", "Лабораторное исследование"})
+	}
+	if hasStudyToken(toks, "узи") {
+		docs = append(docs, studyClassHit{"uzi", "УЗИ"})
+	}
+	if strings.Contains(n, "маммо") || hasStudyToken(toks, "ммг") {
+		docs = append(docs, studyClassHit{"mmg", "Маммография"})
+	}
+	if hasStudyToken(toks, "мрт") || hasStudyToken(toks, "mri") {
+		docs = append(docs, studyClassHit{"mri", "МРТ"})
+	}
+	if hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct") {
+		docs = append(docs, studyClassHit{"ct", "КТ"})
+	}
+	if hasStudyToken(toks, "rg") {
+		docs = append(docs, studyClassHit{"xray", "Рентген"})
+	}
+	if strings.Contains(n, "фгдс") || strings.Contains(n, "спиро") {
+		if strings.Contains(n, "фгдс") {
+			docs = append(docs, studyClassHit{"endo", "Эндоскопия"})
+		}
+		if strings.Contains(n, "спиро") {
+			docs = append(docs, studyClassHit{"spiro", "Спирометрия"})
+		}
+	}
+	if hit, ok := uniqueStudyClass(docs); ok {
+		return hit.kind, hit.title
+	}
+	if len(docs) > 1 {
 		return "study", "Обследование"
 	}
+
+	// 2) Broader catalog categories when no single document hit.
+	var cats []studyClassHit
+	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") {
+		cats = append(cats, studyClassHit{"lab", "Лабораторное исследование"})
+	}
+	if strings.Contains(n, "ультраз") {
+		cats = append(cats, studyClassHit{"uzi", "УЗИ"})
+	}
+	if strings.Contains(n, "флюор") || strings.Contains(n, "рентген") {
+		cats = append(cats, studyClassHit{"xray", "Рентген"})
+	}
+	if strings.Contains(n, "компьютерн") {
+		cats = append(cats, studyClassHit{"ct", "КТ"})
+	}
+	if strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп") {
+		cats = append(cats, studyClassHit{"endo", "Эндоскопия"})
+	}
+	if hit, ok := uniqueStudyClass(cats); ok {
+		return hit.kind, hit.title
+	}
+	return "study", "Обследование"
+}
+
+func uniqueStudyClass(hits []studyClassHit) (studyClassHit, bool) {
+	if len(hits) == 0 {
+		return studyClassHit{}, false
+	}
+	first := hits[0]
+	for i := 1; i < len(hits); i++ {
+		if hits[i].kind != first.kind {
+			return studyClassHit{}, false
+		}
+	}
+	return first, true
 }
 
 func studyNameTokens(n string) []string {
