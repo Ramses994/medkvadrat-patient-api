@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // ErrStudyNotFound means the attachment is missing, empty, or not owned by the patient.
@@ -469,24 +470,25 @@ func looksPDF(name, ext string) bool {
 
 func classifyStudy(name string) (kind, title string) {
 	n := strings.ToLower(foldYo(name))
+	toks := studyNameTokens(n)
 	switch {
 	case strings.Contains(n, "холтер") || strings.Contains(n, "holter"):
 		return "holter", "Холтер"
 	case strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi"):
 		return "echo", "ЭхоКГ"
-	case strings.Contains(n, "экг") || strings.Contains(n, "ecg"):
+	case hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард"):
 		return "ecg", "ЭКГ"
-	case strings.Contains(n, "кдл") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "пцр"):
+	case hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
 		return "lab", "Лабораторное исследование"
-	case strings.Contains(n, "узи") || strings.Contains(n, "ультраз"):
+	case hasStudyToken(toks, "узи") || strings.Contains(n, "ультраз"):
 		return "uzi", "УЗИ"
-	case strings.Contains(n, "маммо") || strings.Contains(n, "ммг"):
+	case strings.Contains(n, "маммо") || hasStudyToken(toks, "ммг"):
 		return "mmg", "Маммография"
-	case strings.Contains(n, "флюор") || strings.Contains(n, "рентген") || strings.Contains(n, "rg ") || strings.HasPrefix(n, "rg"):
+	case strings.Contains(n, "флюор") || strings.Contains(n, "рентген") || hasStudyToken(toks, "rg"):
 		return "xray", "Рентген"
-	case strings.Contains(n, "мрт") || strings.Contains(n, "mri"):
+	case hasStudyToken(toks, "мрт") || hasStudyToken(toks, "mri"):
 		return "mri", "МРТ"
-	case strings.Contains(n, "компьютерн") || strings.Contains(n, "кт ") || strings.Contains(n, "кт_") || strings.Contains(n, "кт-") || strings.HasPrefix(n, "кт.") || n == "кт":
+	case strings.Contains(n, "компьютерн") || hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct"):
 		return "ct", "КТ"
 	case strings.Contains(n, "фгдс") || strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп"):
 		return "endo", "Эндоскопия"
@@ -495,6 +497,30 @@ func classifyStudy(name string) (kind, title string) {
 	default:
 		return "study", "Обследование"
 	}
+}
+
+func studyNameTokens(n string) []string {
+	fields := strings.FieldsFunc(n, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func hasStudyToken(toks []string, want string) bool {
+	want = foldYo(strings.ToLower(want))
+	for _, t := range toks {
+		if foldYo(t) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // bytesLookLikePDF accepts only a real header "%PDF-M.m".

@@ -18,11 +18,13 @@ func TestProfileSelectLabel_Shapes(t *testing.T) {
 		{"петров-сидоров", "пётр", "петрович", 3, true, false},
 		// Name already contains patronymic + separate field: keep one patronymic → 3 parts.
 		{"  иванов  ", "  иван  иванович  ", "иванович", 3, true, false},
+		// Compound patronymic duplicated at end of given name → strip 2-word suffix → 4 parts (not 6).
+		{"иванов", "мария алиевна кызы", "алиевна кызы", 4, true, false},
 		{"", "", "", 0, false, true},
-		{"иванов", "", "", 1, true, false},              // empty given name → last initial only
-		{"сидоров", "пётр", "петрович", 3, true, false}, // ё → е folding in title only
+		{"иванов", "", "", 1, true, false},
+		{"сидоров", "пётр", "петрович", 3, true, false},
 		{"ковалёв", "алексей", "алексеевич", 3, true, false},
-		{"иванов", "мария", "алиевна кызы", 4, true, false}, // compound patronymic (words + initial)
+		{"иванов", "мария", "алиевна кызы", 4, true, false},
 	}
 	for i, tc := range cases {
 		got := ProfileSelectLabel(tc.nom, tc.prenom, tc.patronyme)
@@ -81,6 +83,14 @@ func TestProfileSelectLabel_YoAndCompoundPatronym(t *testing.T) {
 	got2 := ProfileSelectLabel("иванов", "мария", "алиевна кызы")
 	if len(strings.Fields(got2)) != 4 {
 		t.Fatalf("compound patronym parts")
+	}
+	got3 := ProfileSelectLabel("иванов", "мария алиевна кызы", "алиевна кызы")
+	if len(strings.Fields(got3)) != 4 {
+		t.Fatalf("compound duplicate strip parts")
+	}
+	got4 := ProfileSelectLabel("иванов", "", "петрович")
+	if len(strings.Fields(got4)) != 2 {
+		t.Fatalf("empty given name with patronymic parts")
 	}
 }
 

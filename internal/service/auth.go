@@ -34,7 +34,9 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 		return handler.OTPRequestResult{}, err
 	}
 	// Best-effort purge of finished/expired OTP rows (keeps SQLite candidate JSON short-lived).
-	_, _ = otp.NewRepo(s.SQLite).DeleteExpired(ctx, now)
+	if _, err := otp.NewRepo(s.SQLite).DeleteExpired(ctx, now); err != nil {
+		s.Logger.Error("otp cleanup failed", "class", "otp_cleanup")
+	}
 
 	pilot := s.Config.Auth.Mode == "pilot"
 	if s.Config.Auth.WhitelistRequired() {

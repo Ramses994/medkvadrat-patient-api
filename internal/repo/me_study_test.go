@@ -499,6 +499,83 @@ func TestClassifyStudy_KDL(t *testing.T) {
 	}
 }
 
+func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	day := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC)
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
+		AddRow(int64(11), "ЭКГ a.pdf", "pdf", int64(12), day, nil).
+		AddRow(int64(12), "ЭКГ b.pdf", "pdf", int64(12), day, nil).
+		AddRow(int64(13), "КДЛ c.pdf", "pdf", int64(12), day, nil))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
+	got, err := r.StudiesByPatient(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("n=%d", len(got))
+	}
+	if got[0].Kind != "ecg" || strings.Contains(got[0].Description, " · ") {
+		t.Fatal("first same-day ecg keeps base description")
+	}
+	if got[1].Kind != "ecg" || !strings.HasSuffix(got[1].Description, " · 2") {
+		t.Fatal("second same-day ecg needs ordinal")
+	}
+	if got[2].Kind != "lab" || strings.Contains(got[2].Description, " · ") {
+		t.Fatal("different kind same day must not get ordinal")
+	}
+}
+
+func TestClassifyStudy_TokenBoundariesAndPriority(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantKind string
+	}{
+		{"кт грудной клетки", "ct"},
+		{"КТ", "ct"},
+		{"мрт головного", "mri"},
+		{"узи органов", "uzi"},
+		{"холтер суточный", "holter"},
+		{"эхокг", "echo"},
+		{"электрокардиография", "ecg"}, // must not become ct via substring "кт"
+		{"пакет документов", "study"},
+		{"факт осмотра", "study"},
+		{"неизвестный тип", "study"},
+	}
+	for i, tc := range cases {
+		kind, _ := classifyStudy(tc.raw)
+		if kind != tc.wantKind {
+			t.Fatalf("case %d kind=%s", i, kind)
+		}
+	}
+}
+
+func TestDisambiguateSameDayStudyDescriptions(t *testing.T) {
+	day := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	studies := []Study{
+		{Kind: "ecg", Description: "Электрокардиография", StudyDate: &day},
+		{Kind: "ecg", Description: "Электрокардиография", StudyDate: &day},
+		{Kind: "lab", Description: "Лабораторное исследование", StudyDate: &day},
+		{Kind: "ecg", Description: "Электрокардиография", StudyDate: nil},
+	}
+	disambiguateSameDayStudyDescriptions(studies)
+	if studies[0].Description != "Электрокардиография" {
+		t.Fatal("first same-day keeps base")
+	}
+	if !strings.HasSuffix(studies[1].Description, " · 2") {
+		t.Fatal("second same-day needs ordinal")
+	}
+	if strings.Contains(studies[2].Description, " · ") {
+		t.Fatal("different kind must not get ordinal")
+	}
+	if strings.Contains(studies[3].Description, " · ") {
+		t.Fatal("nil-date singleton must not get ordinal")
+	}
+}
+
 func TestAssembleVisitSections_SkipsEmpty(t *testing.T) {
 	got := assembleVisitSections(visitProtocolTexts{
 		Complaints:    "боль",

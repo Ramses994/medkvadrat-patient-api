@@ -65,14 +65,20 @@ func DisambiguateProfileSelectLabels(labels []string) []string {
 
 func stripTrailingPatronym(first, middle string) string {
 	fields := strings.Fields(first)
-	if len(fields) == 0 || middle == "" {
+	midFields := strings.Fields(middle)
+	if len(fields) == 0 || len(midFields) == 0 {
 		return first
 	}
-	last := fields[len(fields)-1]
-	if foldYo(strings.ToLower(last)) != foldYo(strings.ToLower(middle)) {
+	if len(fields) < len(midFields) {
 		return first
 	}
-	return strings.Join(fields[:len(fields)-1], " ")
+	suffix := fields[len(fields)-len(midFields):]
+	for i := range midFields {
+		if foldYo(strings.ToLower(suffix[i])) != foldYo(strings.ToLower(midFields[i])) {
+			return first
+		}
+	}
+	return strings.Join(fields[:len(fields)-len(midFields)], " ")
 }
 
 func lastInitial(last string) string {
