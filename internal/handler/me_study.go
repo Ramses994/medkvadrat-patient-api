@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/repo"
@@ -12,9 +13,12 @@ import (
 )
 
 type meStudyDTO struct {
-	ID    int64  `json:"study_id"`
-	Kind  string `json:"kind"`
-	Title string `json:"title"`
+	ID           int64   `json:"study_id"`
+	Kind         string  `json:"kind"`
+	Title        string  `json:"title"`
+	StudyDate    *string `json:"study_date"` // YYYY-MM-DD or null
+	Description  string  `json:"description"`
+	Availability string  `json:"availability"`
 }
 
 func (h MeHandler) Studies(w http.ResponseWriter, r *http.Request) {
@@ -34,9 +38,34 @@ func (h MeHandler) Studies(w http.ResponseWriter, r *http.Request) {
 	out := make([]meStudyDTO, 0, len(rows))
 	for _, row := range rows {
 		title := studyTitle(row.Kind, row.Title)
-		out = append(out, meStudyDTO{ID: row.ID, Kind: studyKind(row.Kind), Title: title})
+		desc := row.Description
+		if strings.TrimSpace(desc) == "" {
+			desc = title
+		}
+		avail := row.Availability
+		switch avail {
+		case repo.StudyAvailable, repo.StudyUnavailable, repo.StudyUnknown:
+		default:
+			avail = repo.StudyUnknown
+		}
+		out = append(out, meStudyDTO{
+			ID:           row.ID,
+			Kind:         studyKind(row.Kind),
+			Title:        title,
+			StudyDate:    formatStudyDate(row.StudyDate),
+			Description:  desc,
+			Availability: avail,
+		})
 	}
 	response.OK(w, out)
+}
+
+func formatStudyDate(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.UTC().Format("2006-01-02")
+	return &s
 }
 
 func (h MeHandler) StudyFile(w http.ResponseWriter, r *http.Request) {

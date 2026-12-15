@@ -43,8 +43,11 @@ type AddressGroup struct {
 var ErrConsumed = errors.New("otp request already used")
 
 type CandidatesItem struct {
-	PatientID int64  `json:"patient_id"`
-	FullName  string `json:"full_name,omitempty"` // server-side only; never returned to clients
+	PatientID  int64  `json:"patient_id"`
+	FullName   string `json:"full_name,omitempty"`   // server-side only; never returned to clients
+	LastName   string `json:"last_name,omitempty"`   // server-side only
+	FirstName  string `json:"first_name,omitempty"`  // server-side only
+	MiddleName string `json:"middle_name,omitempty"` // server-side only
 }
 
 type Repo struct {

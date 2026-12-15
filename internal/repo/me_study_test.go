@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
@@ -137,23 +138,26 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK"}).
-		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12)).
-		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12)).
-		AddRow(int64(6), "снимок.jpg", "jpg", int64(12)))
-	r := &MeRepo{db: db}
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
+		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil).
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12), nil, time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)).
+		AddRow(int64(6), "снимок.jpg", "jpg", int64(12), nil, nil))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 2 {
-		t.Fatalf("%+v", got)
+		t.Fatalf("n=%d", len(got))
 	}
 	if got[0].Kind != "ecg" || got[0].Title != "ЭКГ" || strings.Contains(got[0].Title, "pdf") {
-		t.Fatalf("%+v", got[0])
+		t.Fatalf("ecg kind/title")
+	}
+	if got[0].StudyDate == nil || got[0].Availability != StudyAvailable || got[0].Description == "" {
+		t.Fatalf("ecg meta")
 	}
 	if got[1].Kind != "lab" || got[1].Title != "Лабораторное исследование" {
-		t.Fatalf("%+v", got[1])
+		t.Fatalf("lab kind/title")
 	}
 }
 

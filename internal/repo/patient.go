@@ -47,6 +47,9 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 			return nil, fmt.Errorf("scan otp patients: %w", err)
 		}
 		p.Email = ChartEmail(pochta, legacy)
+		p.LastName = collapseSpaces(nom)
+		p.FirstName = collapseSpaces(prenom)
+		p.MiddleName = collapseSpaces(patronyme)
 		p.FullName = PatientDisplayName(nom, prenom, patronyme)
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue

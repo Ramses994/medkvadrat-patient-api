@@ -42,6 +42,12 @@ func TestStudyFile_InlineNoStore(t *testing.T) {
 	if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
 		t.Fatalf("cache %q", cc)
 	}
+	if xcto := w.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("xcto %q", xcto)
+	}
+	if w.Header().Get("X-Frame-Options") != "" {
+		t.Fatal("XFO must be owned by web edge, not API")
+	}
 	disp := strings.ToLower(w.Header().Get("Content-Disposition"))
 	if strings.Contains(disp, "attachment") || strings.Contains(disp, "filename") {
 		t.Fatalf("disposition %q", disp)

@@ -167,10 +167,7 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 		} else {
 			merged := &otpProfileGroup{}
 			for _, p := range pats {
-				merged.candidates = append(merged.candidates, otp.CandidatesItem{
-					PatientID: p.PatientID,
-					FullName:  p.FullName,
-				})
+				merged.candidates = append(merged.candidates, otpCandidateFromPatient(p))
 			}
 			groups = []*otpProfileGroup{merged}
 		}
@@ -351,7 +348,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
 
-	item := otp.CandidatesItem{PatientID: p.PatientID, FullName: p.FullName}
+	item := otpCandidateFromPatient(p)
 	final := []otp.AddressGroup{{
 		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
 		Candidates: []otp.CandidatesItem{item},
@@ -893,21 +890,28 @@ func groupOTPProfiles(pats []repo.OTPPatient, whitelisted bool) []*otpProfileGro
 		email := strings.TrimSpace(p.Email)
 		if email == "" {
 			if whitelisted {
-				add("", "", otp.CandidatesItem{PatientID: p.PatientID, FullName: p.FullName})
+				add("", "", otpCandidateFromPatient(p))
 			}
 			continue
 		}
-		add(otpAddressKey(email), email, otp.CandidatesItem{
-			PatientID: p.PatientID,
-			FullName:  p.FullName,
-		})
+		add(otpAddressKey(email), email, otpCandidateFromPatient(p))
 	}
 	if whitelisted && len(groups) == 0 {
 		for _, p := range pats {
-			add("", "", otp.CandidatesItem{PatientID: p.PatientID, FullName: p.FullName})
+			add("", "", otpCandidateFromPatient(p))
 		}
 	}
 	return groups
+}
+
+func otpCandidateFromPatient(p repo.OTPPatient) otp.CandidatesItem {
+	return otp.CandidatesItem{
+		PatientID:  p.PatientID,
+		FullName:   p.FullName,
+		LastName:   p.LastName,
+		FirstName:  p.FirstName,
+		MiddleName: p.MiddleName,
+	}
 }
 
 func (s *Services) finishVerified(ctx context.Context, client auth.Client, requestID, phone string, cands []otp.CandidatesItem, previousRefresh string) (handler.OTPVerifyResult, error) {
@@ -957,10 +961,19 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 		return handler.OTPVerifyResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
 	out := make([]handler.Candidate, 0, len(cands))
+	labels := make([]string, 0, len(cands))
+	for i, c := range cands {
+		label := repo.ProfileSelectLabel(c.LastName, c.FirstName, c.MiddleName)
+		if label == "" {
+			label = "Профиль " + strconv.Itoa(i+1)
+		}
+		labels = append(labels, label)
+	}
+	labels = repo.DisambiguateProfileSelectLabels(labels)
 	for i, c := range cands {
 		out = append(out, handler.Candidate{
 			PatientID: c.PatientID,
-			Label:     "Профиль " + strconv.Itoa(i+1),
+			Label:     labels[i],
 		})
 	}
 	return handler.OTPVerifyResult{SelectToken: plain, Candidates: out}, nil
@@ -1077,12 +1090,12 @@ func uniqueOTPCode(taken []string) (string, error) {
 }
 
 const (
-	otpSentMessage         = "Если номер зарегистрирован в клинике, код отправлен на e-mail из карточки"
-	otpPilotMessage          = "Введите код доступа пилота"
-	otpMaxSentMessage        = "Если номер привязан к MAX, код отправлен в мессенджер"
-	otpMaxNoDeliveryMessage  = "Код в MAX не отправлен. Получите код на e-mail или привяжите номер в боте."
+	otpSentMessage            = "Если номер зарегистрирован в клинике, код отправлен на e-mail из карточки"
+	otpPilotMessage           = "Введите код доступа пилота"
+	otpMaxSentMessage         = "Если номер привязан к MAX, код отправлен в мессенджер"
+	otpMaxNoDeliveryMessage   = "Код в MAX не отправлен. Получите код на e-mail или привяжите номер в боте."
 	otpEmailNoDeliveryMessage = "Код на e-mail не отправлен. Проверьте данные карты или выберите вход через MAX."
-	otpDeliveryNone          = "none"
+	otpDeliveryNone           = "none"
 )
 
 func otpDelivery(mode, channel string) string {

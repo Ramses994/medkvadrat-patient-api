@@ -60,7 +60,10 @@ func (fakeMeSvc) MeStudies(ctx context.Context, patientID int64) ([]repo.Study, 
 	if patientID != 1548055 {
 		return nil, repo.ErrStudyNotFound
 	}
-	return []repo.Study{{ID: 7, Kind: "ecg", Title: "ЭКГ"}}, nil
+	return []repo.Study{{
+		ID: 7, Kind: "ecg", Title: "ЭКГ",
+		Description: "ЭКГ", Availability: repo.StudyAvailable,
+	}}, nil
 }
 
 func (fakeMeSvc) MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {

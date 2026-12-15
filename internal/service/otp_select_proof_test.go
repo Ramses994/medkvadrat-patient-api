@@ -33,9 +33,16 @@ func TestOTP_SelectCandidatesUseSafeLabels(t *testing.T) {
 		if c.Label == "" || strings.Contains(c.Label, "@") {
 			t.Fatalf("candidate %d label unsafe", i)
 		}
+		// Fixtures share the same synthetic NOM; collision suffix expected on 2nd.
+		if strings.ContainsAny(c.Label, "0123456789") && !strings.Contains(c.Label, "·") && !strings.HasPrefix(c.Label, "Профиль ") {
+			t.Fatalf("candidate %d unexpected digits", i)
+		}
 	}
-	if verified.Candidates[0].Label != "Профиль 1" || verified.Candidates[1].Label != "Профиль 2" {
-		t.Fatalf("labels=%q %q", verified.Candidates[0].Label, verified.Candidates[1].Label)
+	if verified.Candidates[0].Label == verified.Candidates[1].Label {
+		t.Fatal("colliding labels must be disambiguated")
+	}
+	if !strings.Contains(verified.Candidates[1].Label, " · 2") {
+		t.Fatal("second collision needs ordinal suffix")
 	}
 }
 

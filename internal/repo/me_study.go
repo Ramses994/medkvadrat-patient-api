@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ErrStudyNotFound means the attachment is missing, empty, or not owned by the patient.
@@ -24,6 +25,7 @@ var ErrStudyUnavailable = errors.New("study unavailable")
 const studyPDFMaxBytes = 12 << 20
 
 // File-based Medialog IMAGES (FileName + VIRTUAL_DISKS_ID), no IMAGE/NAME/EXT columns.
+// Date_Consultation is the consultation/study date; KRN_CREATE_DATE is the fallback.
 const studyListSQLFile = `
 SELECT TOP 100
   Images_ID,
@@ -32,13 +34,15 @@ SELECT TOP 100
     WHEN LOWER(ISNULL(FileName, '')) LIKE '%.pdf' THEN 'pdf'
     ELSE ''
   END,
-  ISNULL(VIRTUAL_DISKS_ID, 0)
+  ISNULL(VIRTUAL_DISKS_ID, 0),
+  Date_Consultation,
+  KRN_CREATE_DATE
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
   AND ISNULL(ExternalFile, 0) = 0
   AND LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
-ORDER BY Images_ID DESC`
+ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC`
 
 const studyMetaSQLFile = `
 SELECT
@@ -71,7 +75,9 @@ SELECT TOP 100
     WHEN SUBSTRING(IMAGE, 1, 5) = 0x255044462D THEN 'pdf'
     ELSE ISNULL(CAST(EXT AS varchar(16)), '')
   END,
-  CAST(0 AS int)
+  CAST(0 AS int),
+  CAST(NULL AS datetime),
+  CAST(NULL AS datetime)
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
@@ -117,11 +123,21 @@ func defaultStudySQLBlob() studySQL {
 	return studySQL{list: studyListSQLBlob, pdf: studyPDFSQLBlob, mode: studyModeBlob}
 }
 
-// Study is a patient-owned PDF attachment. Title is a fixed label, never a filename.
+// StudyAvailability is a confirmed list-time availability state (no PDF body read).
+const (
+	StudyAvailable   = "available"
+	StudyUnavailable = "unavailable"
+	StudyUnknown     = "unknown"
+)
+
+// Study is a patient-owned PDF attachment. Title/Description are fixed labels, never filenames.
 type Study struct {
-	ID    int64
-	Kind  string
-	Title string
+	ID           int64
+	Kind         string
+	Title        string
+	StudyDate    *time.Time // calendar date; nil when MIS has none
+	Description  string
+	Availability string
 }
 
 // StudiesByPatient lists PDF attachments owned by patientID (read-only).
@@ -142,19 +158,72 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	for rows.Next() {
 		var id, diskID int64
 		var name, ext string
-		if err := rows.Scan(&id, &name, &ext, &diskID); err != nil {
+		var consult, created sql.NullTime
+		if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created); err != nil {
 			return nil, fmt.Errorf("visit studies: %w", err)
 		}
 		if id <= 0 || !looksPDF(name, ext) {
 			continue
 		}
 		kind, title := classifyStudy(name)
-		out = append(out, Study{ID: id, Kind: kind, Title: title})
+		out = append(out, Study{
+			ID:           id,
+			Kind:         kind,
+			Title:        title,
+			StudyDate:    pickStudyDate(consult, created),
+			Description:  studyDescription(kind, title),
+			Availability: r.studyListAvailability(plan.mode, diskID),
+		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("visit studies: %w", err)
 	}
 	return out, nil
+}
+
+func pickStudyDate(consult, created sql.NullTime) *time.Time {
+	src := consult
+	if !src.Valid {
+		src = created
+	}
+	if !src.Valid {
+		return nil
+	}
+	t := src.Time
+	y := t.Year()
+	if y < 1800 || y > 2200 {
+		return nil
+	}
+	d := time.Date(y, t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	return &d
+}
+
+func studyDescription(kind, title string) string {
+	switch kind {
+	case "ecg":
+		return "ЭКГ"
+	case "lab":
+		return "Лабораторное исследование"
+	default:
+		if strings.TrimSpace(title) != "" {
+			return "Обследование"
+		}
+		return "Обследование"
+	}
+}
+
+func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64) string {
+	switch mode {
+	case studyModeBlob:
+		return StudyAvailable
+	case studyModeFile:
+		if _, ok := r.diskRoot(diskID); !ok {
+			return StudyUnavailable
+		}
+		return StudyAvailable
+	default:
+		return StudyUnknown
+	}
 }
 
 // StudyPDF returns PDF bytes for one attachment owned by patientID.
@@ -397,7 +466,7 @@ var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
 // checked, so the list and the PDF stay empty instead of failing the request.
 func unavailableStudySQL() studySQL {
 	return studySQL{
-		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)), CAST(0 AS int) WHERE 1 = 0",
+		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)), CAST(0 AS int), CAST(NULL AS datetime), CAST(NULL AS datetime) WHERE 1 = 0",
 		pdf:  "SELECT CAST(NULL AS varbinary(8)) WHERE 1 = 0",
 		meta: "SELECT CAST('' AS varchar(200)), CAST(0 AS int), CAST(0 AS int), CAST(0 AS int) WHERE 1 = 0",
 		mode: studyModeUnavailable,
@@ -477,6 +546,28 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 			list = strings.ReplaceAll(list, ",\n  ISNULL(VIRTUAL_DISKS_ID, 0)", ",\n  CAST(0 AS int)")
 			meta = strings.ReplaceAll(meta, "ISNULL(VIRTUAL_DISKS_ID, 0)", "CAST(0 AS int)")
 		}
+		_, consultOK := cols["DATE_CONSULTATION"]
+		_, createOK := cols["KRN_CREATE_DATE"]
+		consultExpr := "Date_Consultation"
+		createExpr := "KRN_CREATE_DATE"
+		if !consultOK {
+			consultExpr = "CAST(NULL AS datetime)"
+		}
+		if !createOK {
+			createExpr = "CAST(NULL AS datetime)"
+		}
+		list = strings.ReplaceAll(list, "Date_Consultation,\n  KRN_CREATE_DATE", consultExpr+",\n  "+createExpr)
+		if consultOK || createOK {
+			list = strings.ReplaceAll(list,
+				"ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC",
+				"ORDER BY COALESCE("+consultExpr+", "+createExpr+") DESC, Images_ID DESC",
+			)
+		} else {
+			list = strings.ReplaceAll(list,
+				"ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC",
+				"ORDER BY Images_ID DESC",
+			)
+		}
 		return studySQL{list: list, meta: meta, mode: studyModeFile}, true
 	}
 
@@ -516,7 +607,7 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	if externalOK {
 		where += " AND ISNULL(ExternalFile, 0) = 0"
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int), CAST(NULL AS datetime), CAST(NULL AS datetime) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
 	if blob != "" {
 		pdf := "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
 		return studySQL{list: list, pdf: pdf, mode: studyModeBlob}, true
