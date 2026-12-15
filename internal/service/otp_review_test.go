@@ -15,7 +15,7 @@ import (
 
 func TestOTP_OldFormatPendingIsRefused(t *testing.T) {
 	s, lite, _ := otpService(t, nil)
-	cands := `[{"patient_id":11,"full_name":"Profile","masked_email":"a***@example.com"}]`
+	cands := `[{"patient_id":11,"full_name":"Profile"}]`
 	insertOldOTPRow(t, lite, "old-pending", otp.HashCodeHMAC("123456", "test-secret"), cands, false, 0)
 
 	_, err := s.OTPVerify(context.Background(), "old-pending", "123456")
@@ -33,7 +33,8 @@ func TestOTP_OldFormatSelectedIsRefused(t *testing.T) {
 	insertOldOTPRow(t, lite, "old-selected", otp.HashCodeHMAC("123456", "test-secret"), cands, true, 11)
 
 	for _, id := range []int64{11, 22} {
-		if _, err := s.OTPSelectPatient(context.Background(), "old-selected", id); !isCode(err, 401, "OTP_EXPIRED") {
+		// Old rows have no select_proof — selection by legacy request id is refused.
+		if _, err := s.OTPSelectPatient(context.Background(), "old-selected", id); !isCode(err, 401, "OTP_INVALID") {
 			t.Fatalf("select %d err=%v", id, err)
 		}
 	}
@@ -59,10 +60,10 @@ func TestOTP_EmailCaseBeforeAtIsAnotherAddress(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["Ivan@Mail.ru"])
 	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("other address err=%v", err)
+		t.Fatalf("other address class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 1 {
 		t.Fatalf("tokens=%d", n)
@@ -115,7 +116,7 @@ func TestOTP_CodesInOneRequestDiffer(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, "222222")
 	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
 	}
 }
 
@@ -172,7 +173,7 @@ func TestOTP_PilotOutsideWhitelistIsRefused(t *testing.T) {
 	}
 }
 
-func TestOTP_PilotSeveralAddressesGetNoCode(t *testing.T) {
+func TestOTP_PilotSeveralAddressesOffersPhoneScopedChooser(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{
 		{id: 11, email: "a@example.com"},
 		{id: 22, email: "b@example.com"},
@@ -183,11 +184,23 @@ func TestOTP_PilotSeveralAddressesGetNoCode(t *testing.T) {
 	if err != nil || res.RequestID == "" || len(sent) != 0 {
 		t.Fatalf("err=%v mails=%d", err, len(sent))
 	}
-	if _, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("verify err=%v", err)
+	verified, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode)
+	if err != nil || verified.SelectToken == "" || verified.Access != "" {
+		t.Fatalf("verify err=%v access_empty=%v select=%v", err, verified.Access == "", verified.SelectToken != "")
+	}
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
+	}
+	if len(ids) != 2 || !ids[11] || !ids[22] {
+		t.Fatalf("candidates=%v", ids)
 	}
 	if n := tokenCount(t, lite); n != 0 {
 		t.Fatalf("tokens=%d", n)
+	}
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
+		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
 	}
 }
 

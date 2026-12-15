@@ -62,7 +62,7 @@ func TestAuth_WithoutWebHeaderBytesUnchanged(t *testing.T) {
 		call             string
 	}{
 		{"verify", "/api/auth/otp/verify", `{"request_id":"r","code":"1"}`, func(h AuthHandler) http.HandlerFunc { return h.OTPVerify }, 200, tokens, "verify"},
-		{"select", "/api/auth/otp/select-patient", `{"request_id":"r","patient_id":5}`, func(h AuthHandler) http.HandlerFunc { return h.OTPSelectPatient }, 200, tokens, "select"},
+		{"select", "/api/auth/otp/select-patient", `{"select_token":"tok","patient_id":5}`, func(h AuthHandler) http.HandlerFunc { return h.OTPSelectPatient }, 200, tokens, "select"},
 		{"refresh", "/api/auth/refresh", `{"refresh":"old"}`, func(h AuthHandler) http.HandlerFunc { return h.Refresh }, 200, tokens, "refresh:old"},
 		{"refresh missing", "/api/auth/refresh", `{}`, func(h AuthHandler) http.HandlerFunc { return h.Refresh }, 400,
 			`{"success":false,"error":"refresh обязателен","error_details":{"code":"VALIDATION","message":"refresh обязателен"}}` + "\n", ""},

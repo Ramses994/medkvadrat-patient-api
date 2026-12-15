@@ -42,6 +42,28 @@ func TestStudyFile_InlineNoStore(t *testing.T) {
 	if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
 		t.Fatalf("cache %q", cc)
 	}
+	if xcto := w.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("xcto %q", xcto)
+	}
+	if w.Header().Get("X-Frame-Options") != "" {
+		t.Fatal("XFO must be owned by web edge, not API")
+	}
+	// Auto-check: exactly one of each PDF security header owned by API (no duplicates).
+	if n := len(w.Header().Values("Content-Type")); n != 1 {
+		t.Fatalf("Content-Type count=%d", n)
+	}
+	if n := len(w.Header().Values("Cache-Control")); n != 1 {
+		t.Fatalf("Cache-Control count=%d", n)
+	}
+	if n := len(w.Header().Values("Content-Disposition")); n != 1 {
+		t.Fatalf("Content-Disposition count=%d", n)
+	}
+	if n := len(w.Header().Values("X-Content-Type-Options")); n != 1 {
+		t.Fatalf("XCTO count=%d", n)
+	}
+	if n := len(w.Header().Values("X-Frame-Options")); n != 0 {
+		t.Fatalf("XFO count=%d", n)
+	}
 	disp := strings.ToLower(w.Header().Get("Content-Disposition"))
 	if strings.Contains(disp, "attachment") || strings.Contains(disp, "filename") {
 		t.Fatalf("disposition %q", disp)

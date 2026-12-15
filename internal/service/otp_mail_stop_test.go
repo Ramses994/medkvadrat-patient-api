@@ -103,7 +103,7 @@ func seedMailJob(t *testing.T, s *Services, phone string) (string, int64) {
 	t.Helper()
 	reqID, err := s.createOTPRequest(context.Background(), phone, []otp.AddressGroup{{
 		CodeHash: "h",
-	}}, time.Now().Add(time.Hour), false)
+	}}, time.Now().Add(time.Hour), false, "email")
 	if err != nil {
 		t.Fatal(err)
 	}

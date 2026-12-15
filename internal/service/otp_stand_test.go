@@ -46,7 +46,10 @@ func TestOTP_PilotSelectExpiresAfterSwitchToProd(t *testing.T) {
 		t.Fatalf("verify err=%v candidates=%d", err, len(verified.Candidates))
 	}
 	s.Config.Auth.Mode = "prod"
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11); !isCode(err, 401, "OTP_EXPIRED") {
+	if verified.SelectToken == "" {
+		t.Fatal("missing select_token")
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_EXPIRED") {
 		t.Fatalf("select err=%v", err)
 	}
 	if n := tokenCount(t, lite); n != 0 {
@@ -113,7 +116,7 @@ func TestOTPRequest_ProdAnswersAlike(t *testing.T) {
 					if status != http.StatusOK {
 						t.Fatalf("status=%d body=%s", status, body)
 					}
-					if !strings.Contains(body, "Если номер зарегистрирован в клинике") {
+					if !strings.Contains(body, `"delivery":"none"`) {
 						t.Fatalf("body=%s", body)
 					}
 					if finished.Load() {
@@ -170,15 +173,22 @@ func TestOTP_PilotWhitelistAnswersAlike(t *testing.T) {
 			}
 			bodies[name] = body
 
-			_, err := s.OTPVerify(context.Background(), id, testPilotCode)
-			if name == "one address" {
+			verified, err := s.OTPVerify(context.Background(), id, testPilotCode)
+			switch name {
+			case "one address":
 				if err != nil || tokenCount(t, lite) != 1 {
 					t.Fatalf("verify err=%v", err)
 				}
-				return
-			}
-			if !isCode(err, 401, "OTP_INVALID") || tokenCount(t, lite) != 0 {
-				t.Fatalf("verify err=%v tokens=%d", err, tokenCount(t, lite))
+			case "no card":
+				if !isCode(err, 401, "OTP_INVALID") || tokenCount(t, lite) != 0 {
+					t.Fatalf("verify err=%v tokens=%d", err, tokenCount(t, lite))
+				}
+			case "several addresses":
+				if err != nil || verified.SelectToken == "" || len(verified.Candidates) != 2 || tokenCount(t, lite) != 0 {
+					t.Fatalf("verify err=%v candidates=%d tokens=%d", err, len(verified.Candidates), tokenCount(t, lite))
+				}
+			default:
+				t.Fatalf("unexpected case %q", name)
 			}
 		})
 	}

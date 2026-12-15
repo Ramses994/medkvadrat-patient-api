@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
@@ -41,6 +42,29 @@ func TestBuildStudySQL_FileNameSchema(t *testing.T) {
 	}
 	if !strings.Contains(plan.meta, "FileName") || plan.pdf != "" {
 		t.Fatal("file mode reads metadata, not a blob column")
+	}
+	if strings.Contains(plan.meta, "FOLDER") {
+		t.Fatal("FOLDER must not appear in meta when the catalog does not list it")
+	}
+}
+
+func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
+	plan, ok := buildStudySQL(map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar", "FOLDER": "varchar",
+		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
+	})
+	if !ok || plan.mode != studyModeFile {
+		t.Fatalf("file+folder schema plan=%+v ok=%v", plan, ok)
+	}
+	if !strings.Contains(plan.meta, "FOLDER") || !strings.Contains(plan.meta, "FileName") {
+		t.Fatal("meta must concatenate FOLDER and FileName for on-disk relative paths")
+	}
+	if !strings.Contains(plan.meta, "CAST(FOLDER AS varchar(400))") {
+		t.Fatal("FOLDER must be cast before concatenation")
+	}
+	// List keeps basename FileName for titles; folder join is only for the PDF open path.
+	if strings.Contains(plan.list, "FOLDER") {
+		t.Fatal("list must not require FOLDER")
 	}
 }
 
@@ -114,23 +138,26 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK"}).
-		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12)).
-		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12)).
-		AddRow(int64(6), "снимок.jpg", "jpg", int64(12)))
-	r := &MeRepo{db: db}
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
+		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil).
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12), nil, time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)).
+		AddRow(int64(6), "снимок.jpg", "jpg", int64(12), nil, nil))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 2 {
-		t.Fatalf("%+v", got)
+		t.Fatalf("n=%d", len(got))
 	}
 	if got[0].Kind != "ecg" || got[0].Title != "ЭКГ" || strings.Contains(got[0].Title, "pdf") {
-		t.Fatalf("%+v", got[0])
+		t.Fatalf("ecg kind/title")
+	}
+	if got[0].StudyDate == nil || got[0].Availability != StudyUnknown || got[0].Description == "" {
+		t.Fatalf("ecg meta")
 	}
 	if got[1].Kind != "lab" || got[1].Title != "Лабораторное исследование" {
-		t.Fatalf("%+v", got[1])
+		t.Fatalf("lab kind/title")
 	}
 }
 
@@ -234,6 +261,32 @@ func TestStudyPDF_FileModeUsesExactRelativePath(t *testing.T) {
 	)
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	got, err := r.StudyPDF(context.Background(), 7, 4)
+	if err != nil || string(got) != "%PDF-1.4\nok" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+func TestStudyPDF_FileModeReadsFolderJoinedWindowsRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "2026-06", "1587578")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "report.pdf"), []byte("%PDF-1.4\nok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Meta returns FOLDER + FileName the way Medialog stores it (backslash separators).
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
+		sqlmock.NewRows([]string{"NAME", "DISK", "EXTFILE", "PUB"}).
+			AddRow(`2026-06\1587578\report.pdf`, int64(2), int64(0), int64(1)),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{2: dir}}
+	got, err := r.StudyPDF(context.Background(), 1587578, 4)
 	if err != nil || string(got) != "%PDF-1.4\nok" {
 		t.Fatalf("got %q err %v", got, err)
 	}
@@ -443,6 +496,83 @@ func TestClassifyStudy_KDL(t *testing.T) {
 	kind, title := classifyStudy("КДЛ (Результат исследования).pdf")
 	if kind != "lab" || title != "Лабораторное исследование" {
 		t.Fatalf("%s %s", kind, title)
+	}
+}
+
+func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal("mock_init")
+	}
+	defer db.Close()
+	day := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC)
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
+		AddRow(int64(11), "ЭКГ a.pdf", "pdf", int64(12), day, nil).
+		AddRow(int64(12), "ЭКГ b.pdf", "pdf", int64(12), day, nil).
+		AddRow(int64(13), "КДЛ c.pdf", "pdf", int64(12), day, nil))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
+	got, err := r.StudiesByPatient(context.Background(), 7)
+	if err != nil {
+		t.Fatal("study_read")
+	}
+	if len(got) != 3 {
+		t.Fatalf("n=%d", len(got))
+	}
+	if got[0].Kind != "ecg" || strings.Contains(got[0].Description, " · ") {
+		t.Fatal("first same-day ecg keeps base description")
+	}
+	if got[1].Kind != "ecg" || !strings.HasSuffix(got[1].Description, " · 2") {
+		t.Fatal("second same-day ecg needs ordinal")
+	}
+	if got[2].Kind != "lab" || strings.Contains(got[2].Description, " · ") {
+		t.Fatal("different kind same day must not get ordinal")
+	}
+}
+
+func TestClassifyStudy_TokenBoundariesAndPriority(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantKind string
+	}{
+		{"кт грудной клетки", "ct"},
+		{"КТ", "ct"},
+		{"мрт головного", "mri"},
+		{"узи органов", "uzi"},
+		{"холтер суточный", "holter"},
+		{"эхокг", "echo"},
+		{"электрокардиография", "ecg"}, // must not become ct via substring "кт"
+		{"пакет документов", "study"},
+		{"факт осмотра", "study"},
+		{"неизвестный тип", "study"},
+	}
+	for i, tc := range cases {
+		kind, _ := classifyStudy(tc.raw)
+		if kind != tc.wantKind {
+			t.Fatalf("case %d kind=%s", i, kind)
+		}
+	}
+}
+
+func TestDisambiguateSameDayStudyDescriptions(t *testing.T) {
+	day := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	studies := []Study{
+		{Kind: "ecg", Description: "Электрокардиография", StudyDate: &day},
+		{Kind: "ecg", Description: "Электрокардиография", StudyDate: &day},
+		{Kind: "lab", Description: "Лабораторное исследование", StudyDate: &day},
+		{Kind: "ecg", Description: "Электрокардиография", StudyDate: nil},
+	}
+	disambiguateSameDayStudyDescriptions(studies)
+	if studies[0].Description != "Электрокардиография" {
+		t.Fatal("first same-day keeps base")
+	}
+	if !strings.HasSuffix(studies[1].Description, " · 2") {
+		t.Fatal("second same-day needs ordinal")
+	}
+	if strings.Contains(studies[2].Description, " · ") {
+		t.Fatal("different kind must not get ordinal")
+	}
+	if strings.Contains(studies[3].Description, " · ") {
+		t.Fatal("nil-date singleton must not get ordinal")
 	}
 }
 

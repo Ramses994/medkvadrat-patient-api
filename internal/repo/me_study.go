@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 )
 
 // ErrStudyNotFound means the attachment is missing, empty, or not owned by the patient.
@@ -24,6 +26,7 @@ var ErrStudyUnavailable = errors.New("study unavailable")
 const studyPDFMaxBytes = 12 << 20
 
 // File-based Medialog IMAGES (FileName + VIRTUAL_DISKS_ID), no IMAGE/NAME/EXT columns.
+// Date_Consultation is the consultation/study date; KRN_CREATE_DATE is the fallback.
 const studyListSQLFile = `
 SELECT TOP 100
   Images_ID,
@@ -32,17 +35,31 @@ SELECT TOP 100
     WHEN LOWER(ISNULL(FileName, '')) LIKE '%.pdf' THEN 'pdf'
     ELSE ''
   END,
-  ISNULL(VIRTUAL_DISKS_ID, 0)
+  ISNULL(VIRTUAL_DISKS_ID, 0),
+  Date_Consultation,
+  KRN_CREATE_DATE
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
   AND ISNULL(ExternalFile, 0) = 0
   AND LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
-ORDER BY Images_ID DESC`
+ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC`
 
 const studyMetaSQLFile = `
 SELECT
   ISNULL(CAST(FileName AS varchar(200)), ''),
+  ISNULL(VIRTUAL_DISKS_ID, 0),
+  CAST(ISNULL(ExternalFile, 0) AS int),
+  CAST(ISNULL(PUBLISHED, 0) AS int)
+FROM dbo.IMAGES
+WHERE Images_ID = @id
+  AND PATIENTS_ID = @pid`
+
+// studyMetaSQLFileWithFolder prepends IMAGES.FOLDER to FileName for on-disk relative paths.
+// Medialog stores basenames in FileName and the YYYY-MM\<patient>\ prefix in FOLDER.
+const studyMetaSQLFileWithFolder = `
+SELECT
+  ISNULL(CAST(FOLDER AS varchar(400)), '') + ISNULL(CAST(FileName AS varchar(200)), ''),
   ISNULL(VIRTUAL_DISKS_ID, 0),
   CAST(ISNULL(ExternalFile, 0) AS int),
   CAST(ISNULL(PUBLISHED, 0) AS int)
@@ -59,7 +76,9 @@ SELECT TOP 100
     WHEN SUBSTRING(IMAGE, 1, 5) = 0x255044462D THEN 'pdf'
     ELSE ISNULL(CAST(EXT AS varchar(16)), '')
   END,
-  CAST(0 AS int)
+  CAST(0 AS int),
+  CAST(NULL AS datetime),
+  CAST(NULL AS datetime)
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
@@ -105,11 +124,21 @@ func defaultStudySQLBlob() studySQL {
 	return studySQL{list: studyListSQLBlob, pdf: studyPDFSQLBlob, mode: studyModeBlob}
 }
 
-// Study is a patient-owned PDF attachment. Title is a fixed label, never a filename.
+// StudyAvailability is a confirmed list-time availability state (no PDF body read).
+const (
+	StudyAvailable   = "available"
+	StudyUnavailable = "unavailable"
+	StudyUnknown     = "unknown"
+)
+
+// Study is a patient-owned PDF attachment. Title/Description are fixed labels, never filenames.
 type Study struct {
-	ID    int64
-	Kind  string
-	Title string
+	ID           int64
+	Kind         string
+	Title        string
+	StudyDate    *time.Time // calendar date; nil when MIS has none
+	Description  string
+	Availability string
 }
 
 // StudiesByPatient lists PDF attachments owned by patientID (read-only).
@@ -130,19 +159,121 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	for rows.Next() {
 		var id, diskID int64
 		var name, ext string
-		if err := rows.Scan(&id, &name, &ext, &diskID); err != nil {
+		var consult, created sql.NullTime
+		if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created); err != nil {
 			return nil, fmt.Errorf("visit studies: %w", err)
 		}
 		if id <= 0 || !looksPDF(name, ext) {
 			continue
 		}
 		kind, title := classifyStudy(name)
-		out = append(out, Study{ID: id, Kind: kind, Title: title})
+		out = append(out, Study{
+			ID:           id,
+			Kind:         kind,
+			Title:        title,
+			StudyDate:    pickStudyDate(consult, created),
+			Description:  studyDescription(kind),
+			Availability: r.studyListAvailability(plan.mode, diskID),
+		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("visit studies: %w", err)
 	}
+	disambiguateSameDayStudyDescriptions(out)
 	return out, nil
+}
+
+func pickStudyDate(consult, created sql.NullTime) *time.Time {
+	src := consult
+	if !src.Valid {
+		src = created
+	}
+	if !src.Valid {
+		return nil
+	}
+	t := src.Time
+	y := t.Year()
+	if y < 1800 || y > 2200 {
+		return nil
+	}
+	d := time.Date(y, t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	return &d
+}
+
+func studyDescription(kind string) string {
+	switch kind {
+	case "ecg":
+		return "Электрокардиография"
+	case "lab":
+		return "Лабораторное исследование"
+	case "uzi":
+		return "Ультразвуковое исследование"
+	case "xray":
+		return "Рентгенография"
+	case "ct":
+		return "Компьютерная томография"
+	case "mri":
+		return "Магнитно-резонансная томография"
+	case "holter":
+		return "Суточное мониторирование ЭКГ"
+	case "echo":
+		return "Эхокардиография"
+	case "endo":
+		return "Эндоскопическое исследование"
+	case "spiro":
+		return "Спирометрия"
+	case "mmg":
+		return "Маммография"
+	default:
+		return "Медицинское обследование"
+	}
+}
+
+func disambiguateSameDayStudyDescriptions(studies []Study) {
+	type key struct {
+		kind string
+		day  string
+	}
+	counts := map[key]int{}
+	seen := map[key]int{}
+	for _, s := range studies {
+		counts[key{s.Kind, studyDayKey(s.StudyDate)}]++
+	}
+	for i := range studies {
+		k := key{studies[i].Kind, studyDayKey(studies[i].StudyDate)}
+		if counts[k] < 2 {
+			continue
+		}
+		seen[k]++
+		n := seen[k]
+		if n == 1 {
+			continue
+		}
+		studies[i].Description = studies[i].Description + " · " + strconv.Itoa(n)
+	}
+}
+
+func studyDayKey(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02")
+}
+
+func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64) string {
+	switch mode {
+	case studyModeBlob:
+		// Blob rows in the published list are readable without a virtual-disk root.
+		return StudyAvailable
+	case studyModeFile:
+		if _, ok := r.diskRoot(diskID); !ok {
+			return StudyUnavailable
+		}
+		// Root is mapped, but the concrete file is not probed on the list path.
+		return StudyUnknown
+	default:
+		return StudyUnknown
+	}
 }
 
 // StudyPDF returns PDF bytes for one attachment owned by patientID.
@@ -199,7 +330,8 @@ func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, stu
 	if err != nil {
 		return nil, fmt.Errorf("visit study pdf: %w", err)
 	}
-	if published != 1 || external != 0 || !looksPDF(name, filepathExt(name)) {
+	baseName := filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, `/`))
+	if published != 1 || external != 0 || !looksPDF(baseName, filepathExt(baseName)) {
 		return nil, ErrStudyNotFound
 	}
 	root, ok := r.diskRoot(diskID)
@@ -337,15 +469,58 @@ func looksPDF(name, ext string) bool {
 }
 
 func classifyStudy(name string) (kind, title string) {
-	n := strings.ToLower(name)
+	n := strings.ToLower(foldYo(name))
+	toks := studyNameTokens(n)
 	switch {
-	case strings.Contains(n, "экг") || strings.Contains(n, "ecg"):
+	case strings.Contains(n, "холтер") || strings.Contains(n, "holter"):
+		return "holter", "Холтер"
+	case strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi"):
+		return "echo", "ЭхоКГ"
+	case hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард"):
 		return "ecg", "ЭКГ"
-	case strings.Contains(n, "кдл") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
+	case hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
 		return "lab", "Лабораторное исследование"
+	case hasStudyToken(toks, "узи") || strings.Contains(n, "ультраз"):
+		return "uzi", "УЗИ"
+	case strings.Contains(n, "маммо") || hasStudyToken(toks, "ммг"):
+		return "mmg", "Маммография"
+	case strings.Contains(n, "флюор") || strings.Contains(n, "рентген") || hasStudyToken(toks, "rg"):
+		return "xray", "Рентген"
+	case hasStudyToken(toks, "мрт") || hasStudyToken(toks, "mri"):
+		return "mri", "МРТ"
+	case strings.Contains(n, "компьютерн") || hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct"):
+		return "ct", "КТ"
+	case strings.Contains(n, "фгдс") || strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп"):
+		return "endo", "Эндоскопия"
+	case strings.Contains(n, "спиро"):
+		return "spiro", "Спирометрия"
 	default:
 		return "study", "Обследование"
 	}
+}
+
+func studyNameTokens(n string) []string {
+	fields := strings.FieldsFunc(n, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func hasStudyToken(toks []string, want string) bool {
+	want = foldYo(strings.ToLower(want))
+	for _, t := range toks {
+		if foldYo(t) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // bytesLookLikePDF accepts only a real header "%PDF-M.m".
@@ -384,7 +559,7 @@ var loadStudySQL = func(ctx context.Context, db *sql.DB) (studySQL, error) {
 // checked, so the list and the PDF stay empty instead of failing the request.
 func unavailableStudySQL() studySQL {
 	return studySQL{
-		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)), CAST(0 AS int) WHERE 1 = 0",
+		list: "SELECT TOP 0 CAST(NULL AS int), CAST('' AS varchar(200)), CAST('' AS varchar(16)), CAST(0 AS int), CAST(NULL AS datetime), CAST(NULL AS datetime) WHERE 1 = 0",
 		pdf:  "SELECT CAST(NULL AS varbinary(8)) WHERE 1 = 0",
 		meta: "SELECT CAST('' AS varchar(200)), CAST(0 AS int), CAST(0 AS int), CAST(0 AS int) WHERE 1 = 0",
 		mode: studyModeUnavailable,
@@ -433,6 +608,7 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	_, nameOK := cols["NAME"]
 	_, extOK := cols["EXT"]
 	_, fileNameOK := cols["FILENAME"]
+	_, folderOK := cols["FOLDER"]
 	_, diskOK := cols["VIRTUAL_DISKS_ID"]
 	_, externalOK := cols["EXTERNALFILE"]
 	blob := ""
@@ -450,6 +626,10 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	if fileNameOK && blob == "" {
 		list := studyListSQLFile
 		meta := studyMetaSQLFile
+		if folderOK {
+			// On-disk layout is FOLDER + FileName (FOLDER already ends with separator).
+			meta = studyMetaSQLFileWithFolder
+		}
 		if !externalOK {
 			// Same policy for list and meta: do not reference a missing column.
 			list = strings.ReplaceAll(list, "AND ISNULL(ExternalFile, 0) = 0\n", "")
@@ -458,6 +638,28 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 		if !diskOK {
 			list = strings.ReplaceAll(list, ",\n  ISNULL(VIRTUAL_DISKS_ID, 0)", ",\n  CAST(0 AS int)")
 			meta = strings.ReplaceAll(meta, "ISNULL(VIRTUAL_DISKS_ID, 0)", "CAST(0 AS int)")
+		}
+		_, consultOK := cols["DATE_CONSULTATION"]
+		_, createOK := cols["KRN_CREATE_DATE"]
+		consultExpr := "Date_Consultation"
+		createExpr := "KRN_CREATE_DATE"
+		if !consultOK {
+			consultExpr = "CAST(NULL AS datetime)"
+		}
+		if !createOK {
+			createExpr = "CAST(NULL AS datetime)"
+		}
+		list = strings.ReplaceAll(list, "Date_Consultation,\n  KRN_CREATE_DATE", consultExpr+",\n  "+createExpr)
+		if consultOK || createOK {
+			list = strings.ReplaceAll(list,
+				"ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC",
+				"ORDER BY COALESCE("+consultExpr+", "+createExpr+") DESC, Images_ID DESC",
+			)
+		} else {
+			list = strings.ReplaceAll(list,
+				"ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC",
+				"ORDER BY Images_ID DESC",
+			)
 		}
 		return studySQL{list: list, meta: meta, mode: studyModeFile}, true
 	}
@@ -498,7 +700,7 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 	if externalOK {
 		where += " AND ISNULL(ExternalFile, 0) = 0"
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
+	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int), CAST(NULL AS datetime), CAST(NULL AS datetime) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
 	if blob != "" {
 		pdf := "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
 		return studySQL{list: list, pdf: pdf, mode: studyModeBlob}, true

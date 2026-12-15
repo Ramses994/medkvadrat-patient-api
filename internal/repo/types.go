@@ -37,6 +37,9 @@ type PatientInfo struct {
 type OTPPatient struct {
 	PatientID         int64
 	FullName          string
+	LastName          string // NOM
+	FirstName         string // PRENOM
+	MiddleName        string // PATRONYME
 	Email             string
 	BirthDate         *time.Time
 	NotSendMailingSMS bool

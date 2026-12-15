@@ -35,18 +35,16 @@ func TestOTP_CodeOpensOnlyItsAddress(t *testing.T) {
 		t.Fatal("empty address was mailed")
 	}
 
+	// One mailbox code unlocks only that address group (not other mailboxes on the phone).
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
 	}
-	if verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("token patient=%d access empty=%v", tokenPatient(t, lite), verified.Access == "")
+	if len(verified.Candidates) != 0 || verified.SelectToken != "" {
+		t.Fatalf("single mailbox must not expose foreign candidates: n=%d", len(verified.Candidates))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("other profile err=%v", err)
-	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("second select err=%v", err)
+		t.Fatalf("other mailbox select class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 1 || tokenPatient(t, lite) != 11 {
 		t.Fatalf("tokens=%d patient=%d", n, tokenPatient(t, lite))
@@ -82,11 +80,14 @@ func TestOTP_SharedMailboxSelectsOnce(t *testing.T) {
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token issued before the choice")
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22)
+	if verified.SelectToken == "" {
+		t.Fatal("missing select_token")
+	}
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
 		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11); !isCode(err, 401, "OTP_INVALID") {
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_INVALID") {
 		t.Fatalf("second select err=%v", err)
 	}
 	if tokenCount(t, lite) != 1 {
@@ -94,7 +95,7 @@ func TestOTP_SharedMailboxSelectsOnce(t *testing.T) {
 	}
 }
 
-func TestOTP_SelectRefusesProfileOfAnotherAddress(t *testing.T) {
+func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{
 		{id: 11, email: "a@example.com"},
 		{id: 12, email: "a@example.com"},
@@ -106,27 +107,28 @@ func TestOTP_SelectRefusesProfileOfAnotherAddress(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
-	if verified.Access != "" || len(ids) != 2 || !ids[11] || !ids[12] {
-		t.Fatalf("access empty=%v candidates=%v", verified.Access == "", ids)
+	// Confirmed mailbox only: both adults on a@, not the other mailbox.
+	if verified.Access != "" || verified.SelectToken == "" || len(ids) != 2 || !ids[11] || !ids[12] || ids[22] {
+		t.Fatalf("access_empty=%t cand_n=%d has11=%t has12=%t has22=%t", verified.Access == "", len(ids), ids[11], ids[12], ids[22])
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token issued before the choice")
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); err == nil || !(isCode(err, 403, "FORBIDDEN") || isCode(err, 401, "OTP_INVALID")) {
-		t.Fatalf("other address err=%v", err)
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("other mailbox select class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
-		t.Fatal("other address received a token")
+		t.Fatalf("tokens=%d want 0 after rejected foreign select", tokenCount(t, lite))
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), res.RequestID, 11)
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 || tokenCount(t, lite) != 1 {
-		t.Fatalf("select err=%v tokens=%d", err, tokenCount(t, lite))
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 12)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 12 || tokenCount(t, lite) != 1 {
+		t.Fatalf("select allowed class=%s tokens=%d patient=%d", otpErrClass(err), tokenCount(t, lite), tokenPatient(t, lite))
 	}
 }
 
@@ -157,7 +159,7 @@ func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
 		wg.Add(1)
 		go func(id int64) {
 			defer wg.Done()
-			_, err := s.OTPSelectPatient(context.Background(), res.RequestID, id)
+			_, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, id)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -325,4 +327,16 @@ func tokenCount(t *testing.T, db *sql.DB) int {
 func isCode(err error, status int, code string) bool {
 	var ae *apperr.AppError
 	return errors.As(err, &ae) && ae.Status == status && ae.Code == code
+}
+
+// otpErrClass reports only status/code (or "nil"/"other") — never raw error text.
+func otpErrClass(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	var ae *apperr.AppError
+	if errors.As(err, &ae) {
+		return ae.Code
+	}
+	return "other"
 }

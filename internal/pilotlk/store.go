@@ -84,7 +84,24 @@ func (s *Store) ListMerged(ctx context.Context, envPhones []string) ([]Entry, er
 	return out, nil
 }
 
+// PhoneQuerier is satisfied by *sql.DB, *sql.Tx, and *sql.Conn — used so allow checks can share an open TX.
+type PhoneQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func (s *Store) Allows(ctx context.Context, envPhones []string, phone string) (bool, error) {
+	return AllowsOn(ctx, s.db, envPhones, phone)
+}
+
+// AllowsOn checks env + dashboard allowlist using q (must be the same connection/TX as Consume when MaxOpenConns=1).
+// The querier type is an anonymous interface so *sql.Tx satisfies the service type-assert.
+func (s *Store) AllowsOn(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, envPhones []string, phone string) (bool, error) {
+	return AllowsOn(ctx, q, envPhones, phone)
+}
+
+func AllowsOn(ctx context.Context, q PhoneQuerier, envPhones []string, phone string) (bool, error) {
 	phone = strings.TrimSpace(phone)
 	if phone == "" {
 		return false, nil
@@ -95,7 +112,7 @@ func (s *Store) Allows(ctx context.Context, envPhones []string, phone string) (b
 		}
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM pilot_lk_phones WHERE phone = ? LIMIT 1`, phone).Scan(&n)
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM pilot_lk_phones WHERE phone = ? LIMIT 1`, phone).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
