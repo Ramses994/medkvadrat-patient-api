@@ -145,6 +145,20 @@ func TestPlanningSQL_KeepsHeureModuloAndLimits(t *testing.T) {
 	}
 }
 
+func TestPlanningVisitsSQL_HistoryFilters(t *testing.T) {
+	q := planningVisitsSQL()
+	for _, want := range []string{
+		"ISNULL(p.CANCELLED, 0) = 0",
+		"ps.MEDECINS_ID IS NOT NULL",
+		"NOT LIKE N'%ожидан%'",
+		"PATIENT_ARRIVEE",
+	} {
+		if !strings.Contains(q, want) {
+			t.Fatalf("missing filter class %q", want)
+		}
+	}
+}
+
 func TestPlanningVisits_NullDateStartKeepsList(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
@@ -153,14 +167,14 @@ func TestPlanningVisits_NullDateStartKeepsList(t *testing.T) {
 	defer db.Close()
 	cols := []string{
 		"PLANNING_ID", "STARTS_AT", "STARTS_AT_FULL", "DURATION_MIN", "CANCELLED", "ARRIVED",
-		"BRANCH_ID", "BRANCH_CODE", "MEDECINS_ID", "NOM", "PRENOM", "PATRONYME", "PL_SUBJ_ID", "PL_EXAM_ID", "EXAM_NAME",
+		"BRANCH_ID", "BRANCH_CODE", "MEDECINS_ID", "NOM", "PRENOM", "PATRONYME", "PL_SUBJ_ID", "PL_EXAM_ID", "EXAM_WEB_NAME", "EXAM_NAME",
 	}
 	// One row has a resolved anchor; the other has DATE_START NULL and no usable HEURE → SQL NULL.
 	mock.ExpectQuery(`(?s)FROM PLANNING p[\s\S]*PATIENT_ARRIVEE`).WillReturnRows(sqlmock.NewRows(cols).
 		AddRow(int64(10), "2026-06-01 10:00", "2026-06-01 10:00:00", 30, int64(0), int64(1),
-			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "Терапия").
+			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "", "Терапия").
 		AddRow(int64(11), nil, nil, 20, int64(0), int64(1),
-			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "Терапия"))
+			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "", "Терапия"))
 	r := &MeRepo{db: db}
 	from := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC)

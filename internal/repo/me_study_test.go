@@ -62,9 +62,9 @@ func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
 	if !strings.Contains(plan.meta, "CAST(FOLDER AS varchar(400))") {
 		t.Fatal("FOLDER must be cast before concatenation")
 	}
-	// List keeps basename FileName for titles; folder join is only for the PDF open path.
-	if strings.Contains(plan.list, "FOLDER") {
-		t.Fatal("list must not require FOLDER")
+	// List selects FOLDER for classifyStudy context; open path still joins in meta.
+	if !strings.Contains(plan.list, "FOLDER") {
+		t.Fatal("list must select FOLDER for classification")
 	}
 }
 
@@ -138,11 +138,12 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
-		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil).
-		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12), nil, time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)).
-		AddRow(int64(6), "снимок.jpg", "jpg", int64(12), nil, nil))
-	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
+	root := t.TempDir()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil, "").
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12), nil, time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC), "").
+		AddRow(int64(6), "снимок.jpg", "jpg", int64(12), nil, nil, ""))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: root}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
 		t.Fatal(err)
@@ -506,11 +507,12 @@ func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
 	}
 	defer db.Close()
 	day := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC)
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
-		AddRow(int64(11), "ЭКГ a.pdf", "pdf", int64(12), day, nil).
-		AddRow(int64(12), "ЭКГ b.pdf", "pdf", int64(12), day, nil).
-		AddRow(int64(13), "КДЛ c.pdf", "pdf", int64(12), day, nil))
-	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
+	root := t.TempDir()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+		AddRow(int64(11), "ЭКГ a.pdf", "pdf", int64(12), day, nil, "").
+		AddRow(int64(12), "ЭКГ b.pdf", "pdf", int64(12), day, nil, "").
+		AddRow(int64(13), "КДЛ c.pdf", "pdf", int64(12), day, nil, ""))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: root}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
 		t.Fatal("study_read")

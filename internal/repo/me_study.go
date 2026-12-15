@@ -33,16 +33,24 @@ SELECT TOP 100
   ISNULL(CAST(FileName AS varchar(200)), ''),
   CASE
     WHEN LOWER(ISNULL(FileName, '')) LIKE '%.pdf' THEN 'pdf'
+    WHEN CHARINDEX('.', ISNULL(FileName, '')) = 0 AND LEN(LTRIM(RTRIM(ISNULL(FileName, '')))) > 0 THEN 'pdf'
     ELSE ''
   END,
   ISNULL(VIRTUAL_DISKS_ID, 0),
   Date_Consultation,
-  KRN_CREATE_DATE
+  KRN_CREATE_DATE,
+  ISNULL(CAST(FOLDER AS varchar(400)), '')
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
   AND ISNULL(ExternalFile, 0) = 0
-  AND LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
+  AND (
+    LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
+    OR (
+      CHARINDEX('.', ISNULL(FileName, '')) = 0
+      AND LEN(LTRIM(RTRIM(ISNULL(FileName, '')))) > 0
+    )
+  )
 ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC`
 
 const studyMetaSQLFile = `
@@ -158,15 +166,22 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	out := make([]Study, 0)
 	for rows.Next() {
 		var id, diskID int64
-		var name, ext string
+		var name, ext, folder string
 		var consult, created sql.NullTime
-		if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created); err != nil {
-			return nil, fmt.Errorf("visit studies: %w", err)
+		if plan.mode == studyModeFile {
+			if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created, &folder); err != nil {
+				return nil, fmt.Errorf("visit studies: %w", err)
+			}
+		} else {
+			if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created); err != nil {
+				return nil, fmt.Errorf("visit studies: %w", err)
+			}
 		}
 		if id <= 0 || !looksPDF(name, ext) {
 			continue
 		}
-		kind, title := classifyStudy(name)
+		classifySrc := strings.TrimSpace(folder + " " + name)
+		kind, title := classifyStudy(classifySrc)
 		out = append(out, Study{
 			ID:           id,
 			Kind:         kind,
@@ -266,10 +281,15 @@ func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64) string {
 		// Blob rows in the published list are readable without a virtual-disk root.
 		return StudyAvailable
 	case studyModeFile:
-		if _, ok := r.diskRoot(diskID); !ok {
+		root, ok := r.diskRoot(diskID)
+		if !ok {
 			return StudyUnavailable
 		}
-		// Root is mapped, but the concrete file is not probed on the list path.
+		// Mapped but missing/unreadable root → unavailable (no path leakage).
+		if _, err := os.Stat(root); err != nil {
+			return StudyUnavailable
+		}
+		// Root exists; concrete file is not probed on the list path.
 		return StudyUnknown
 	default:
 		return StudyUnknown
@@ -331,7 +351,11 @@ func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, stu
 		return nil, fmt.Errorf("visit study pdf: %w", err)
 	}
 	baseName := filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, `/`))
-	if published != 1 || external != 0 || !looksPDF(baseName, filepathExt(baseName)) {
+	if published != 1 || external != 0 {
+		return nil, ErrStudyNotFound
+	}
+	// Extensionless published rows are allowed through; bytesLookLikePDF rejects non-PDF.
+	if !looksPDF(baseName, filepathExt(baseName)) && strings.Contains(baseName, ".") {
 		return nil, ErrStudyNotFound
 	}
 	root, ok := r.diskRoot(diskID)
@@ -465,7 +489,14 @@ func looksPDF(name, ext string) bool {
 	if ext == "pdf" {
 		return true
 	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(name)), ".pdf")
+	base := strings.TrimSpace(name)
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, ".pdf") {
+		return true
+	}
+	// Medialog often stores published PDFs as extensionless FileName; magic is checked on open.
+	baseName := filepath.Base(strings.ReplaceAll(base, `\`, `/`))
+	return baseName != "" && !strings.Contains(baseName, ".")
 }
 
 func classifyStudy(name string) (kind, title string) {
@@ -629,6 +660,8 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 		if folderOK {
 			// On-disk layout is FOLDER + FileName (FOLDER already ends with separator).
 			meta = studyMetaSQLFileWithFolder
+		} else {
+			list = strings.ReplaceAll(list, "ISNULL(CAST(FOLDER AS varchar(400)), '')", "CAST('' AS varchar(400))")
 		}
 		if !externalOK {
 			// Same policy for list and meta: do not reference a missing column.
