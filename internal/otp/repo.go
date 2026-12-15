@@ -44,7 +44,7 @@ var ErrConsumed = errors.New("otp request already used")
 
 type CandidatesItem struct {
 	PatientID  int64  `json:"patient_id"`
-	FullName   string `json:"full_name,omitempty"`   // server-side only; never returned to clients
+	FullName   string `json:"full_name,omitempty"`   // legacy decode only; new rows omit this
 	LastName   string `json:"last_name,omitempty"`   // server-side only
 	FirstName  string `json:"first_name,omitempty"`  // server-side only
 	MiddleName string `json:"middle_name,omitempty"` // server-side only
@@ -105,6 +105,21 @@ WHERE request_id = @rid AND used_at IS NULL`,
 func (r *Repo) Delete(ctx context.Context, requestID string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM otp_requests WHERE request_id = @rid`, sql.Named("rid", requestID))
 	return err
+}
+
+// DeleteExpired removes finished or past-TTL OTP rows so candidate JSON does not linger.
+func (r *Repo) DeleteExpired(ctx context.Context, now time.Time) (int64, error) {
+	res, err := r.db.ExecContext(ctx, `
+DELETE FROM otp_requests
+WHERE expires_at < @now
+   OR (used_at IS NOT NULL AND used_at < @now)`,
+		sql.Named("now", now.UTC()),
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 func (r *Repo) Get(ctx context.Context, requestID string) (RequestRow, error) {

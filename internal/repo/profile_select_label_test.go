@@ -16,9 +16,13 @@ func TestProfileSelectLabel_Shapes(t *testing.T) {
 		{"иванов", "иван", "иванович", 3, true, false},
 		{"иванов", "иван", "", 2, true, false},
 		{"петров-сидоров", "пётр", "петрович", 3, true, false},
-		{"  иванов  ", "  иван  иванович  ", "иванович", 2, true, false}, // patronymic deduped from prenom
+		// Name already contains patronymic + separate field: keep one patronymic → 3 parts.
+		{"  иванов  ", "  иван  иванович  ", "иванович", 3, true, false},
 		{"", "", "", 0, false, true},
-		{"иванов", "", "", 1, true, false}, // last initial only
+		{"иванов", "", "", 1, true, false},              // empty given name → last initial only
+		{"сидоров", "пётр", "петрович", 3, true, false}, // ё → е folding in title only
+		{"ковалёв", "алексей", "алексеевич", 3, true, false},
+		{"иванов", "мария", "алиевна кызы", 4, true, false}, // compound patronymic (words + initial)
 	}
 	for i, tc := range cases {
 		got := ProfileSelectLabel(tc.nom, tc.prenom, tc.patronyme)
@@ -39,7 +43,44 @@ func TestProfileSelectLabel_Shapes(t *testing.T) {
 		if tc.wantEndsDot && utf8.RuneCountInString(last) != 2 {
 			t.Fatalf("case %d: initial width", i)
 		}
+		// Case / yo: first letter of given name must be uppercase when present.
+		if tc.prenom != "" && len(parts) >= 2 {
+			r, _ := utf8.DecodeRuneInString(parts[0])
+			if r != unicodeToUpper(r) {
+				t.Fatalf("case %d: given name case", i)
+			}
+		}
 		// Never assert or print the live label string.
+	}
+}
+
+func unicodeToUpper(r rune) rune {
+	if r >= 'а' && r <= 'я' {
+		return r - ('а' - 'А')
+	}
+	if r == 'ё' {
+		return 'Ё'
+	}
+	if r >= 'a' && r <= 'z' {
+		return r - ('a' - 'A')
+	}
+	return r
+}
+
+func TestProfileSelectLabel_YoAndCompoundPatronym(t *testing.T) {
+	got := ProfileSelectLabel("иванов", "пётр", "петрович")
+	parts := strings.Fields(got)
+	if len(parts) != 3 {
+		t.Fatalf("yo parts=%d", len(parts))
+	}
+	// First word should start with Cyrillic capital Pe (П), not soft pe.
+	r, _ := utf8.DecodeRuneInString(parts[0])
+	if r != 'П' {
+		t.Fatalf("yo title case")
+	}
+	got2 := ProfileSelectLabel("иванов", "мария", "алиевна кызы")
+	if len(strings.Fields(got2)) != 4 {
+		t.Fatalf("compound patronym parts")
 	}
 }
 

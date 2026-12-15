@@ -108,7 +108,7 @@ func (h MeHandler) StudyFile(w http.ResponseWriter, r *http.Request) {
 
 func studyKind(kind string) string {
 	switch kind {
-	case "ecg", "lab", "study":
+	case "ecg", "lab", "study", "uzi", "xray", "ct", "mri", "holter", "echo", "endo", "spiro", "mmg":
 		return kind
 	default:
 		return "study"
@@ -121,10 +121,26 @@ func studyTitle(kind, title string) string {
 		return "ЭКГ"
 	case "lab":
 		return "Лабораторное исследование"
+	case "uzi":
+		return "УЗИ"
+	case "xray":
+		return "Рентген"
+	case "ct":
+		return "КТ"
+	case "mri":
+		return "МРТ"
+	case "holter":
+		return "Холтер"
+	case "echo":
+		return "ЭхоКГ"
+	case "endo":
+		return "Эндоскопия"
+	case "spiro":
+		return "Спирометрия"
+	case "mmg":
+		return "Маммография"
 	default:
-		if strings.TrimSpace(title) == "Обследование" {
-			return "Обследование"
-		}
+		_ = title
 		return "Обследование"
 	}
 }

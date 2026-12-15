@@ -33,6 +33,8 @@ func (s *Services) OTPRequest(ctx context.Context, phoneRaw string, ipRaw string
 	if err != nil {
 		return handler.OTPRequestResult{}, err
 	}
+	// Best-effort purge of finished/expired OTP rows (keeps SQLite candidate JSON short-lived).
+	_, _ = otp.NewRepo(s.SQLite).DeleteExpired(ctx, now)
 
 	pilot := s.Config.Auth.Mode == "pilot"
 	if s.Config.Auth.WhitelistRequired() {
@@ -905,9 +907,10 @@ func groupOTPProfiles(pats []repo.OTPPatient, whitelisted bool) []*otpProfileGro
 }
 
 func otpCandidateFromPatient(p repo.OTPPatient) otp.CandidatesItem {
+	// Persist only structured name parts needed to rebuild the select label.
+	// Do not store a redundant concatenated FullName in SQLite candidates JSON.
 	return otp.CandidatesItem{
 		PatientID:  p.PatientID,
-		FullName:   p.FullName,
 		LastName:   p.LastName,
 		FirstName:  p.FirstName,
 		MiddleName: p.MiddleName,

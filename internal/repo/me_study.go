@@ -171,13 +171,14 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 			Kind:         kind,
 			Title:        title,
 			StudyDate:    pickStudyDate(consult, created),
-			Description:  studyDescription(kind, title),
+			Description:  studyDescription(kind),
 			Availability: r.studyListAvailability(plan.mode, diskID),
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("visit studies: %w", err)
 	}
+	disambiguateSameDayStudyDescriptions(out)
 	return out, nil
 }
 
@@ -198,29 +199,77 @@ func pickStudyDate(consult, created sql.NullTime) *time.Time {
 	return &d
 }
 
-func studyDescription(kind, title string) string {
+func studyDescription(kind string) string {
 	switch kind {
 	case "ecg":
-		return "ЭКГ"
+		return "Электрокардиография"
 	case "lab":
 		return "Лабораторное исследование"
+	case "uzi":
+		return "Ультразвуковое исследование"
+	case "xray":
+		return "Рентгенография"
+	case "ct":
+		return "Компьютерная томография"
+	case "mri":
+		return "Магнитно-резонансная томография"
+	case "holter":
+		return "Суточное мониторирование ЭКГ"
+	case "echo":
+		return "Эхокардиография"
+	case "endo":
+		return "Эндоскопическое исследование"
+	case "spiro":
+		return "Спирометрия"
+	case "mmg":
+		return "Маммография"
 	default:
-		if strings.TrimSpace(title) != "" {
-			return "Обследование"
-		}
-		return "Обследование"
+		return "Медицинское обследование"
 	}
+}
+
+func disambiguateSameDayStudyDescriptions(studies []Study) {
+	type key struct {
+		kind string
+		day  string
+	}
+	counts := map[key]int{}
+	seen := map[key]int{}
+	for _, s := range studies {
+		counts[key{s.Kind, studyDayKey(s.StudyDate)}]++
+	}
+	for i := range studies {
+		k := key{studies[i].Kind, studyDayKey(studies[i].StudyDate)}
+		if counts[k] < 2 {
+			continue
+		}
+		seen[k]++
+		n := seen[k]
+		if n == 1 {
+			continue
+		}
+		studies[i].Description = studies[i].Description + " · " + strconv.Itoa(n)
+	}
+}
+
+func studyDayKey(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02")
 }
 
 func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64) string {
 	switch mode {
 	case studyModeBlob:
+		// Blob rows in the published list are readable without a virtual-disk root.
 		return StudyAvailable
 	case studyModeFile:
 		if _, ok := r.diskRoot(diskID); !ok {
 			return StudyUnavailable
 		}
-		return StudyAvailable
+		// Root is mapped, but the concrete file is not probed on the list path.
+		return StudyUnknown
 	default:
 		return StudyUnknown
 	}
@@ -419,12 +468,30 @@ func looksPDF(name, ext string) bool {
 }
 
 func classifyStudy(name string) (kind, title string) {
-	n := strings.ToLower(name)
+	n := strings.ToLower(foldYo(name))
 	switch {
+	case strings.Contains(n, "холтер") || strings.Contains(n, "holter"):
+		return "holter", "Холтер"
+	case strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi"):
+		return "echo", "ЭхоКГ"
 	case strings.Contains(n, "экг") || strings.Contains(n, "ecg"):
 		return "ecg", "ЭКГ"
-	case strings.Contains(n, "кдл") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
+	case strings.Contains(n, "кдл") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "пцр"):
 		return "lab", "Лабораторное исследование"
+	case strings.Contains(n, "узи") || strings.Contains(n, "ультраз"):
+		return "uzi", "УЗИ"
+	case strings.Contains(n, "маммо") || strings.Contains(n, "ммг"):
+		return "mmg", "Маммография"
+	case strings.Contains(n, "флюор") || strings.Contains(n, "рентген") || strings.Contains(n, "rg ") || strings.HasPrefix(n, "rg"):
+		return "xray", "Рентген"
+	case strings.Contains(n, "мрт") || strings.Contains(n, "mri"):
+		return "mri", "МРТ"
+	case strings.Contains(n, "компьютерн") || strings.Contains(n, "кт ") || strings.Contains(n, "кт_") || strings.Contains(n, "кт-") || strings.HasPrefix(n, "кт.") || n == "кт":
+		return "ct", "КТ"
+	case strings.Contains(n, "фгдс") || strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп"):
+		return "endo", "Эндоскопия"
+	case strings.Contains(n, "спиро"):
+		return "spiro", "Спирометрия"
 	default:
 		return "study", "Обследование"
 	}

@@ -153,7 +153,7 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	if got[0].Kind != "ecg" || got[0].Title != "ЭКГ" || strings.Contains(got[0].Title, "pdf") {
 		t.Fatalf("ecg kind/title")
 	}
-	if got[0].StudyDate == nil || got[0].Availability != StudyAvailable || got[0].Description == "" {
+	if got[0].StudyDate == nil || got[0].Availability != StudyUnknown || got[0].Description == "" {
 		t.Fatalf("ecg meta")
 	}
 	if got[1].Kind != "lab" || got[1].Title != "Лабораторное исследование" {

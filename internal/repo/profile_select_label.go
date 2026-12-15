@@ -15,9 +15,10 @@ func ProfileSelectLabel(lastName, firstName, middleName string) string {
 	middle := titleWords(collapseSpaces(middleName))
 	last := collapseSpaces(lastName)
 
+	// If the given name already ends with the separate patronymic, keep exactly one
+	// patronymic in the label (strip the duplicate from the name, keep middle).
 	if middle != "" && prenomEndsWithPatronym(first, middle) {
 		first = stripTrailingPatronym(first, middle)
-		middle = ""
 	}
 	initial := lastInitial(last)
 
