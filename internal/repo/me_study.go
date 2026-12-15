@@ -33,16 +33,24 @@ SELECT TOP 100
   ISNULL(CAST(FileName AS varchar(200)), ''),
   CASE
     WHEN LOWER(ISNULL(FileName, '')) LIKE '%.pdf' THEN 'pdf'
+    WHEN CHARINDEX('.', ISNULL(FileName, '')) = 0 AND LEN(LTRIM(RTRIM(ISNULL(FileName, '')))) > 0 THEN 'pdf'
     ELSE ''
   END,
   ISNULL(VIRTUAL_DISKS_ID, 0),
   Date_Consultation,
-  KRN_CREATE_DATE
+  KRN_CREATE_DATE,
+  ISNULL(CAST(FOLDER AS varchar(400)), '')
 FROM dbo.IMAGES
 WHERE PATIENTS_ID = @pid
   AND ISNULL(PUBLISHED, 0) = 1
   AND ISNULL(ExternalFile, 0) = 0
-  AND LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
+  AND (
+    LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
+    OR (
+      CHARINDEX('.', ISNULL(FileName, '')) = 0
+      AND LEN(LTRIM(RTRIM(ISNULL(FileName, '')))) > 0
+    )
+  )
 ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC`
 
 const studyMetaSQLFile = `
@@ -156,24 +164,32 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	}
 	defer rows.Close()
 	out := make([]Study, 0)
+	rootOK := map[int64]bool{} // per-list cache of disk root readability
 	for rows.Next() {
 		var id, diskID int64
-		var name, ext string
+		var name, ext, folder string
 		var consult, created sql.NullTime
-		if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created); err != nil {
-			return nil, fmt.Errorf("visit studies: %w", err)
+		if plan.mode == studyModeFile {
+			if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created, &folder); err != nil {
+				return nil, fmt.Errorf("visit studies: %w", err)
+			}
+		} else {
+			if err := rows.Scan(&id, &name, &ext, &diskID, &consult, &created); err != nil {
+				return nil, fmt.Errorf("visit studies: %w", err)
+			}
 		}
 		if id <= 0 || !looksPDF(name, ext) {
 			continue
 		}
-		kind, title := classifyStudy(name)
+		// Document (FileName) and catalog (FOLDER) stay separate — never concatenated before classify.
+		kind, title := classifyStudy(name, folder)
 		out = append(out, Study{
 			ID:           id,
 			Kind:         kind,
 			Title:        title,
 			StudyDate:    pickStudyDate(consult, created),
 			Description:  studyDescription(kind),
-			Availability: r.studyListAvailability(plan.mode, diskID),
+			Availability: r.studyListAvailability(plan.mode, diskID, rootOK),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -260,16 +276,35 @@ func studyDayKey(t *time.Time) string {
 	return t.UTC().Format("2006-01-02")
 }
 
-func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64) string {
+func (r *MeRepo) studyListAvailability(mode studyMode, diskID int64, rootOK map[int64]bool) string {
 	switch mode {
 	case studyModeBlob:
 		// Blob rows in the published list are readable without a virtual-disk root.
 		return StudyAvailable
 	case studyModeFile:
-		if _, ok := r.diskRoot(diskID); !ok {
+		if rootOK != nil {
+			if ok, seen := rootOK[diskID]; seen {
+				if !ok {
+					return StudyUnavailable
+				}
+				return StudyUnknown
+			}
+		}
+		root, mapped := r.diskRoot(diskID)
+		ok := false
+		if mapped {
+			if _, err := os.Stat(root); err == nil {
+				ok = true
+			}
+		}
+		if rootOK != nil {
+			rootOK[diskID] = ok
+		}
+		if !ok {
+			// Missing allowlist entry or unreadable mount → unavailable (never unknown).
 			return StudyUnavailable
 		}
-		// Root is mapped, but the concrete file is not probed on the list path.
+		// Root exists; concrete file is not probed on the list path.
 		return StudyUnknown
 	default:
 		return StudyUnknown
@@ -331,11 +366,19 @@ func (r *MeRepo) studyPDFFile(ctx context.Context, plan studySQL, patientID, stu
 		return nil, fmt.Errorf("visit study pdf: %w", err)
 	}
 	baseName := filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, `/`))
-	if published != 1 || external != 0 || !looksPDF(baseName, filepathExt(baseName)) {
+	if published != 1 || external != 0 {
+		return nil, ErrStudyNotFound
+	}
+	// Extensionless published rows are allowed through; bytesLookLikePDF rejects non-PDF.
+	if !looksPDF(baseName, filepathExt(baseName)) && strings.Contains(baseName, ".") {
 		return nil, ErrStudyNotFound
 	}
 	root, ok := r.diskRoot(diskID)
 	if !ok {
+		return nil, ErrStudyUnavailable
+	}
+	// Storage down / mount missing → 503, never a false 404 for a missing host root.
+	if _, err := os.Stat(root); err != nil {
 		return nil, ErrStudyUnavailable
 	}
 	rel, ok := studyRelPath(name)
@@ -465,38 +508,110 @@ func looksPDF(name, ext string) bool {
 	if ext == "pdf" {
 		return true
 	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(name)), ".pdf")
+	base := strings.TrimSpace(name)
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, ".pdf") {
+		return true
+	}
+	// Medialog often stores published PDFs as extensionless FileName; magic is checked on open.
+	baseName := filepath.Base(strings.ReplaceAll(base, `\`, `/`))
+	return baseName != "" && !strings.Contains(baseName, ".")
 }
 
-func classifyStudy(name string) (kind, title string) {
-	n := strings.ToLower(foldYo(name))
-	toks := studyNameTokens(n)
-	switch {
-	case strings.Contains(n, "холтер") || strings.Contains(n, "holter"):
-		return "holter", "Холтер"
-	case strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi"):
-		return "echo", "ЭхоКГ"
-	case hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард"):
-		return "ecg", "ЭКГ"
-	case hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") || strings.Contains(n, "лаб") || strings.Contains(n, "анализ"):
-		return "lab", "Лабораторное исследование"
-	case hasStudyToken(toks, "узи") || strings.Contains(n, "ультраз"):
-		return "uzi", "УЗИ"
-	case strings.Contains(n, "маммо") || hasStudyToken(toks, "ммг"):
-		return "mmg", "Маммография"
-	case strings.Contains(n, "флюор") || strings.Contains(n, "рентген") || hasStudyToken(toks, "rg"):
-		return "xray", "Рентген"
-	case hasStudyToken(toks, "мрт") || hasStudyToken(toks, "mri"):
-		return "mri", "МРТ"
-	case strings.Contains(n, "компьютерн") || hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct"):
-		return "ct", "КТ"
-	case strings.Contains(n, "фгдс") || strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп"):
-		return "endo", "Эндоскопия"
-	case strings.Contains(n, "спиро"):
-		return "spiro", "Спирометрия"
-	default:
+type studyClassHit struct {
+	kind  string
+	title string
+}
+
+// classifyStudy scores document (FileName) and catalog (FOLDER) independently.
+// Unique document wins; otherwise unique catalog; credible conflicts → neutral.
+func classifyStudy(doc, catalog string) (kind, title string) {
+	docs := collectDocumentStudyHits(doc)
+	if hit, ok := uniqueStudyClass(docs); ok {
+		return hit.kind, hit.title
+	}
+	if len(docs) > 1 {
 		return "study", "Обследование"
 	}
+	cats := collectCatalogStudyHits(catalog)
+	if hit, ok := uniqueStudyClass(cats); ok {
+		return hit.kind, hit.title
+	}
+	return "study", "Обследование"
+}
+
+func collectDocumentStudyHits(name string) []studyClassHit {
+	n := strings.ToLower(foldYo(name))
+	toks := studyNameTokens(n)
+	var docs []studyClassHit
+	if strings.Contains(n, "холтер") || strings.Contains(n, "holter") {
+		docs = append(docs, studyClassHit{"holter", "Холтер"})
+	}
+	if strings.Contains(n, "эхокг") || strings.Contains(n, "эхо-кг") || strings.Contains(n, "echocardi") {
+		docs = append(docs, studyClassHit{"echo", "ЭхоКГ"})
+	}
+	if hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард") {
+		docs = append(docs, studyClassHit{"ecg", "ЭКГ"})
+	}
+	if hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") {
+		docs = append(docs, studyClassHit{"lab", "Лабораторное исследование"})
+	}
+	if hasStudyToken(toks, "узи") {
+		docs = append(docs, studyClassHit{"uzi", "УЗИ"})
+	}
+	if strings.Contains(n, "маммо") || hasStudyToken(toks, "ммг") {
+		docs = append(docs, studyClassHit{"mmg", "Маммография"})
+	}
+	if hasStudyToken(toks, "мрт") || hasStudyToken(toks, "mri") {
+		docs = append(docs, studyClassHit{"mri", "МРТ"})
+	}
+	if hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct") {
+		docs = append(docs, studyClassHit{"ct", "КТ"})
+	}
+	if hasStudyToken(toks, "rg") {
+		docs = append(docs, studyClassHit{"xray", "Рентген"})
+	}
+	if strings.Contains(n, "фгдс") {
+		docs = append(docs, studyClassHit{"endo", "Эндоскопия"})
+	}
+	if strings.Contains(n, "спиро") {
+		docs = append(docs, studyClassHit{"spiro", "Спирометрия"})
+	}
+	return docs
+}
+
+func collectCatalogStudyHits(name string) []studyClassHit {
+	n := strings.ToLower(foldYo(name))
+	var cats []studyClassHit
+	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") {
+		cats = append(cats, studyClassHit{"lab", "Лабораторное исследование"})
+	}
+	if strings.Contains(n, "ультраз") {
+		cats = append(cats, studyClassHit{"uzi", "УЗИ"})
+	}
+	if strings.Contains(n, "флюор") || strings.Contains(n, "рентген") {
+		cats = append(cats, studyClassHit{"xray", "Рентген"})
+	}
+	if strings.Contains(n, "компьютерн") {
+		cats = append(cats, studyClassHit{"ct", "КТ"})
+	}
+	if strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп") {
+		cats = append(cats, studyClassHit{"endo", "Эндоскопия"})
+	}
+	return cats
+}
+
+func uniqueStudyClass(hits []studyClassHit) (studyClassHit, bool) {
+	if len(hits) == 0 {
+		return studyClassHit{}, false
+	}
+	first := hits[0]
+	for i := 1; i < len(hits); i++ {
+		if hits[i].kind != first.kind {
+			return studyClassHit{}, false
+		}
+	}
+	return first, true
 }
 
 func studyNameTokens(n string) []string {
@@ -629,6 +744,8 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 		if folderOK {
 			// On-disk layout is FOLDER + FileName (FOLDER already ends with separator).
 			meta = studyMetaSQLFileWithFolder
+		} else {
+			list = strings.ReplaceAll(list, "ISNULL(CAST(FOLDER AS varchar(400)), '')", "CAST('' AS varchar(400))")
 		}
 		if !externalOK {
 			// Same policy for list and meta: do not reference a missing column.

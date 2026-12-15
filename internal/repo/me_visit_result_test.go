@@ -48,9 +48,9 @@ func TestVisitResultByPlanningID_NoProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "Каширка", "Иванов", "Иван", "", "Терапия", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "Каширка", "Иванов", "Иван", "", int64(2), "", "Терапия", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID IS NULL`).WillReturnError(sql.ErrNoRows)
@@ -91,8 +91,8 @@ func TestVisitResultSQL_TimeFallbackIsUnlinkedOnly(t *testing.T) {
 	if !strings.Contains(body, "p.HEURE BETWEEN 0 AND 2359") || !strings.Contains(body, "CAST(CAST(p.DATE_CONS AS date) AS datetime)") {
 		t.Fatal("HEURE is added to the calendar date only, and only when it is a valid clock")
 	}
-	if !strings.Contains(body, "ISNULL(p.PATIENT_ARRIVEE, 0) = 1") {
-		t.Fatal("the visit must use the history visibility rule")
+	if !strings.Contains(body, "planningHistoryVisibilitySQL()") {
+		t.Fatal("the visit must use the shared history visibility rule")
 	}
 	if !strings.Contains(body, "PATIENTS_ID = @pid") ||
 		(!strings.Contains(body, "ORDER BY N_LINE, DATA22_ID") && !strings.Contains(body, "ORDER BY d.N_LINE, d.DATA22_ID")) {
@@ -130,9 +130,9 @@ func TestVisitResultByPlanningID_WithTexts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "Петров", "П", "", "Приём", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "Петров", "П", "", int64(2), "", "Приём", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -180,9 +180,9 @@ func TestVisitResultByPlanningID_Data22Error(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(0),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(0),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -201,9 +201,9 @@ func TestVisitResultByPlanningID_Data24Error(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(0),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(0),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -223,9 +223,9 @@ func TestVisitResultByPlanningID_AmbiguousMotconsuEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -250,9 +250,9 @@ func TestVisitResultByPlanningID_SingleMotconsu(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(0),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(0),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -275,9 +275,9 @@ func TestVisitResultByPlanningID_Data22NoRowsOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(0),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(0),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -300,9 +300,9 @@ func TestVisitResultByPlanningID_UnlinkedWithinMinutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -335,9 +335,9 @@ func TestVisitResultByPlanningID_UnlinkedAmbiguous(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -367,9 +367,9 @@ func TestVisitResultByPlanningID_CompetingBookings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -421,9 +421,9 @@ func TestVisitResult_AnamnesisSchemaError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -449,9 +449,9 @@ func TestVisitResult_AnamnesisColumnAbsent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -502,9 +502,9 @@ func TestVisitResult_PublicationRevokedBetweenReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+			cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 			mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-				int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+				int64(55), "2026-06-01 10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 			))
 			mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 				"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -571,9 +571,9 @@ func TestVisitResult_NullStartKeepsHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), nil, int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), nil, int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -624,9 +624,9 @@ func TestVisitResult_ClosedDirectChartDoesNotFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-10-06 17:10", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-10-06 17:10", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -650,9 +650,9 @@ func TestVisitResult_NoChartInWindowKeepsHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-10-06 17:10", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-10-06 17:10", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -683,9 +683,9 @@ func TestVisitResult_AnamnesisColumnsPresent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-07-27 17:10:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-07-27 17:10:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -746,9 +746,9 @@ func TestVisitResultFallback_BindsPlanningID(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+			cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 			mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-				tc.id, tc.start, int64(106), "К", "П", "П", "", "X", int64(1),
+				tc.id, tc.start, int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 			))
 			mock.ExpectQuery(`(?s)m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 				"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",

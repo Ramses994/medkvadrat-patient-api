@@ -23,6 +23,7 @@ type PlanningVisit struct {
 	DoctorName   string
 	PlSubjID     int64
 	PlExamID     int64
+	ExamWebName  string
 	ExamName     string
 	Confirmation *string
 }
@@ -52,6 +53,7 @@ SELECT TOP (` + strconv.Itoa(limit) + `)
   ISNULL(m.PATRONYME,''),
   ISNULL(p.PL_SUBJ_ID, 0) AS PL_SUBJ_ID,
   ISNULL(p.PL_EXAM_ID, 0) AS PL_EXAM_ID,
+  ISNULL(ex.WEB_NAME, '') AS EXAM_WEB_NAME,
   ISNULL(ex.NAME, '') AS EXAM_NAME
 FROM PLANNING p
 LEFT JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
@@ -80,11 +82,22 @@ WHERE p.PATIENTS_ID = @pid
 ` + order, nil
 }
 
-func planningVisitsSQL() string {
-	return planningVisitSelect(500) + `
-WHERE p.PATIENTS_ID = @pid
+// planningHistoryVisibilitySQL is the shared SELECT-only gate for history list and visit result.
+// Waitlist exam ids are applied in Go via IsWaitlistExam (name LIKE already covered here).
+func planningHistoryVisibilitySQL() string {
+	return `
   AND ISNULL(p.STATUS, 0) = 0
+  AND ISNULL(p.CANCELLED, 0) = 0
   AND ISNULL(p.PATIENT_ARRIVEE, 0) = 1
+  AND ps.MEDECINS_ID IS NOT NULL AND ps.MEDECINS_ID > 0
+  AND ISNULL(ex.NAME, '') NOT LIKE N'%ожидан%'`
+}
+
+func planningVisitsSQL() string {
+	// History feed: arrived visits only — no cancelled, no waitlist, doctor assigned.
+	// Diagnostic PDFs stay on GET /api/me/studies, not here.
+	return planningVisitSelect(500) + `
+WHERE p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL() + `
   AND p.DATE_CONS >= CONVERT(date, @from, 23)
   AND p.DATE_CONS <= CONVERT(date, @to, 23)
 ORDER BY ` + visitAnchorExpr + ` DESC`
@@ -119,10 +132,10 @@ func scanPlanningVisits(ctx context.Context, db *sql.DB, q string, args ...any) 
 	for rows.Next() {
 		var v PlanningVisit
 		var cancelled, arrived bitInt
-		var starts, startsFull, nom, prenom, patronyme, exam sql.NullString
+		var starts, startsFull, nom, prenom, patronyme, examWeb, exam sql.NullString
 		if err := rows.Scan(
 			&v.PlanningID, &starts, &startsFull, &v.DurationMin, &cancelled, &arrived,
-			&v.BranchID, &v.BranchCode, &v.MedecinsID, &nom, &prenom, &patronyme, &v.PlSubjID, &v.PlExamID, &exam,
+			&v.BranchID, &v.BranchCode, &v.MedecinsID, &nom, &prenom, &patronyme, &v.PlSubjID, &v.PlExamID, &examWeb, &exam,
 		); err != nil {
 			return nil, fmt.Errorf("scan planning visit: %w", err)
 		}
@@ -135,6 +148,7 @@ func scanPlanningVisits(ctx context.Context, db *sql.DB, q string, args ...any) 
 		v.Cancelled = int(cancelled)
 		v.Arrived = int(arrived)
 		v.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
+		v.ExamWebName = strings.TrimSpace(examWeb.String)
 		v.ExamName = strings.TrimSpace(exam.String)
 		out = append(out, v)
 	}

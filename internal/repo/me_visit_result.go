@@ -26,6 +26,7 @@ type VisitResult struct {
 	BranchID      int
 	BranchCode    string
 	DoctorName    string
+	PlExamID      int64
 	ExamName      string
 	Arrived       bool
 	HasProtocol   bool
@@ -75,7 +76,8 @@ func (r *MeRepo) VisitResultByPlanningID(ctx context.Context, patientID, plannin
 	var out VisitResult
 	var arrived bitInt
 	var starts sql.NullString
-	var nom, prenom, patronyme, exam sql.NullString
+	var nom, prenom, patronyme, examWeb, exam sql.NullString
+	var plExamID sql.NullInt64
 	err := r.db.QueryRowContext(ctx, `
 SELECT
   p.PLANNING_ID,
@@ -83,6 +85,8 @@ SELECT
   ISNULL(o.FM_ORG_ID, 0),
   ISNULL(o.CODE, ''),
   ISNULL(m.NOM,''), ISNULL(m.PRENOM,''), ISNULL(m.PATRONYME,''),
+  ISNULL(p.PL_EXAM_ID, 0),
+  ISNULL(ex.WEB_NAME, ''),
   ISNULL(ex.NAME, ''),
   CAST(ISNULL(p.PATIENT_ARRIVEE, 0) AS int)
 FROM PLANNING p
@@ -91,14 +95,12 @@ LEFT JOIN FM_ORG o ON o.FM_ORG_ID = ps.FM_INTORG_ID
 LEFT JOIN MEDECINS m ON m.MEDECINS_ID = ps.MEDECINS_ID
 LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
 WHERE p.PLANNING_ID = @id
-  AND p.PATIENTS_ID = @pid
-  AND ISNULL(p.STATUS, 0) = 0
-  AND ISNULL(p.PATIENT_ARRIVEE, 0) = 1`,
+  AND p.PATIENTS_ID = @pid`+planningHistoryVisibilitySQL(),
 		sql.Named("id", planningID),
 		sql.Named("pid", patientID),
 	).Scan(
 		&out.PlanningID, &starts, &out.BranchID, &out.BranchCode,
-		&nom, &prenom, &patronyme, &exam, &arrived,
+		&nom, &prenom, &patronyme, &plExamID, &examWeb, &exam, &arrived,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return VisitResult{}, ErrVisitNotFound
@@ -110,7 +112,8 @@ WHERE p.PLANNING_ID = @id
 		out.StartsAt = starts.String
 	}
 	out.DoctorName = DoctorDisplayName(nom.String, prenom.String, patronyme.String)
-	out.ExamName = strings.TrimSpace(exam.String)
+	out.PlExamID = plExamID.Int64
+	out.ExamName = DisplayService(examWeb.String, exam.String)
 	out.Arrived = arrived != 0
 	visitDay := visitDayFromStartsAt(out.StartsAt)
 	motID := int64(0)

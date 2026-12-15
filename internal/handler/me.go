@@ -36,12 +36,13 @@ type MeHandler struct {
 }
 
 type meProfileDTO struct {
-	PatientID int64   `json:"patient_id"`
-	FullName  string  `json:"full_name"`
-	Phone     string  `json:"phone"`
-	BirthDate *string `json:"birth_date,omitempty"` // YYYY-MM-DD from NE_LE
-	BirthYear *int    `json:"birth_year,omitempty"` // from GOD_ROGDENIQ when NE_LE empty
-	Email     string  `json:"email"`
+	PatientID   int64   `json:"patient_id"`
+	FullName    string  `json:"full_name"`
+	SelectLabel string  `json:"select_label,omitempty"` // «Имя Отчество Ф.» for chrome chip
+	Phone       string  `json:"phone"`
+	BirthDate   *string `json:"birth_date,omitempty"` // YYYY-MM-DD from NE_LE
+	BirthYear   *int    `json:"birth_year,omitempty"` // from GOD_ROGDENIQ when NE_LE empty
+	Email       string  `json:"email"`
 }
 
 func (h MeHandler) Profile(w http.ResponseWriter, r *http.Request) {
@@ -61,10 +62,11 @@ func (h MeHandler) Profile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := meProfileDTO{
-		PatientID: p.PatientID,
-		FullName:  p.FullName,
-		Phone:     repo.MaskPhoneDisplay(p.Phone),
-		Email:     repo.MaskEmailDisplay(p.Email),
+		PatientID:   p.PatientID,
+		FullName:    p.FullName,
+		SelectLabel: p.SelectLabel,
+		Phone:       repo.MaskPhoneDisplay(p.Phone),
+		Email:       repo.MaskEmailDisplay(p.Email),
 	}
 	if p.BirthDate != nil {
 		s := p.BirthDate.UTC().Format("2006-01-02")
@@ -118,9 +120,11 @@ func planningDTO(v repo.PlanningVisit, now time.Time, forceAttended bool, waitli
 	if v.MedecinsID.Valid && v.MedecinsID.Int64 > 0 {
 		dto.Doctor = &meDoctorDTO{ID: v.MedecinsID.Int64, Name: v.DoctorName}
 	}
-	if v.ExamName != "" {
-		exam := v.ExamName
-		dto.ExamName = &exam
+	if v.ExamName != "" || v.ExamWebName != "" {
+		exam := repo.DisplayService(v.ExamWebName, v.ExamName)
+		if exam != "" {
+			dto.ExamName = &exam
+		}
 	}
 	return dto
 }
@@ -170,6 +174,10 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]mePlanningDTO, 0, len(rows))
 	for _, row := range rows {
+		// SQL already drops name-based waitlist; drop configured waitlist exam ids too.
+		if repo.IsWaitlistExam(row.ExamName, row.PlExamID, h.WaitlistExamIDs) {
+			continue
+		}
 		out = append(out, planningDTO(row, now, true, h.WaitlistExamIDs))
 	}
 	response.OK(w, out)
@@ -202,15 +210,15 @@ type meVisitReferralDTO struct {
 }
 
 type meVisitResultDTO struct {
-	PlanningID    int64                 `json:"planning_id"`
-	StartsAt      string                `json:"starts_at"`
-	Branch        *meBranchDTO          `json:"branch,omitempty"`
-	Doctor        *meDoctorDTO          `json:"doctor,omitempty"`
-	ExamName      *string               `json:"exam_name,omitempty"`
-	Arrived       bool                  `json:"arrived"`
-	HasProtocol   bool                  `json:"has_protocol"`
-	ProtocolLabel string                `json:"protocol_label,omitempty"`
-	SummaryText   string                `json:"summary_text,omitempty"`
+	PlanningID    int64                `json:"planning_id"`
+	StartsAt      string               `json:"starts_at"`
+	Branch        *meBranchDTO         `json:"branch,omitempty"`
+	Doctor        *meDoctorDTO         `json:"doctor,omitempty"`
+	ExamName      *string              `json:"exam_name,omitempty"`
+	Arrived       bool                 `json:"arrived"`
+	HasProtocol   bool                 `json:"has_protocol"`
+	ProtocolLabel string               `json:"protocol_label,omitempty"`
+	SummaryText   string               `json:"summary_text,omitempty"`
 	Sections      []meVisitSectionDTO  `json:"sections,omitempty"`
 	Services      []meVisitServiceDTO  `json:"services"`
 	Referrals     []meVisitReferralDTO `json:"referrals"`
@@ -242,6 +250,11 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 			h.Logger.Error("me visit result failed", "class", class, "patient_id", pid, "planning_id", planningID)
 		}
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	// Same visibility as history list: configured waitlist exam ids are not patient visits.
+	if repo.IsWaitlistExam(row.ExamName, row.PlExamID, h.WaitlistExamIDs) {
+		response.Error(w, http.StatusNotFound, "NOT_FOUND", "Запись не найдена")
 		return
 	}
 	out := meVisitResultDTO{

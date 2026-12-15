@@ -194,9 +194,9 @@ func TestVisitResult_AttachesServicesAndReferrals(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -243,9 +243,9 @@ func TestVisitResult_ExtrasFailureKeepsProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{
 		"MOTCONSU_ID", "REC", "CONS", "PUB", "AUTO", "MOTIF", "HIST", "EXAM", "NAP",
@@ -290,9 +290,9 @@ func TestVisitResult_UnpublishedChartDoesNotBindMotIDToExtras(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "EXAM", "ARRIVED"}
+	cols := []string{"PLANNING_ID", "STARTS", "BRANCH_ID", "BRANCH_CODE", "NOM", "PRENOM", "PAT", "PL_EXAM_ID", "EXAM_WEB", "EXAM", "ARRIVED"}
 	mock.ExpectQuery(`(?s)FROM PLANNING p`).WillReturnRows(sqlmock.NewRows(cols).AddRow(
-		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", "X", int64(1),
+		int64(55), "2026-09-02 11:00", int64(106), "К", "П", "П", "", int64(2), "", "X", int64(1),
 	))
 	// Published=0, AutoPublic=0 → chart not visible to patient.
 	mock.ExpectQuery(`(?s)FROM MOTCONSU m[\s\S]*m\.PLANNING_ID = @id`).WillReturnRows(sqlmock.NewRows([]string{

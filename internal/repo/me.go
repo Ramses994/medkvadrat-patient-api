@@ -17,6 +17,8 @@ type Profile struct {
 	// BirthYear from GOD_ROGDENIQ when NE_LE is missing; omitted in JSON when BirthDate is set.
 	BirthYear *int
 	Email     string
+	// SelectLabel is the compact cabinet chip «Имя Отчество Ф.» (same rules as OTP chooser).
+	SelectLabel string
 }
 
 type MeRepo struct {
@@ -46,6 +48,7 @@ WHERE PATIENTS_ID = @id`,
 		return Profile{}, err
 	}
 	p.FullName = PatientDisplayName(nom, prenom, patronyme)
+	p.SelectLabel = ProfileSelectLabel(nom, prenom, patronyme)
 	p.Email = ChartEmail(pochta, legacy)
 	if neLe.Valid {
 		t := neLe.Time

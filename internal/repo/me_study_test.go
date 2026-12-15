@@ -62,9 +62,9 @@ func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
 	if !strings.Contains(plan.meta, "CAST(FOLDER AS varchar(400))") {
 		t.Fatal("FOLDER must be cast before concatenation")
 	}
-	// List keeps basename FileName for titles; folder join is only for the PDF open path.
-	if strings.Contains(plan.list, "FOLDER") {
-		t.Fatal("list must not require FOLDER")
+	// List selects FOLDER for classifyStudy context; open path still joins in meta.
+	if !strings.Contains(plan.list, "FOLDER") {
+		t.Fatal("list must select FOLDER for classification")
 	}
 }
 
@@ -138,11 +138,12 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
-		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil).
-		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12), nil, time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)).
-		AddRow(int64(6), "снимок.jpg", "jpg", int64(12), nil, nil))
-	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
+	root := t.TempDir()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+		AddRow(int64(4), "ЭКГ 01.01.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil, "").
+		AddRow(int64(5), "КДЛ (Результат исследования).pdf", "pdf", int64(12), nil, time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC), "").
+		AddRow(int64(6), "снимок.jpg", "jpg", int64(12), nil, nil, ""))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: root}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
 		t.Fatal(err)
@@ -493,7 +494,7 @@ func TestParseVirtualDiskRoots(t *testing.T) {
 }
 
 func TestClassifyStudy_KDL(t *testing.T) {
-	kind, title := classifyStudy("КДЛ (Результат исследования).pdf")
+	kind, title := classifyStudy("КДЛ (Результат исследования).pdf", "")
 	if kind != "lab" || title != "Лабораторное исследование" {
 		t.Fatalf("%s %s", kind, title)
 	}
@@ -506,11 +507,12 @@ func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
 	}
 	defer db.Close()
 	day := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC)
-	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED"}).
-		AddRow(int64(11), "ЭКГ a.pdf", "pdf", int64(12), day, nil).
-		AddRow(int64(12), "ЭКГ b.pdf", "pdf", int64(12), day, nil).
-		AddRow(int64(13), "КДЛ c.pdf", "pdf", int64(12), day, nil))
-	r := &MeRepo{db: db, diskRoots: map[int64]string{12: "/mnt/vdisk2"}}
+	root := t.TempDir()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+		AddRow(int64(11), "ЭКГ a.pdf", "pdf", int64(12), day, nil, "").
+		AddRow(int64(12), "ЭКГ b.pdf", "pdf", int64(12), day, nil, "").
+		AddRow(int64(13), "КДЛ c.pdf", "pdf", int64(12), day, nil, ""))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: root}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
 		t.Fatal("study_read")
@@ -531,24 +533,105 @@ func TestStudiesByPatient_SameDayOrdinalDescriptions(t *testing.T) {
 
 func TestClassifyStudy_TokenBoundariesAndPriority(t *testing.T) {
 	cases := []struct {
-		raw      string
+		doc      string
+		catalog  string
 		wantKind string
 	}{
-		{"кт грудной клетки", "ct"},
-		{"КТ", "ct"},
-		{"мрт головного", "mri"},
-		{"узи органов", "uzi"},
-		{"холтер суточный", "holter"},
-		{"эхокг", "echo"},
-		{"электрокардиография", "ecg"}, // must not become ct via substring "кт"
-		{"пакет документов", "study"},
-		{"факт осмотра", "study"},
-		{"неизвестный тип", "study"},
+		{"кт грудной клетки", "", "ct"},
+		{"КТ", "", "ct"},
+		{"мрт головного", "", "mri"},
+		{"узи органов", "", "uzi"},
+		{"холтер суточный", "", "holter"},
+		{"эхокг", "", "echo"},
+		{"электрокардиография", "", "ecg"}, // must not become ct via substring "кт"
+		{"пакет документов", "", "study"},
+		{"факт осмотра", "", "study"},
+		{"неизвестный тип", "", "study"},
 	}
 	for i, tc := range cases {
-		kind, _ := classifyStudy(tc.raw)
+		kind, _ := classifyStudy(tc.doc, tc.catalog)
 		if kind != tc.wantKind {
 			t.Fatalf("case %d kind=%s", i, kind)
+		}
+	}
+}
+
+func TestClassifyStudy_DocAndCatalogSeparate(t *testing.T) {
+	cases := []struct {
+		name      string
+		doc       string
+		catalog   string
+		wantKind  string
+		wantTitle string
+	}{
+		{
+			name: "doc_conflict_neutral",
+			doc:  "ФГДС и спирометрия", catalog: "",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+		{
+			name: "doc_dual_tokens_neutral",
+			doc:  "УЗИ КТ", catalog: "",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+		{
+			name: "catalog_conflict_neutral",
+			doc:  "результат.pdf", catalog: "лабораторный рентген",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+		{
+			name: "doc_wins_over_conflicting_catalog",
+			doc:  "КДЛ результат.pdf", catalog: "рентген папка",
+			wantKind: "lab", wantTitle: "Лабораторное исследование",
+		},
+		{
+			name: "catalog_only_when_doc_empty",
+			doc:  "результат.pdf", catalog: "ультразвуковые исследования",
+			wantKind: "uzi", wantTitle: "УЗИ",
+		},
+		{
+			name: "no_merge_across_args",
+			// Concatenation would invent a dual hit; separate args stay neutral only if one side conflicts.
+			doc: "результат.pdf", catalog: "лабораторный",
+			wantKind: "lab", wantTitle: "Лабораторное исследование",
+		},
+		{
+			name: "doc_ambiguous_ignores_catalog",
+			doc:  "УЗИ и КТ", catalog: "ультразвуковые исследования",
+			wantKind: "study", wantTitle: "Обследование",
+		},
+	}
+	for i, tc := range cases {
+		kind, title := classifyStudy(tc.doc, tc.catalog)
+		if kind != tc.wantKind || title != tc.wantTitle {
+			t.Fatalf("check=%d class=%s kind=%s title=%s", i+1, tc.name, kind, title)
+		}
+	}
+}
+
+func TestStudyListAvailability_UnavailableRootNotUnknown(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal("mock_init")
+	}
+	defer db.Close()
+	missing := filepath.Join(t.TempDir(), "absent-root")
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(
+		sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+			AddRow(int64(4), "ЭКГ.pdf", "pdf", int64(12), time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), nil, "").
+			AddRow(int64(5), "КДЛ.pdf", "pdf", int64(12), time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC), nil, ""),
+	)
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: missing}}
+	got, err := r.StudiesByPatient(context.Background(), 7)
+	if err != nil {
+		t.Fatal("study_read")
+	}
+	if len(got) != 2 {
+		t.Fatalf("n=%d", len(got))
+	}
+	for i, s := range got {
+		if s.Availability != StudyUnavailable {
+			t.Fatalf("availability_check=%d got=%s", i+1, s.Availability)
 		}
 	}
 }
