@@ -166,19 +166,19 @@ func TestOTP_Max_PatientIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, err := otp.DecodeAddresses(row)
-	if err != nil || len(groups) != 1 || len(groups[0].Candidates) != 1 || groups[0].Candidates[0].PatientID != 11 {
+	if err != nil || len(groups) != 1 || len(groups[0].Candidates) != 2 {
 		t.Fatalf("candidates=%+v err=%v", groups, err)
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, codes[0])
-	if err != nil || verified.Access == "" {
-		t.Fatalf("verify err=%v", err)
+	if err != nil || verified.Access != "" || verified.SelectToken == "" || len(verified.Candidates) != 2 {
+		t.Fatalf("verify must offer profile chooser: access=%v n=%d err=%v", verified.Access != "", len(verified.Candidates), err)
 	}
-	if tokenPatient(t, lite) != 11 {
-		t.Fatalf("opened patient=%d", tokenPatient(t, lite))
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("token before select")
 	}
-	_, err = s.OTPSelectPatient(context.Background(), res.RequestID, 22)
-	if err == nil {
-		t.Fatal("card B must not be selectable")
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
+		t.Fatalf("select sibling card err=%v patient=%d", err, tokenPatient(t, lite))
 	}
 }
 

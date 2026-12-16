@@ -35,19 +35,58 @@ func TestOTP_CodeOpensOnlyItsAddress(t *testing.T) {
 		t.Fatal("empty address was mailed")
 	}
 
-	// One mailbox code unlocks only that address group (not other mailboxes on the phone).
+	// One mailbox code unlocks that mailbox plus email-less adults on the same phone —
+	// never the other mailbox's cards.
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
-	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("verify class=%s patient=%d access_empty=%t", otpErrClass(err), tokenPatient(t, lite), verified.Access == "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(verified.Candidates) != 0 || verified.SelectToken != "" {
-		t.Fatalf("single mailbox must not expose foreign candidates: n=%d", len(verified.Candidates))
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
 	}
-	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); !isCode(err, 401, "OTP_INVALID") {
+	if verified.Access != "" || verified.SelectToken == "" || len(ids) != 2 || !ids[11] || !ids[33] || ids[22] {
+		t.Fatalf("want mailbox+orphan chooser, got access=%v ids=%v", verified.Access != "", ids)
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("token before select")
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 403, "FORBIDDEN") {
 		t.Fatalf("other mailbox select class=%s", otpErrClass(err))
 	}
-	if n := tokenCount(t, lite); n != 1 || tokenPatient(t, lite) != 11 {
-		t.Fatalf("tokens=%d patient=%d", n, tokenPatient(t, lite))
+	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 33)
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 33 {
+		t.Fatalf("orphan select err=%v patient=%d", err, tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Email_ThreeCardsTwoShareMailbox(t *testing.T) {
+	// Two adults share a mailbox; third adult has no email → chooser lists all three.
+	s, lite, sent := otpService(t, []otpRow{
+		{id: 11, email: "family@example.com"},
+		{id: 22, email: "family@example.com"},
+		{id: 33, email: ""},
+	})
+	res, err := requestOTP(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 1 || sent["family@example.com"] == "" {
+		t.Fatalf("mails=%d", len(sent))
+	}
+	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
+	}
+	if verified.Access != "" || len(ids) != 3 || !ids[11] || !ids[22] || !ids[33] {
+		t.Fatalf("want 3 candidates, got access=%v ids=%v", verified.Access != "", ids)
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("token before select")
 	}
 }
 

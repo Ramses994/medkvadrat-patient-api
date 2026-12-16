@@ -212,36 +212,42 @@ func pickStudyDate(consult, created sql.NullTime) *time.Time {
 	if y < 1800 || y > 2200 {
 		return nil
 	}
-	d := time.Date(y, t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	// Keep real clock from MIS. Midnight-only values are treated as date-without-time
+	// (no invented HH:MM).
+	if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		d := time.Date(y, t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+		return &d
+	}
+	d := time.Date(y, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
 	return &d
 }
 
 func studyDescription(kind string) string {
 	switch kind {
 	case "ecg":
-		return "Электрокардиография"
+		return "ЭКГ"
 	case "lab":
-		return "Лабораторное исследование"
+		return "КДЛ (Результат исследования)"
 	case "uzi":
-		return "Ультразвуковое исследование"
+		return "УЗИ"
 	case "xray":
-		return "Рентгенография"
+		return "Рентген"
 	case "ct":
-		return "Компьютерная томография"
+		return "КТ"
 	case "mri":
-		return "Магнитно-резонансная томография"
+		return "МРТ"
 	case "holter":
-		return "Суточное мониторирование ЭКГ"
+		return "Холтер"
 	case "echo":
-		return "Эхокардиография"
+		return "ЭхоКГ"
 	case "endo":
-		return "Эндоскопическое исследование"
+		return "Эндоскопия"
 	case "spiro":
 		return "Спирометрия"
 	case "mmg":
 		return "Маммография"
 	default:
-		return "Медицинское обследование"
+		return "Обследование"
 	}
 }
 
@@ -554,7 +560,7 @@ func collectDocumentStudyHits(name string) []studyClassHit {
 		docs = append(docs, studyClassHit{"ecg", "ЭКГ"})
 	}
 	if hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") {
-		docs = append(docs, studyClassHit{"lab", "Лабораторное исследование"})
+		docs = append(docs, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if hasStudyToken(toks, "узи") {
 		docs = append(docs, studyClassHit{"uzi", "УЗИ"})
@@ -584,7 +590,7 @@ func collectCatalogStudyHits(name string) []studyClassHit {
 	n := strings.ToLower(foldYo(name))
 	var cats []studyClassHit
 	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") {
-		cats = append(cats, studyClassHit{"lab", "Лабораторное исследование"})
+		cats = append(cats, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if strings.Contains(n, "ультраз") {
 		cats = append(cats, studyClassHit{"uzi", "УЗИ"})
