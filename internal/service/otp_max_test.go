@@ -421,6 +421,52 @@ func expectOTPPatients(mock sqlmock.Sqlmock, rows []otpRow) {
 	mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
 }
 
+func TestOTP_Max_MultiBindingChooser(t *testing.T) {
+	// Two confirmed MAX bindings among adults on the phone → profile chooser, not auto-pick.
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}, {id: 33, email: "c@example.com"}})
+	mock := &mockMaxOTP{result: maxbot.DeliverResult{
+		PatientID:  11,
+		PatientIDs: []int64{11, 22},
+		UserID:     7,
+	}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 1 {
+		t.Fatalf("codes_n=%d", len(codes))
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified.SelectToken == "" || len(verified.Candidates) != 2 {
+		t.Fatalf("chooser_n=%d token_empty=%t", len(verified.Candidates), verified.SelectToken == "")
+	}
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
+	}
+	if !ids[11] || !ids[22] || ids[33] {
+		t.Fatalf("binding_scope has11=%t has22=%t has33=%t", ids[11], ids[22], ids[33])
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("token_before_select")
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 33, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("unbound_select class=%s", otpErrClass(err))
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
+		t.Fatalf("bound_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
 func TestOTP_Max_InvalidChannel(t *testing.T) {
 	s, _, _ := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "sms")

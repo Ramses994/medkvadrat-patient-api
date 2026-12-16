@@ -540,8 +540,9 @@ type studyClassHit struct {
 	title string
 }
 
-// classifyStudy scores document (FileName) and catalog (FOLDER) independently.
+// classifyStudy scores document (FileName) and catalog independently.
 // Unique document wins; otherwise unique catalog; credible conflicts → neutral.
+// Path-shaped FOLDER (YYYY-MM\<patient>\) is storage layout, not a catalog label.
 func classifyStudy(doc, catalog string) (kind, title string) {
 	docs := collectDocumentStudyHits(doc)
 	if hit, ok := uniqueStudyClass(docs); ok {
@@ -570,7 +571,9 @@ func collectDocumentStudyHits(name string) []studyClassHit {
 	if hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард") {
 		docs = append(docs, studyClassHit{"ecg", "ЭКГ"})
 	}
-	if hasStudyToken(toks, "кдл") || hasStudyToken(toks, "пцр") {
+	if hasStudyToken(toks, "кдл") || hasStudyToken(toks, "kdl") || hasStudyToken(toks, "пцр") ||
+		strings.Contains(n, "результат исследования") ||
+		strings.Contains(n, "лаборатор") || strings.Contains(n, "анализ") {
 		docs = append(docs, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if hasStudyToken(toks, "узи") {
@@ -585,10 +588,10 @@ func collectDocumentStudyHits(name string) []studyClassHit {
 	if hasStudyToken(toks, "кт") || hasStudyToken(toks, "ct") {
 		docs = append(docs, studyClassHit{"ct", "КТ"})
 	}
-	if hasStudyToken(toks, "rg") {
+	if hasStudyToken(toks, "rg") || strings.Contains(n, "рентген") || strings.Contains(n, "флюор") {
 		docs = append(docs, studyClassHit{"xray", "Рентген"})
 	}
-	if strings.Contains(n, "фгдс") {
+	if strings.Contains(n, "фгдс") || strings.Contains(n, "эндоскоп") || strings.Contains(n, "колоноскоп") {
 		docs = append(docs, studyClassHit{"endo", "Эндоскопия"})
 	}
 	if strings.Contains(n, "спиро") {
@@ -597,10 +600,31 @@ func collectDocumentStudyHits(name string) []studyClassHit {
 	return docs
 }
 
+// studyCatalogLabel returns catalog text only when it is a human type label.
+// Medialog FOLDER is usually a storage prefix like YYYY-MM\<id>\ — skip those.
+func studyCatalogLabel(raw string) string {
+	n := strings.TrimSpace(raw)
+	if n == "" {
+		return ""
+	}
+	if strings.ContainsAny(n, `/\`) {
+		return ""
+	}
+	lower := strings.ToLower(foldYo(n))
+	if len(lower) >= 7 && lower[4] == '-' && unicode.IsDigit(rune(lower[0])) {
+		// YYYY-MM… without separators still looks like a path stem.
+		return ""
+	}
+	return n
+}
+
 func collectCatalogStudyHits(name string) []studyClassHit {
-	n := strings.ToLower(foldYo(name))
+	n := strings.ToLower(foldYo(studyCatalogLabel(name)))
+	if n == "" {
+		return nil
+	}
 	var cats []studyClassHit
-	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") {
+	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "кдл") {
 		cats = append(cats, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if strings.Contains(n, "ультраз") {

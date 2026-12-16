@@ -680,6 +680,25 @@ func TestDisambiguateSameDayStudyDescriptions(t *testing.T) {
 	}
 }
 
+func TestClassifyStudy_EMRCuesAndPathFolder(t *testing.T) {
+	kind, title := classifyStudy("КДЛ (Результат исследования)", `2024-08\12\`)
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
+		t.Fatalf("emr_phrase kind=%s title=%s", kind, title)
+	}
+	kind, title = classifyStudy("opaque-guid", `2024-08\12\`)
+	if kind != "study" || title != "Обследование" {
+		t.Fatalf("path_folder kind=%s title=%s", kind, title)
+	}
+	kind, title = classifyStudy("результат лабораторный.pdf", "")
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
+		t.Fatalf("lab_doc kind=%s title=%s", kind, title)
+	}
+	kind, title = classifyStudy("результат.pdf", "лабораторный")
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
+		t.Fatalf("human_catalog kind=%s title=%s", kind, title)
+	}
+}
+
 func TestAssembleVisitSections_SkipsEmpty(t *testing.T) {
 	got := assembleVisitSections(visitProtocolTexts{
 		Complaints:    "боль",

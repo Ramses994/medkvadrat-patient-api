@@ -373,6 +373,38 @@ func TestOTP_ChartMailboxIsUsedWhenLegacyIsEmpty(t *testing.T) {
 	}
 }
 
+func TestOTP_Email_ThreeSharedMailboxChooser(t *testing.T) {
+	// Three adults with the same confirmed ChartEmail → chooser shows all three.
+	// Empty ChartEmail orphan stays out of the mailbox group (ACL).
+	s, _, sent := otpService(t, []otpRow{
+		{id: 11, email: "family@example.com"},
+		{id: 22, email: "family@example.com"},
+		{id: 33, email: "family@example.com"},
+		{id: 44, email: ""},
+	})
+	res, err := requestOTP(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 1 || sent["family@example.com"] == "" {
+		t.Fatalf("mails=%d", len(sent))
+	}
+	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
+	}
+	if len(ids) != 3 || !ids[11] || !ids[22] || !ids[33] || ids[44] {
+		t.Fatalf("cand_n=%d has11=%t has22=%t has33=%t has44=%t", len(ids), ids[11], ids[22], ids[33], ids[44])
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 44); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("orphan_select class=%s", otpErrClass(err))
+	}
+}
+
 func tokenPatient(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
 	var pid int64

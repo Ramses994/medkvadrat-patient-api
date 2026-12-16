@@ -346,18 +346,29 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
-	p, ok := byID[delivered.PatientID]
-	if !ok {
+	bindingIDs := delivered.PatientIDs
+	if len(bindingIDs) == 0 && delivered.PatientID > 0 {
+		bindingIDs = []int64{delivered.PatientID}
+	}
+	cands := make([]otp.CandidatesItem, 0, len(bindingIDs))
+	for _, id := range bindingIDs {
+		p, ok := byID[id]
+		if !ok {
+			continue
+		}
+		cands = append(cands, otpCandidateFromPatient(p))
+	}
+	if len(cands) == 0 {
 		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "reason", "patient_mismatch")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
 
 	// Candidates are only the confirmed MAX binding(s) returned by deliver — never every
-	// adult card that merely shares the phone. Profile chooser appears only when >1 binding.
+	// adult card that merely shares the phone. Profile chooser appears when >1 binding.
 	final := []otp.AddressGroup{{
 		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
-		Candidates: []otp.CandidatesItem{otpCandidateFromPatient(p)},
+		Candidates: cands,
 	}}
 	candJSON, merr := json.Marshal(final)
 	hashJSON, herr := json.Marshal(codeHashes(final))
@@ -366,7 +377,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
-	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
+	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID, "bindings", len(cands))
 
 	return handler.OTPRequestResult{
 		RequestID: reqID,

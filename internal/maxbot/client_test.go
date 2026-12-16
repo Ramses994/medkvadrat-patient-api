@@ -16,13 +16,15 @@ func TestDeliver_OK(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": true,
-			"data":    map[string]any{"delivered": true, "patient_id": 11, "user_id": 42},
+			"data": map[string]any{
+				"delivered": true, "patient_id": 11, "patient_ids": []int64{11, 22}, "user_id": 42,
+			},
 		})
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, Token: "tok", HTTP: srv.Client()}
-	res, err := c.Deliver(context.Background(), "79990000000", "123456", 300, []int64{11})
-	if err != nil || res.PatientID != 11 || res.UserID != 42 {
+	res, err := c.Deliver(context.Background(), "79990000000", "123456", 300, []int64{11, 22})
+	if err != nil || res.PatientID != 11 || res.UserID != 42 || len(res.PatientIDs) != 2 || res.PatientIDs[1] != 22 {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }

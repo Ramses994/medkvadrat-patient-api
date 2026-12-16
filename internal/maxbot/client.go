@@ -58,16 +58,20 @@ type errorEnvelope struct {
 type okEnvelope struct {
 	Success bool `json:"success"`
 	Data    *struct {
-		Delivered bool  `json:"delivered"`
-		PatientID int64 `json:"patient_id"`
-		UserID    int64 `json:"user_id"`
+		Delivered  bool    `json:"delivered"`
+		PatientID  int64   `json:"patient_id"`
+		PatientIDs []int64 `json:"patient_ids"`
+		UserID     int64   `json:"user_id"`
 	} `json:"data"`
 }
 
 // DeliverResult is who received the OTP in MAX.
+// PatientIDs lists every confirmed binding in the allowlist (chooser when len>1).
+// PatientID remains the primary (newest) binding for backward compatibility.
 type DeliverResult struct {
-	PatientID int64
-	UserID    int64
+	PatientID  int64
+	PatientIDs []int64
+	UserID     int64
 }
 
 // Deliver sends the OTP to a confirmed MAX binding for phone among allowed patients.
@@ -112,7 +116,8 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 		if err := json.Unmarshal(raw, &env); err != nil || !env.Success || env.Data == nil || !env.Data.Delivered || env.Data.PatientID <= 0 {
 			return DeliverResult{}, ErrUnavailable
 		}
-		return DeliverResult{PatientID: env.Data.PatientID, UserID: env.Data.UserID}, nil
+		ids := normalizeDeliverPatientIDs(env.Data.PatientID, env.Data.PatientIDs)
+		return DeliverResult{PatientID: env.Data.PatientID, PatientIDs: ids, UserID: env.Data.UserID}, nil
 	case http.StatusNotFound:
 		if isMaxNotLinkedBody(raw) {
 			return DeliverResult{}, ErrNotLinked
@@ -121,6 +126,26 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 	default:
 		return DeliverResult{}, fmt.Errorf("%w: status=%d", ErrUnavailable, resp.StatusCode)
 	}
+}
+
+func normalizeDeliverPatientIDs(primary int64, ids []int64) []int64 {
+	out := make([]int64, 0, 1+len(ids))
+	seen := map[int64]struct{}{}
+	add := func(id int64) {
+		if id <= 0 {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	add(primary)
+	for _, id := range ids {
+		add(id)
+	}
+	return out
 }
 
 func isMaxNotLinkedBody(raw []byte) bool {
