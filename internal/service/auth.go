@@ -141,7 +141,11 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 		return handler.OTPRequestResult{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
 	}
 	pats = repo.FilterAdultOTPPatients(pats, now)
-	groups := groupOTPProfiles(pats, pilot)
+	// Decide delivery before grouping: recipient-less groups are only for opaque pilot
+	// (no SMTP). Real SMTP keeps mailbox groups with deliverable addresses only.
+	mailViaSMTP := s.smtpConfigured()
+	usePilotCode := pilot && !mailViaSMTP
+	groups := groupOTPProfiles(pats, usePilotCode)
 	for _, p := range pats {
 		if strings.TrimSpace(p.Email) == "" {
 			continue
@@ -159,11 +163,8 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 			"hint", "set PATIENTS.EMAIL on dev MSSQL",
 		)
 	}
-	// Variant C: with SMTP configured, keep multi-mailbox groups in pilot and send real codes.
 	// Without SMTP, opaque pilot code is phone-scoped: merge every adult card into one group
 	// so one code unlocks the profile chooser for the whole phone (not a single mailbox).
-	mailViaSMTP := s.smtpConfigured()
-	usePilotCode := pilot && !mailViaSMTP
 	if usePilotCode && len(groups) != 1 {
 		if len(pats) == 0 {
 			s.Logger.Warn("otp pilot request has no address", "reason", "no_card")
@@ -352,10 +353,11 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
 
-	item := otpCandidateFromPatient(p)
+	// Candidates are only the confirmed MAX binding(s) returned by deliver — never every
+	// adult card that merely shares the phone. Profile chooser appears only when >1 binding.
 	final := []otp.AddressGroup{{
 		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
-		Candidates: []otp.CandidatesItem{item},
+		Candidates: []otp.CandidatesItem{otpCandidateFromPatient(p)},
 	}}
 	candJSON, merr := json.Marshal(final)
 	hashJSON, herr := json.Marshal(codeHashes(final))
@@ -878,7 +880,12 @@ type otpProfileGroup struct {
 	candidates []otp.CandidatesItem
 }
 
-func groupOTPProfiles(pats []repo.OTPPatient, whitelisted bool) []*otpProfileGroup {
+// groupOTPProfiles buckets adult cards by confirmed mailbox.
+// allowRecipientless is true only for opaque pilot delivery without SMTP:
+// cards without a deliverable address may form a recipient-less group.
+// When SMTP will send real codes, allowRecipientless is false and only
+// groups with a non-empty email are kept.
+func groupOTPProfiles(pats []repo.OTPPatient, allowRecipientless bool) []*otpProfileGroup {
 	var groups []*otpProfileGroup
 	byEmail := map[string]*otpProfileGroup{}
 	add := func(key, email string, item otp.CandidatesItem) {
@@ -893,14 +900,14 @@ func groupOTPProfiles(pats []repo.OTPPatient, whitelisted bool) []*otpProfileGro
 	for _, p := range pats {
 		email := strings.TrimSpace(p.Email)
 		if email == "" {
-			if whitelisted {
+			if allowRecipientless {
 				add("", "", otpCandidateFromPatient(p))
 			}
 			continue
 		}
 		add(otpAddressKey(email), email, otpCandidateFromPatient(p))
 	}
-	if whitelisted && len(groups) == 0 {
+	if allowRecipientless && len(groups) == 0 {
 		for _, p := range pats {
 			add("", "", otpCandidateFromPatient(p))
 		}

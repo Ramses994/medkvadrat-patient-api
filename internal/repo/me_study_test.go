@@ -157,7 +157,7 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	if got[0].StudyDate == nil || got[0].Availability != StudyUnknown || got[0].Description == "" {
 		t.Fatalf("ecg meta")
 	}
-	if got[1].Kind != "lab" || got[1].Title != "Лабораторное исследование" {
+	if got[1].Kind != "lab" || got[1].Title != "КДЛ (Результат исследования)" {
 		t.Fatalf("lab kind/title")
 	}
 }
@@ -495,7 +495,7 @@ func TestParseVirtualDiskRoots(t *testing.T) {
 
 func TestClassifyStudy_KDL(t *testing.T) {
 	kind, title := classifyStudy("КДЛ (Результат исследования).pdf", "")
-	if kind != "lab" || title != "Лабораторное исследование" {
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
 		t.Fatalf("%s %s", kind, title)
 	}
 }
@@ -582,7 +582,7 @@ func TestClassifyStudy_DocAndCatalogSeparate(t *testing.T) {
 		{
 			name: "doc_wins_over_conflicting_catalog",
 			doc:  "КДЛ результат.pdf", catalog: "рентген папка",
-			wantKind: "lab", wantTitle: "Лабораторное исследование",
+			wantKind: "lab", wantTitle: "КДЛ (Результат исследования)",
 		},
 		{
 			name: "catalog_only_when_doc_empty",
@@ -593,7 +593,7 @@ func TestClassifyStudy_DocAndCatalogSeparate(t *testing.T) {
 			name: "no_merge_across_args",
 			// Concatenation would invent a dual hit; separate args stay neutral only if one side conflicts.
 			doc: "результат.pdf", catalog: "лабораторный",
-			wantKind: "lab", wantTitle: "Лабораторное исследование",
+			wantKind: "lab", wantTitle: "КДЛ (Результат исследования)",
 		},
 		{
 			name: "doc_ambiguous_ignores_catalog",
@@ -636,16 +636,37 @@ func TestStudyListAvailability_UnavailableRootNotUnknown(t *testing.T) {
 	}
 }
 
+func TestNormalizeStudyDateTime_MidnightAndFirstMinute(t *testing.T) {
+	midnight := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	got := normalizeStudyDateTime(midnight)
+	if got == nil || StudyDateHasClock(*got) {
+		t.Fatal("midnight_check=1")
+	}
+	firstMin := time.Date(2024, 6, 1, 0, 1, 0, 0, time.UTC)
+	got = normalizeStudyDateTime(firstMin)
+	if got == nil || !StudyDateHasClock(*got) || got.Minute() != 1 {
+		t.Fatal("first_minute_check=2")
+	}
+	if normalizeStudyDateTime(time.Date(1500, 1, 1, 12, 0, 0, 0, time.UTC)) != nil {
+		t.Fatal("year_low_check=3")
+	}
+	afternoon := time.Date(2024, 6, 1, 14, 30, 0, 0, time.UTC)
+	got = normalizeStudyDateTime(afternoon)
+	if got == nil || !StudyDateHasClock(*got) || got.Hour() != 14 {
+		t.Fatal("afternoon_check=4")
+	}
+}
+
 func TestDisambiguateSameDayStudyDescriptions(t *testing.T) {
 	day := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
 	studies := []Study{
-		{Kind: "ecg", Description: "Электрокардиография", StudyDate: &day},
-		{Kind: "ecg", Description: "Электрокардиография", StudyDate: &day},
-		{Kind: "lab", Description: "Лабораторное исследование", StudyDate: &day},
-		{Kind: "ecg", Description: "Электрокардиография", StudyDate: nil},
+		{Kind: "ecg", Description: "ЭКГ", StudyDate: &day},
+		{Kind: "ecg", Description: "ЭКГ", StudyDate: &day},
+		{Kind: "lab", Description: "КДЛ (Результат исследования)", StudyDate: &day},
+		{Kind: "ecg", Description: "ЭКГ", StudyDate: nil},
 	}
 	disambiguateSameDayStudyDescriptions(studies)
-	if studies[0].Description != "Электрокардиография" {
+	if studies[0].Description != "ЭКГ" {
 		t.Fatal("first same-day keeps base")
 	}
 	if !strings.HasSuffix(studies[1].Description, " · 2") {

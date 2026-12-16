@@ -16,7 +16,7 @@ type meStudyDTO struct {
 	ID           int64   `json:"study_id"`
 	Kind         string  `json:"kind"`
 	Title        string  `json:"title"`
-	StudyDate    *string `json:"study_date"` // YYYY-MM-DD or null
+	StudyDate    *string `json:"study_date"` // YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS; null when unknown
 	Description  string  `json:"description"`
 	Availability string  `json:"availability"`
 }
@@ -64,7 +64,14 @@ func formatStudyDate(t *time.Time) *string {
 	if t == nil {
 		return nil
 	}
-	s := t.UTC().Format("2006-01-02")
+	u := t.UTC()
+	// Same rule as Web publicStudyDateLabel / repo.studyDateHasClock:
+	// midnight → date only; first minute of day (00:01) and later → date+time.
+	if !repo.StudyDateHasClock(u) {
+		s := u.Format("2006-01-02")
+		return &s
+	}
+	s := u.Format("2006-01-02T15:04:05")
 	return &s
 }
 
@@ -120,7 +127,7 @@ func studyTitle(kind, title string) string {
 	case "ecg":
 		return "ЭКГ"
 	case "lab":
-		return "Лабораторное исследование"
+		return "КДЛ (Результат исследования)"
 	case "uzi":
 		return "УЗИ"
 	case "xray":
