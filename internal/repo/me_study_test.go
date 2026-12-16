@@ -683,19 +683,31 @@ func TestDisambiguateSameDayStudyDescriptions(t *testing.T) {
 func TestClassifyStudy_EMRCuesAndPathFolder(t *testing.T) {
 	kind, title := classifyStudy("КДЛ (Результат исследования)", `2024-08\12\`)
 	if kind != "lab" || title != "КДЛ (Результат исследования)" {
-		t.Fatalf("emr_phrase kind=%s title=%s", kind, title)
+		t.Fatalf("check=1 kind=%s", kind)
 	}
 	kind, title = classifyStudy("opaque-guid", `2024-08\12\`)
 	if kind != "study" || title != "Обследование" {
-		t.Fatalf("path_folder kind=%s title=%s", kind, title)
+		t.Fatalf("check=2 kind=%s", kind)
 	}
-	kind, title = classifyStudy("результат лабораторный.pdf", "")
+	kind, title = classifyStudy("результат лаб..pdf", "")
 	if kind != "lab" || title != "КДЛ (Результат исследования)" {
-		t.Fatalf("lab_doc kind=%s title=%s", kind, title)
+		t.Fatalf("check=3 kind=%s", kind)
 	}
 	kind, title = classifyStudy("результат.pdf", "лабораторный")
 	if kind != "lab" || title != "КДЛ (Результат исследования)" {
-		t.Fatalf("human_catalog kind=%s title=%s", kind, title)
+		t.Fatalf("check=4 kind=%s", kind)
+	}
+	kind, title = classifyStudy("результат исследования.pdf", "")
+	if kind != "study" || title != "Обследование" {
+		t.Fatalf("check=5 bare_result kind=%s", kind)
+	}
+	kind, title = classifyStudy("ЭКГ результат исследования.pdf", "")
+	if kind != "ecg" {
+		t.Fatalf("check=6 nonlab_result kind=%s", kind)
+	}
+	kind, title = classifyStudy("УЗИ результат исследования.pdf", "")
+	if kind != "uzi" {
+		t.Fatalf("check=7 nonlab_result kind=%s", kind)
 	}
 }
 

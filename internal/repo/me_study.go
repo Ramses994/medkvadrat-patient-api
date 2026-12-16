@@ -571,9 +571,9 @@ func collectDocumentStudyHits(name string) []studyClassHit {
 	if hasStudyToken(toks, "экг") || hasStudyToken(toks, "ecg") || strings.Contains(n, "электрокард") {
 		docs = append(docs, studyClassHit{"ecg", "ЭКГ"})
 	}
+	// Lab requires a specific EMR cue (КДЛ/ПЦР/лаб./лаборатор/анализ) — not a bare «результат исследования».
 	if hasStudyToken(toks, "кдл") || hasStudyToken(toks, "kdl") || hasStudyToken(toks, "пцр") ||
-		strings.Contains(n, "результат исследования") ||
-		strings.Contains(n, "лаборатор") || strings.Contains(n, "анализ") {
+		hasStudyToken(toks, "лаб") || strings.Contains(n, "лаборатор") || strings.Contains(n, "анализ") {
 		docs = append(docs, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if hasStudyToken(toks, "узи") {
