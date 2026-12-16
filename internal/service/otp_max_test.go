@@ -166,19 +166,54 @@ func TestOTP_Max_PatientIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, err := otp.DecodeAddresses(row)
-	if err != nil || len(groups) != 1 || len(groups[0].Candidates) != 2 {
-		t.Fatalf("candidates=%+v err=%v", groups, err)
+	if err != nil || len(groups) != 1 || len(groups[0].Candidates) != 1 || groups[0].Candidates[0].PatientID != 11 {
+		t.Fatalf("binding_candidates n=%d err_class=%t", len(groups), err != nil)
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, codes[0])
-	if err != nil || verified.Access != "" || verified.SelectToken == "" || len(verified.Candidates) != 2 {
-		t.Fatalf("verify must offer profile chooser: access=%v n=%d err=%v", verified.Access != "", len(verified.Candidates), err)
+	if err != nil || verified.Access == "" {
+		t.Fatalf("verify class=%s access_empty=%t", otpErrClass(err), verified.Access == "")
+	}
+	if tokenPatient(t, lite) != 11 {
+		t.Fatalf("opened patient=%d", tokenPatient(t, lite))
+	}
+	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); err == nil {
+		t.Fatal("unbound_sibling_selectable")
+	}
+}
+
+func TestOTP_Max_UnboundSiblingSelectForbidden(t *testing.T) {
+	// Two adults share the phone; only patient 11 has a confirmed MAX binding.
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}})
+	mock := &mockMaxOTP{result: maxbot.DeliverResult{PatientID: 11, UserID: 7}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatal("otp_request")
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 1 {
+		t.Fatalf("codes_n=%d", len(codes))
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil {
+		t.Fatal("otp_verify")
+	}
+	// Web always returns select_token even for a single binding.
+	if verified.SelectToken == "" || len(verified.Candidates) != 1 || verified.Candidates[0].PatientID != 11 {
+		t.Fatalf("web_binding check=1 n=%d", len(verified.Candidates))
 	}
 	if tokenCount(t, lite) != 0 {
-		t.Fatal("token before select")
+		t.Fatal("token_before_select")
 	}
-	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("select sibling card err=%v patient=%d", err, tokenPatient(t, lite))
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("unbound_select check=2 class=%s", otpErrClass(err))
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("bound_select check=3 class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
 	}
 }
 

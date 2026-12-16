@@ -207,19 +207,30 @@ func pickStudyDate(consult, created sql.NullTime) *time.Time {
 	if !src.Valid {
 		return nil
 	}
-	t := src.Time
-	y := t.Year()
+	return normalizeStudyDateTime(src.Time)
+}
+
+// normalizeStudyDateTime keeps a real MIS clock when present.
+// Exactly 00:00:00 is date-without-time; 00:01:00 and later keep HH:MM:SS.
+// Years outside 1800–2200 are rejected (nil).
+func normalizeStudyDateTime(t time.Time) *time.Time {
+	y, m, d := t.Date()
 	if y < 1800 || y > 2200 {
 		return nil
 	}
-	// Keep real clock from MIS. Midnight-only values are treated as date-without-time
-	// (no invented HH:MM).
-	if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
-		d := time.Date(y, t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
-		return &d
+	h, min, sec := t.Clock()
+	if h == 0 && min == 0 && sec == 0 && t.Nanosecond() == 0 {
+		out := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		return &out
 	}
-	d := time.Date(y, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
-	return &d
+	out := time.Date(y, m, d, h, min, sec, 0, time.UTC)
+	return &out
+}
+
+// StudyDateHasClock reports whether t carries a non-midnight wall clock.
+// Shared with the handler formatter so API and Web agree on midnight vs 00:01.
+func StudyDateHasClock(t time.Time) bool {
+	return !(t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0)
 }
 
 func studyDescription(kind string) string {

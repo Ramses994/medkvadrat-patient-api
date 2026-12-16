@@ -345,21 +345,18 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
-	if _, ok := byID[delivered.PatientID]; !ok {
+	p, ok := byID[delivered.PatientID]
+	if !ok {
 		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "reason", "patient_mismatch")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
 
-	// MAX proves the phone: offer every adult card on that phone (chooser when >1),
-	// not only the bot-linked patient_id that received the message.
-	cands := make([]otp.CandidatesItem, 0, len(pats))
-	for _, p := range pats {
-		cands = append(cands, otpCandidateFromPatient(p))
-	}
+	// Candidates are only the confirmed MAX binding(s) returned by deliver — never every
+	// adult card that merely shares the phone. Profile chooser appears only when >1 binding.
 	final := []otp.AddressGroup{{
 		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
-		Candidates: cands,
+		Candidates: []otp.CandidatesItem{otpCandidateFromPatient(p)},
 	}}
 	candJSON, merr := json.Marshal(final)
 	hashJSON, herr := json.Marshal(codeHashes(final))
@@ -885,7 +882,6 @@ type otpProfileGroup struct {
 func groupOTPProfiles(pats []repo.OTPPatient, whitelisted bool) []*otpProfileGroup {
 	var groups []*otpProfileGroup
 	byEmail := map[string]*otpProfileGroup{}
-	var orphans []otp.CandidatesItem
 	add := func(key, email string, item otp.CandidatesItem) {
 		g, ok := byEmail[key]
 		if !ok {
@@ -898,21 +894,19 @@ func groupOTPProfiles(pats []repo.OTPPatient, whitelisted bool) []*otpProfileGro
 	for _, p := range pats {
 		email := strings.TrimSpace(p.Email)
 		if email == "" {
-			// Email-less adult on the same phone: attach to mailbox groups below
-			// so verifying a mailbox does not drop sibling cards without ELEKTRONNAYA_POCHTA.
-			orphans = append(orphans, otpCandidateFromPatient(p))
+			// Missing/invalid chart email is not a confirmed mailbox membership.
+			// Pilot/whitelist may still gather such cards into an opaque code group.
+			if whitelisted {
+				add("", "", otpCandidateFromPatient(p))
+			}
 			continue
 		}
 		add(otpAddressKey(email), email, otpCandidateFromPatient(p))
 	}
-	for _, g := range groups {
-		g.candidates = append(g.candidates, orphans...)
-	}
-	// Pilot/whitelist with no deliverable mailbox: orphans alone (opaque pilot code).
-	if len(groups) == 0 && whitelisted && len(orphans) > 0 {
-		g := &otpProfileGroup{}
-		g.candidates = append(g.candidates, orphans...)
-		groups = append(groups, g)
+	if whitelisted && len(groups) == 0 {
+		for _, p := range pats {
+			add("", "", otpCandidateFromPatient(p))
+		}
 	}
 	return groups
 }

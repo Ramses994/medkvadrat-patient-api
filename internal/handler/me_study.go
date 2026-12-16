@@ -65,7 +65,9 @@ func formatStudyDate(t *time.Time) *string {
 		return nil
 	}
 	u := t.UTC()
-	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 {
+	// Same rule as Web publicStudyDateLabel / repo.studyDateHasClock:
+	// midnight → date only; first minute of day (00:01) and later → date+time.
+	if !repo.StudyDateHasClock(u) {
 		s := u.Format("2006-01-02")
 		return &s
 	}
