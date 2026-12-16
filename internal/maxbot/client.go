@@ -47,6 +47,11 @@ type deliverBody struct {
 	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
 }
 
+type bindingsBody struct {
+	Phone             string  `json:"phone"`
+	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
+}
+
 type errorEnvelope struct {
 	Error        string `json:"error"`
 	ErrorDetails *struct {
@@ -65,16 +70,89 @@ type okEnvelope struct {
 	} `json:"data"`
 }
 
-// DeliverResult is who received the OTP in MAX.
-// PatientIDs lists every confirmed binding in the allowlist (chooser when len>1).
-// PatientID remains the primary (newest) binding for backward compatibility.
+// DeliverResult is who received the OTP in MAX for one recipient.
+// PatientIDs lists that recipient's confirmed bindings only (chooser when len>1).
+// PatientID remains the primary binding for backward compatibility.
 type DeliverResult struct {
 	PatientID  int64
 	PatientIDs []int64
 	UserID     int64
 }
 
-// Deliver sends the OTP to a confirmed MAX binding for phone among allowed patients.
+// OTPBinding is one MAX user and the allowlisted cards confirmed for that user.
+type OTPBinding struct {
+	UserID     int64
+	PatientIDs []int64
+}
+
+// ListBindings returns verified MAX recipients for phone ∩ allowed, grouped by user_id.
+func (c *Client) ListBindings(ctx context.Context, phone string, allowedPatientIDs []int64) ([]OTPBinding, error) {
+	if c == nil || strings.TrimSpace(c.BaseURL) == "" || strings.TrimSpace(c.Token) == "" {
+		return nil, ErrUnavailable
+	}
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = maxHTTP
+	}
+	body, err := json.Marshal(bindingsBody{Phone: phone, AllowedPatientIDs: allowedPatientIDs})
+	if err != nil {
+		return nil, fmt.Errorf("marshal: %w", err)
+	}
+	url := strings.TrimRight(c.BaseURL, "/") + "/internal/otp/bindings"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var env struct {
+			Success bool `json:"success"`
+			Data    *struct {
+				Bindings []struct {
+					UserID     int64   `json:"user_id"`
+					PatientIDs []int64 `json:"patient_ids"`
+				} `json:"bindings"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil || !env.Success || env.Data == nil || len(env.Data.Bindings) == 0 {
+			return nil, ErrUnavailable
+		}
+		out := make([]OTPBinding, 0, len(env.Data.Bindings))
+		for _, b := range env.Data.Bindings {
+			ids := normalizeDeliverPatientIDs(0, b.PatientIDs)
+			if b.UserID <= 0 || len(ids) == 0 {
+				continue
+			}
+			out = append(out, OTPBinding{UserID: b.UserID, PatientIDs: ids})
+		}
+		if len(out) == 0 {
+			return nil, ErrNotLinked
+		}
+		return out, nil
+	case http.StatusNotFound:
+		if isMaxNotLinkedBody(raw) {
+			return nil, ErrNotLinked
+		}
+		return nil, fmt.Errorf("%w: status=404", ErrUnavailable)
+	default:
+		return nil, fmt.Errorf("%w: status=%d", ErrUnavailable, resp.StatusCode)
+	}
+}
+
+// Deliver sends the OTP to confirmed MAX binding(s) for phone among allowed patients.
+// Callers that need independent confirmations per user_id must pass one recipient's
+// patient IDs and a unique code (see ListBindings).
 func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int, allowedPatientIDs []int64) (DeliverResult, error) {
 	if c == nil || strings.TrimSpace(c.BaseURL) == "" || strings.TrimSpace(c.Token) == "" {
 		return DeliverResult{}, ErrUnavailable

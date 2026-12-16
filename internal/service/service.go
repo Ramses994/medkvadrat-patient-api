@@ -21,6 +21,7 @@ import (
 
 // MaxOTPDeliverer sends an OTP through the max-bot internal API.
 type MaxOTPDeliverer interface {
+	ListBindings(ctx context.Context, phone string, allowedPatientIDs []int64) ([]maxbot.OTPBinding, error)
 	Deliver(ctx context.Context, phone, code string, ttlSeconds int, allowedPatientIDs []int64) (maxbot.DeliverResult, error)
 }
 
