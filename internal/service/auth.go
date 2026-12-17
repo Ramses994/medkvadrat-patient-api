@@ -368,10 +368,37 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 			deliverFailures++
 			continue
 		}
-		// Candidates stay binding-scoped (confirmed PatientIDs ∩ adult phone cards). Never expand to
-		// other adults that merely share the phone without a confirmed right for this recipient.
+		// Candidates = binding ∩ delivery ∩ adult phone cards. Unexpected delivery expansion rejects the group.
+		bindingSet := make(map[int64]struct{}, len(b.PatientIDs))
+		for _, id := range b.PatientIDs {
+			bindingSet[id] = struct{}{}
+		}
+		deliveredIDs := delivered.PatientIDs
+		if len(deliveredIDs) == 0 && delivered.PatientID > 0 {
+			deliveredIDs = []int64{delivered.PatientID}
+		}
+		if len(deliveredIDs) == 0 {
+			deliverFailures++
+			continue
+		}
+		expanded := false
+		deliveredSet := make(map[int64]struct{}, len(deliveredIDs))
+		for _, id := range deliveredIDs {
+			if _, ok := bindingSet[id]; !ok {
+				expanded = true
+				break
+			}
+			deliveredSet[id] = struct{}{}
+		}
+		if expanded {
+			deliverFailures++
+			continue
+		}
 		cands := make([]otp.CandidatesItem, 0, len(b.PatientIDs))
 		for _, id := range b.PatientIDs {
+			if _, ok := deliveredSet[id]; !ok {
+				continue
+			}
 			p, ok := byID[id]
 			if !ok {
 				continue

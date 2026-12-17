@@ -24,7 +24,7 @@ func TestOTP_PatientQueryLogHasNoRaw(t *testing.T) {
 			mock.ExpectQuery("PATIENTS").WillReturnError(errors.New("mssql: " + otpStoreMarker + " phone 79991112233 hidden@example.test"))
 			_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", channel)
 			if !isCode(err, http.StatusBadGateway, "INTERNAL") {
-				t.Fatalf("err=%v", err)
+				t.Fatalf("class=%s", otpErrClass(err))
 			}
 			logText := buf.String()
 			for _, leak := range []string{otpStoreMarker, "79991112233", "79990000000", "hidden@example.test", "mssql"} {
@@ -36,7 +36,7 @@ func TestOTP_PatientQueryLogHasNoRaw(t *testing.T) {
 				t.Fatalf("log %s", logText)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
+				t.Fatalf("class=%s", otpErrClass(err))
 			}
 		})
 	}
@@ -47,7 +47,7 @@ func TestOTP_StoreFailureLogHasNoRaw(t *testing.T) {
 	var buf bytes.Buffer
 	s.Logger = slog.New(slog.NewTextHandler(&buf, nil))
 	if err := lite.Close(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	_, err := s.createOTPRequest(context.Background(), "79990000000", nil, time.Now().Add(time.Minute), false, "email")
 	if err == nil {
@@ -71,7 +71,7 @@ func TestOTP_AttemptFailureLogHasNoRaw(t *testing.T) {
 	s.Logger = slog.New(slog.NewTextHandler(&buf, nil))
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	code := sent["card@example.test"]
 	if code == "" {

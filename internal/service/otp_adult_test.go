@@ -17,14 +17,14 @@ func TestOTP_AdultFilter_AdultAndChild(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if verified.Access == "" || len(verified.Candidates) != 0 || tokenPatient(t, lite) != 11 {
-		t.Fatalf("want single adult login, got %+v patient=%d", verified, tokenPatient(t, lite))
+		t.Fatalf("adult_login access_empty=%t select_empty=%t patient=%d", verified.Access == "", verified.SelectToken == "", tokenPatient(t, lite))
 	}
 }
 
@@ -39,18 +39,18 @@ func TestOTP_AdultFilter_TwoAdultsAndChildSelect(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
 	if verified.Access != "" || len(ids) != 2 || !ids[11] || !ids[12] || ids[13] {
-		t.Fatalf("want two adult candidates, got access=%q ids=%v", verified.Access, ids)
+		t.Fatalf("two_adults access_empty=%t ids_n=%d has11=%t has12=%t has13=%t", verified.Access == "", len(ids), ids[11], ids[12], ids[13])
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("token before select")
@@ -59,14 +59,14 @@ func TestOTP_AdultFilter_TwoAdultsAndChildSelect(t *testing.T) {
 		t.Fatal("missing select_token")
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 13); !isCode(err, 403, "FORBIDDEN") {
-		t.Fatalf("child select err=%v", err)
+		t.Fatalf("child_select class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("child select issued a token")
 	}
 	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("adult select err=%v patient=%d", err, tokenPatient(t, lite))
+		t.Fatalf("adult_select class=%s", otpErrClass(err))
 	}
 }
 
@@ -91,10 +91,10 @@ func TestOTP_AdultFilter_Exactly18Today(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{{id: 11, email: "a@example.com", birth: born}})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"]); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if tokenPatient(t, lite) != 11 {
 		t.Fatalf("patient=%d", tokenPatient(t, lite))
@@ -145,6 +145,6 @@ func TestOTP_Delivery_ProdIsEmail(t *testing.T) {
 	s, _, _ := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	res, err := requestOTP(s)
 	if err != nil || res.Delivery != "email" {
-		t.Fatalf("delivery=%q err=%v", res.Delivery, err)
+		t.Fatalf("delivery_ok=%t class=%s", res.Delivery != "", otpErrClass(err))
 	}
 }

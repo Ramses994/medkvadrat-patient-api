@@ -20,11 +20,11 @@ func TestOTP_SelectCandidatesUseSafeLabels(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if len(verified.Candidates) != 2 {
 		t.Fatalf("candidates=%d", len(verified.Candidates))
@@ -56,19 +56,19 @@ func TestOTP_SelectProofOneTimeAndAbsentFromAudit(t *testing.T) {
 
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v token_empty=%v", err, verified.SelectToken == "")
+		t.Fatalf("verify class=%s token_empty=%t", otpErrClass(err), verified.SelectToken == "")
 	}
 	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
 	if err != nil || tok.Access == "" {
-		t.Fatalf("select err=%v", err)
+		t.Fatalf("select class=%s", otpErrClass(err))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("reuse err=%v", err)
+		t.Fatalf("reuse class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 1 {
 		t.Fatalf("tokens=%d", tokenCount(t, lite))
@@ -87,21 +87,21 @@ func TestOTP_SelectProofExpires(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	hash := otp.HashSelectProof(verified.SelectToken)
 	if _, err := lite.Exec(
 		`UPDATE otp_requests SET select_proof_expires_at=? WHERE select_proof_hash=?`,
 		time.Now().Add(-time.Second), hash,
 	); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("expired select err=%v", err)
+		t.Fatalf("expired_select class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatalf("tokens=%d", tokenCount(t, lite))
@@ -114,7 +114,7 @@ func TestOTP_PilotRequestsStaleAfterSMTPEnabled(t *testing.T) {
 	s.Config.SMTP.Host = ""
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if res.Delivery != "pilot" {
 		t.Fatalf("delivery=%q", res.Delivery)
@@ -123,7 +123,7 @@ func TestOTP_PilotRequestsStaleAfterSMTPEnabled(t *testing.T) {
 	s.Config.SMTP.Host = "smtp.example.test"
 	s.Config.SMTP.TLSMode = "none"
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("verify after SMTP on err=%v", err)
+		t.Fatalf("verify_after_smtp class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatalf("tokens=%d", tokenCount(t, lite))
@@ -140,7 +140,7 @@ func TestOTP_EmptyIssuedDeliveryStaleWhenSMTPEnabled(t *testing.T) {
 	}}
 	payload, err := jsonMarshalAddresses(groups)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if err := otp.NewRepo(lite).Create(context.Background(), otp.RequestRow{
 		RequestID:      "legacy-empty-delivery",
@@ -152,12 +152,12 @@ func TestOTP_EmptyIssuedDeliveryStaleWhenSMTPEnabled(t *testing.T) {
 		IssuedMode:     "prod",
 		IssuedDelivery: "",
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	s.Config.SMTP.Host = "smtp.example.test"
 	s.Config.SMTP.TLSMode = "none"
 	if _, err := s.OTPVerify(context.Background(), "legacy-empty-delivery", "246813"); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("legacy empty delivery err=%v", err)
+		t.Fatalf("legacy_delivery class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatalf("tokens=%d", tokenCount(t, lite))
@@ -176,16 +176,16 @@ func TestOTP_AllowCheckUsesOpenTX_NoHang(t *testing.T) {
 	s.Config.Auth.PilotWhitelist = nil
 	if _, err := lite.Exec(`INSERT INTO pilot_lk_phones(phone, patient_id, comment, added_by, updated_by, created_at, updated_at)
 VALUES('79990000000', 11, '', '1', '1', datetime('now'), datetime('now'))`); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 
 	done := make(chan error, 1)
@@ -196,7 +196,7 @@ VALUES('79990000000', 11, '', '1', '1', datetime('now'), datetime('now'))`); err
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("select err=%v", err)
+			t.Fatalf("select class=%s", otpErrClass(err))
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("select hung — allow check must use open TX")
@@ -216,16 +216,16 @@ func TestOTP_SelectConcurrentDashboardRevoke(t *testing.T) {
 	s.Config.Auth.PilotWhitelist = nil
 	if _, err := lite.Exec(`INSERT INTO pilot_lk_phones(phone, patient_id, comment, added_by, updated_by, created_at, updated_at)
 VALUES('79990000000', 11, '', '1', '1', datetime('now'), datetime('now'))`); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 
 	var wg sync.WaitGroup
@@ -274,11 +274,11 @@ VALUES('79990000000', 11, '', '1', '1', datetime('now'), datetime('now'))`); err
 		case "deleted":
 			delN++
 		default:
-			t.Fatalf("outcomes=%v", outcomes)
+			t.Fatalf("outcomes_n=%d unexpected=%t", len(outcomes), true)
 		}
 	}
 	if delN != 1 || okN+pilotN != 1 || tokenCount(t, lite) > 1 {
-		t.Fatalf("outcomes=%v tokens=%d", outcomes, tokenCount(t, lite))
+		t.Fatalf("del=%d ok=%d pilot=%d tokens=%d", delN, okN, pilotN, tokenCount(t, lite))
 	}
 }
 
@@ -297,11 +297,11 @@ func TestOTP_SelectProofExactExpiry(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	hash := otp.HashSelectProof(verified.SelectToken)
 	exp := time.Now().UTC().Add(-time.Second)
@@ -309,10 +309,10 @@ func TestOTP_SelectProofExactExpiry(t *testing.T) {
 		`UPDATE otp_requests SET select_proof_expires_at=? WHERE select_proof_hash=?`,
 		exp, hash,
 	); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("exact/past expiry err=%v", err)
+		t.Fatalf("expiry class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatalf("tokens=%d", tokenCount(t, lite))
@@ -326,15 +326,15 @@ func TestOTP_ConsumeTTLSampledAfterWriteLock(t *testing.T) {
 	})
 	lite.SetMaxOpenConns(2)
 	if _, err := lite.Exec(`PRAGMA busy_timeout=5000`); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	exp := time.Now().UTC().Add(250 * time.Millisecond)
 	hash := otp.HashSelectProof(verified.SelectToken)
@@ -342,17 +342,17 @@ func TestOTP_ConsumeTTLSampledAfterWriteLock(t *testing.T) {
 		`UPDATE otp_requests SET expires_at=?, select_proof_expires_at=? WHERE select_proof_hash=?`,
 		exp, exp, hash,
 	); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 
 	ctx := context.Background()
 	hold, err := lite.Conn(ctx)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	t.Cleanup(func() { _ = hold.Close() })
 	if _, err := hold.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	t.Cleanup(func() { _, _ = hold.ExecContext(context.Background(), "ROLLBACK") })
 
@@ -363,12 +363,12 @@ func TestOTP_ConsumeTTLSampledAfterWriteLock(t *testing.T) {
 	}()
 	time.Sleep(400 * time.Millisecond)
 	if _, err := hold.ExecContext(context.Background(), "ROLLBACK"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	select {
 	case err := <-done:
 		if !isCode(err, 401, "OTP_INVALID") && !isCode(err, 401, "OTP_EXPIRED") {
-			t.Fatalf("select after lock-wait expiry err=%v", err)
+			t.Fatalf("select_lock_wait class=%s", otpErrClass(err))
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("select hung")
@@ -385,22 +385,22 @@ func TestOTP_SelectProofReplacedOnReverify(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	first, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || first.SelectToken == "" {
-		t.Fatalf("first verify err=%v", err)
+		t.Fatalf("first_verify class=%s", otpErrClass(err))
 	}
 	second, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || second.SelectToken == "" || second.SelectToken == first.SelectToken {
-		t.Fatalf("second verify err=%v same=%v", err, second.SelectToken == first.SelectToken)
+		t.Fatalf("second_verify class=%s same_token=%t", otpErrClass(err), second.SelectToken == first.SelectToken)
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), first.SelectToken, 11); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("old proof err=%v", err)
+		t.Fatalf("old_proof class=%s", otpErrClass(err))
 	}
 	tok, err := s.OTPSelectPatient(context.Background(), second.SelectToken, 11)
 	if err != nil || tok.Access == "" || tokenCount(t, lite) != 1 {
-		t.Fatalf("new proof err=%v tokens=%d", err, tokenCount(t, lite))
+		t.Fatalf("new_proof class=%s tokens=%d", otpErrClass(err), tokenCount(t, lite))
 	}
 }
 
@@ -415,17 +415,17 @@ func TestOTP_SelectRechecksPilotAllow(t *testing.T) {
 
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil || verified.SelectToken == "" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	// Revoke pilot allow after verify — select must re-check and refuse.
 	s.Config.Auth.PilotWhitelist = []string{"79991111111"}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 403, "PILOT_ONLY") {
-		t.Fatalf("select after revoke err=%v", err)
+		t.Fatalf("select_after_revoke class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatalf("tokens=%d", tokenCount(t, lite))

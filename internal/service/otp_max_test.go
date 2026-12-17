@@ -27,11 +27,13 @@ type mockMaxOTP struct {
 	codes       []string
 	result      maxbot.DeliverResult
 	bindings    []maxbot.OTPBinding
-	failUsers   map[int64]error
-	err         error
-	listErr     error
-	blockStart  chan struct{}
-	blockUntil  <-chan struct{}
+	// deliverIDs, when set for a user, overrides PatientIDs returned by Deliver (shrink/expand cases).
+	deliverIDs map[int64][]int64
+	failUsers  map[int64]error
+	err        error
+	listErr    error
+	blockStart chan struct{}
+	blockUntil <-chan struct{}
 }
 
 func (m *mockMaxOTP) ListBindings(_ context.Context, _ string, allowed []int64) ([]maxbot.OTPBinding, error) {
@@ -79,6 +81,13 @@ func (m *mockMaxOTP) Deliver(ctx context.Context, phone, code string, ttl int, u
 	err := m.err
 	bindings := append([]maxbot.OTPBinding(nil), m.bindings...)
 	failUsers := m.failUsers
+	var overrideIDs map[int64][]int64
+	if m.deliverIDs != nil {
+		overrideIDs = make(map[int64][]int64, len(m.deliverIDs))
+		for uid, ids := range m.deliverIDs {
+			overrideIDs[uid] = append([]int64(nil), ids...)
+		}
+	}
 	m.mu.Unlock()
 
 	if start != nil {
@@ -111,6 +120,14 @@ func (m *mockMaxOTP) Deliver(ctx context.Context, phone, code string, ttl int, u
 			continue
 		}
 		ids := otpIntersectIDs(b.PatientIDs, allowed)
+		if len(ids) == 0 {
+			continue
+		}
+		if overrideIDs != nil {
+			if over, ok := overrideIDs[userID]; ok {
+				ids = append([]int64(nil), over...)
+			}
+		}
 		if len(ids) == 0 {
 			continue
 		}
@@ -188,21 +205,21 @@ func TestOTP_Max_DevDeliversCodeThroughChannelOnly(t *testing.T) {
 
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
 	codes := mock.snapshotCodes()
 	if len(codes) != 1 || codes[0] == "" || res.RequestID == "" {
-		t.Fatalf("dev MAX must deliver through the channel: codes=%v", codes)
+		t.Fatalf("check=2 codes_n=%d req_empty=%t", len(codes), res.RequestID == "")
 	}
 	body, err := json.Marshal(res)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("marshal_response")
 	}
 	if strings.Contains(string(body), "dev_code") || strings.Contains(string(body), codes[0]) {
-		t.Fatalf("HTTP OTP response must not carry the code: %s", body)
+		t.Fatal("http_body_leaks_code")
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, codes[0]); err != nil {
-		t.Fatalf("verify with channel code: %v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 }
 
@@ -220,15 +237,15 @@ func TestOTP_Max_PilotRandomCodesIndependent(t *testing.T) {
 
 	res1, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
 	res2, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=2 class=%s", otpErrClass(err))
 	}
 	codes := mock.snapshotCodes()
 	if len(codes) != 2 {
-		t.Fatalf("codes=%v", codes)
+		t.Fatalf("check=3 codes_n=%d", len(codes))
 	}
 	if codes[0] == "PilotCode12ab" || codes[1] == "PilotCode12ab" {
 		t.Fatal("MAX must not use AUTH_PILOT_CODE")
@@ -237,10 +254,10 @@ func TestOTP_Max_PilotRandomCodesIndependent(t *testing.T) {
 		t.Fatal("MAX codes must be independent random values")
 	}
 	if _, err := s.OTPVerify(context.Background(), res1.RequestID, codes[0]); err != nil {
-		t.Fatalf("verify with random code: %v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	if _, err := s.OTPVerify(context.Background(), res2.RequestID, "PilotCode12ab"); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
-		t.Fatalf("pilot secret must not verify MAX session: %v", err)
+		t.Fatalf("pilot_secret_forbid class=%s", otpErrClass(err))
 	}
 }
 
@@ -253,29 +270,93 @@ func TestOTP_Max_PatientIsolation(t *testing.T) {
 
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
 	codes := mock.snapshotCodes()
 	if len(codes) != 1 {
-		t.Fatal(codes)
+		t.Fatalf("check=2 codes_n=%d", len(codes))
 	}
 	row, err := otp.NewRepo(lite).Get(context.Background(), res.RequestID)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=3 class=%s", otpErrClass(err))
 	}
 	groups, err := otp.DecodeAddresses(row)
-	if err != nil || len(groups) != 1 || len(groups[0].Candidates) != 1 || groups[0].Candidates[0].PatientID != 11 {
-		t.Fatalf("binding_candidates n=%d err_class=%t", len(groups), err != nil)
+	candN := 0
+	if len(groups) == 1 {
+		candN = len(groups[0].Candidates)
+	}
+	pidOK := len(groups) == 1 && candN == 1 && groups[0].Candidates[0].PatientID == 11
+	if err != nil || !pidOK {
+		t.Fatalf("check=4 groups_n=%d cand_n=%d decode_err=%t pid_ok=%t", len(groups), candN, err != nil, pidOK)
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, codes[0])
 	if err != nil || verified.Access == "" {
-		t.Fatalf("verify class=%s access_empty=%t", otpErrClass(err), verified.Access == "")
+		t.Fatalf("check=5 class=%s access_empty=%t", otpErrClass(err), verified.Access == "")
 	}
 	if tokenPatient(t, lite) != 11 {
-		t.Fatalf("opened patient=%d", tokenPatient(t, lite))
+		t.Fatalf("check=6 opened_patient=%d", tokenPatient(t, lite))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), res.RequestID, 22); err == nil {
-		t.Fatal("unbound_sibling_selectable")
+		t.Fatal("check=7 unbound_sibling_selectable")
+	}
+}
+
+func TestOTP_Max_DeliverShrinksBindingCandidates(t *testing.T) {
+	// ListBindings reports [11,22]; delivery confirms only 11 → chooser must shrink, not keep 22.
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 2)
+	mock := &mockMaxOTP{
+		bindings: []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11, 22}}},
+		deliverIDs: map[int64][]int64{7: {11}},
+	}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 1 {
+		t.Fatalf("check=2 codes_n=%d", len(codes))
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil {
+		t.Fatalf("check=3 class=%s", otpErrClass(err))
+	}
+	if verified.SelectToken == "" || len(verified.Candidates) != 1 || verified.Candidates[0].PatientID != 11 {
+		t.Fatalf("check=4 chooser_n=%d", len(verified.Candidates))
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("check=5 shrunk_forbid class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=6 no_session_forbidden")
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("check=7 delivered_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Max_DeliverExpandRejected(t *testing.T) {
+	// Delivery returning an id outside the binding must reject the group (no session path).
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}})
+	mock := &mockMaxOTP{
+		bindings:   []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11}}},
+		deliverIDs: map[int64][]int64{7: {11, 22}},
+	}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if !isCode(err, http.StatusServiceUnavailable, "MAX_UNAVAILABLE") {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	var n int
+	if err := lite.QueryRow(`SELECT COUNT(*) FROM otp_requests`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("check=2 otp_rows=%d err_class=%t", n, err != nil)
 	}
 }
 
@@ -325,11 +406,11 @@ func TestOTP_Max_NotLinked(t *testing.T) {
 
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if !isCode(err, http.StatusNotFound, "MAX_NOT_LINKED") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	var n int
 	if err := lite.QueryRow(`SELECT COUNT(*) FROM otp_requests`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("otp rows=%d err=%v", n, err)
+		t.Fatalf("otp_rows=%d scan_err=%t", n, err != nil)
 	}
 }
 
@@ -344,7 +425,7 @@ func TestOTP_Max_OutsideWhitelist(t *testing.T) {
 	}
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if !isCode(err, http.StatusForbidden, "PILOT_ONLY") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if mock.callCount() != 0 {
 		t.Fatal("must not call max for non-whitelist")
@@ -363,7 +444,7 @@ func TestOTP_Max_WhitelistInProd(t *testing.T) {
 	}
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if !isCode(err, http.StatusForbidden, "PILOT_ONLY") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if mock.callCount() != 0 {
 		t.Fatal("whitelist must run before max-bot; MAX_NOT_LINKED must not leak")
@@ -379,15 +460,15 @@ func TestOTP_Max_UnavailableThenEmailWorks(t *testing.T) {
 
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if !isCode(err, http.StatusServiceUnavailable, "MAX_UNAVAILABLE") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("email_fallback class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if sent["a@example.com"] == "" || res.Delivery != "email" {
-		t.Fatalf("email path broken delivery=%q sent=%v", res.Delivery, sent)
+		t.Fatalf("email_fallback delivery_ok=%t mail_ok=%t", res.Delivery == "email", sent["a@example.com"] != "")
 	}
 }
 
@@ -407,22 +488,22 @@ func TestOTP_Max_ErrorsDoNotBurnIssuedQuota(t *testing.T) {
 	s.MaxOTP = &mockMaxOTP{err: maxbot.ErrNotLinked}
 	for i := 0; i < 3; i++ {
 		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.1", "max"); !isCode(err, http.StatusNotFound, "MAX_NOT_LINKED") {
-			t.Fatalf("not linked #%d: %v", i, err)
+			t.Fatalf("not_linked #%d class=%s", i, otpErrClass(err))
 		}
 	}
 	s.MaxOTP = &mockMaxOTP{err: maxbot.ErrUnavailable}
 	for i := 0; i < 3; i++ {
 		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.1", "max"); !isCode(err, http.StatusServiceUnavailable, "MAX_UNAVAILABLE") {
-			t.Fatalf("unavailable #%d: %v", i, err)
+			t.Fatalf("unavailable #%d class=%s", i, otpErrClass(err))
 		}
 	}
 	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.1", "email")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("email_after_max class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if res.Delivery != "email" || sent["a@example.com"] == "" {
-		t.Fatalf("email after MAX errors blocked: %+v sent=%v", res, sent)
+		t.Fatalf("email_after_max delivery_ok=%t mail_ok=%t", res.Delivery == "email", sent["a@example.com"] != "")
 	}
 }
 
@@ -431,7 +512,7 @@ func TestOTP_Max_MissingChannelIsEmail(t *testing.T) {
 	s.Config.Auth.Mode = "prod"
 	res, err := requestOTP(s)
 	if err != nil || res.Delivery != "email" || sent["a@example.com"] == "" {
-		t.Fatalf("res=%+v sent=%v err=%v", res, sent, err)
+		t.Fatalf("default_email delivery_ok=%t mail_ok=%t class=%s", res.Delivery == "email", sent["a@example.com"] != "", otpErrClass(err))
 	}
 }
 
@@ -451,18 +532,18 @@ func TestOTP_Max_SharedRateLimitFive(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.1", "email"); err != nil {
-			t.Fatalf("email #%d: %v", i, err)
+			t.Fatalf("email #%d class=%s", i, otpErrClass(err))
 		}
 		waitOTPMail(s)
 	}
 	for i := 0; i < 2; i++ {
 		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.1", "max"); err != nil {
-			t.Fatalf("max #%d: %v", i, err)
+			t.Fatalf("max #%d class=%s", i, otpErrClass(err))
 		}
 	}
 	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.1", "email")
 	if !isCode(err, http.StatusTooManyRequests, "RATE_LIMITED") {
-		t.Fatalf("want rate limit on 6th issued code, got %v", err)
+		t.Fatalf("rate_limit_6th class=%s", otpErrClass(err))
 	}
 }
 
@@ -499,7 +580,7 @@ func TestOTP_Max_CancelCleansOTP(t *testing.T) {
 	for {
 		var n int
 		if err := lite.QueryRow(`SELECT COUNT(*) FROM otp_requests`).Scan(&n); err != nil {
-			t.Fatal(err)
+			t.Fatal("otp_row_scan")
 		}
 		if n == 0 {
 			return
@@ -715,7 +796,7 @@ func TestOTP_Max_InvalidChannel(t *testing.T) {
 	s, _, _ := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "sms")
 	if !isCode(err, http.StatusBadRequest, "VALIDATION") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 }
 
@@ -727,6 +808,6 @@ func TestOTP_Max_HTTPHandlerChannel(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/otp/request", strings.NewReader(`{"phone":"79990000000","channel":"max"}`))
 	handler.AuthHandler{Svc: s, Logger: s.Logger}.OTPRequest(w, req)
 	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "MAX_NOT_LINKED") {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("status=%d linked_code=%t", w.Code, strings.Contains(w.Body.String(), "MAX_NOT_LINKED"))
 	}
 }

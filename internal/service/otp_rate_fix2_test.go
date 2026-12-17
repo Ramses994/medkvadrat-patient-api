@@ -55,16 +55,16 @@ func TestOTP_Max_IPBudgetDoesNotBlockEmail(t *testing.T) {
 	s.MaxOTP = &mockMaxOTP{err: maxbot.ErrNotLinked}
 	for i := 0; i < 10; i++ {
 		if _, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.2", "max"); !isCode(err, http.StatusNotFound, "MAX_NOT_LINKED") {
-			t.Fatalf("max #%d: %v", i, err)
+			t.Fatalf("max #%d class=%s", i, otpErrClass(err))
 		}
 	}
 	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.2", "email")
 	if err != nil {
-		t.Fatalf("email after 10 MAX failures: %v", err)
+		t.Fatalf("email_after_max class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if res.Delivery != "email" || sent["a@example.com"] == "" {
-		t.Fatalf("res=%+v sent=%v", res, sent)
+		t.Fatalf("delivery_ok=%t sent_n=%d", res.Delivery != "", len(sent))
 	}
 }
 
@@ -109,7 +109,7 @@ func TestOTP_Max_ParallelReserveRace(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < 4; i++ {
 		if _, ok, err := rl.Reserve(context.Background(), "otp_phone", "79990000000", 15*time.Minute, 5, now); err != nil || !ok {
-			t.Fatalf("seed #%d ok=%v err=%v", i, ok, err)
+			t.Fatalf("seed #%d ok=%t class=%s", i, ok, otpErrClass(err))
 		}
 	}
 	for i := 0; i < 4; i++ {
@@ -191,7 +191,7 @@ func TestOTP_Max_ParallelReserveRace(t *testing.T) {
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("unexpected err: %v", err)
+		t.Fatalf("unexpected class=%s", otpErrClass(err))
 	}
 	if okN.Load() != 1 || limitedN.Load() != 1 || mock.callCount() != 1 {
 		t.Fatalf("ok=%d limited=%d calls=%d", okN.Load(), limitedN.Load(), mock.callCount())
@@ -219,19 +219,19 @@ func TestOTP_Max_ReleaseOnDeliveryFailureFreesSlot(t *testing.T) {
 
 	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.4", "max")
 	if !isCode(err, http.StatusServiceUnavailable, "MAX_UNAVAILABLE") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	var n int
 	if err := lite.QueryRow(`SELECT COUNT(*) FROM otp_requests`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("otp rows=%d err=%v", n, err)
+		t.Fatalf("otp_rows=%d scan_err=%t", n, err != nil)
 	}
 	res, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.4", "email")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if res.Delivery != "email" || sent["a@example.com"] == "" {
-		t.Fatalf("5th slot not freed: %+v sent=%v", res, sent)
+		t.Fatalf("5th_slot delivery=%s sent_n=%d", res.Delivery, len(sent))
 	}
 }
 
@@ -244,20 +244,20 @@ func TestOTP_RateStoreFailClosed(t *testing.T) {
 
 	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.5", "max")
 	if !isCode(err, http.StatusInternalServerError, "INTERNAL") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if s.MaxOTP.(*mockMaxOTP).callCount() != 0 {
 		t.Fatal("must not call max-bot when reserve fails")
 	}
 	var n int
 	if err := lite.QueryRow(`SELECT COUNT(*) FROM otp_requests`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("otp rows=%d err=%v", n, err)
+		t.Fatalf("otp_rows=%d scan_err=%t", n, err != nil)
 	}
 
 	s.RateGate = &failReserveGate{inner: ratelimit.NewStore(lite), failAllow: true}
 	_, err = s.OTPRequest(context.Background(), "79990000000", "10.0.0.6", "email")
 	if !isCode(err, http.StatusInternalServerError, "INTERNAL") {
-		t.Fatalf("email allow fail: %v", err)
+		t.Fatalf("email_allow class=%s", otpErrClass(err))
 	}
 }
 
@@ -272,10 +272,10 @@ func TestOTP_RateStoreErrorHidesSecrets(t *testing.T) {
 
 	_, err := s.OTPRequest(context.Background(), "79990000000", "10.0.0.7", "email")
 	if !isCode(err, http.StatusInternalServerError, "INTERNAL") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if strings.Contains(err.Error(), "secret.test") || strings.Contains(err.Error(), "654321") {
-		t.Fatalf("response repeats the store error: %v", err)
+		t.Fatalf("store_err_repeat class=%s", otpErrClass(err))
 	}
 	log := out.String()
 	if strings.Contains(log, "secret.test") || strings.Contains(log, "654321") || !strings.Contains(log, "class=rate_store") {

@@ -14,6 +14,20 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func studyErrKind(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	switch {
+	case errors.Is(err, ErrStudyNotFound):
+		return "not_found"
+	case errors.Is(err, ErrStudyUnavailable):
+		return "unavailable"
+	default:
+		return "other"
+	}
+}
+
 func init() {
 	loadStudySQL = func(context.Context, *sql.DB) (studySQL, error) {
 		return defaultStudySQLFile(), nil
@@ -26,7 +40,7 @@ func TestBuildStudySQL_FileNameSchema(t *testing.T) {
 		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
 	if !ok || plan.mode != studyModeFile {
-		t.Fatalf("file schema plan=%+v ok=%v", plan, ok)
+		t.Fatalf("file_schema plan_ok=%t mode_ok=%t", ok, ok && plan.mode == studyModeFile)
 	}
 	if !strings.Contains(plan.list, "FileName") || !strings.Contains(plan.list, "VIRTUAL_DISKS_ID") {
 		t.Fatal("list must use FileName and VIRTUAL_DISKS_ID")
@@ -54,7 +68,7 @@ func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
 		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
 	if !ok || plan.mode != studyModeFile {
-		t.Fatalf("file+folder schema plan=%+v ok=%v", plan, ok)
+		t.Fatalf("file_folder_schema plan_ok=%t mode_ok=%t", ok, ok && plan.mode == studyModeFile)
 	}
 	if !strings.Contains(plan.meta, "FOLDER") || !strings.Contains(plan.meta, "FileName") {
 		t.Fatal("meta must concatenate FOLDER and FileName for on-disk relative paths")
@@ -110,7 +124,7 @@ func TestBuildStudySQL_MissingExternalFileKeepsPublished(t *testing.T) {
 func TestDiscoverStudySQL_CatalogErrorIsUnavailable(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)sys\.columns`).WillReturnError(errors.New("catalog down"))
@@ -122,7 +136,7 @@ func TestDiscoverStudySQL_CatalogErrorIsUnavailable(t *testing.T) {
 		t.Fatal("an unverified catalog must not query publication columns")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_expectations")
 	}
 }
 
@@ -135,7 +149,7 @@ func TestBuildStudySQL_RejectsUnknownTable(t *testing.T) {
 func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	root := t.TempDir()
@@ -146,7 +160,7 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: root}}
 	got, err := r.StudiesByPatient(context.Background(), 7)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("study_read")
 	}
 	if len(got) != 2 {
 		t.Fatalf("n=%d", len(got))
@@ -165,7 +179,7 @@ func TestStudiesByPatient_ClassifiesWithoutFilename(t *testing.T) {
 func TestStudyPDF_FileModeUnavailableWithoutAllowlist(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*Images_ID = @id`).WillReturnRows(
@@ -175,7 +189,7 @@ func TestStudyPDF_FileModeUnavailableWithoutAllowlist(t *testing.T) {
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyUnavailable) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
@@ -183,11 +197,11 @@ func TestStudyPDF_FileModeReadsAllowlistedRoot(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "report.pdf")
 	if err := os.WriteFile(path, []byte("%PDF-1.4\nok"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_write")
 	}
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*Images_ID = @id`).WillReturnRows(
@@ -197,7 +211,7 @@ func TestStudyPDF_FileModeReadsAllowlistedRoot(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	got, err := r.StudyPDF(context.Background(), 7, 4)
 	if err != nil || string(got) != "%PDF-1.4\nok" {
-		t.Fatalf("got %q err %v", got, err)
+		t.Fatalf("pdf_ok=%t kind=%s", err == nil && string(got) == "%PDF-1.4\nok", studyErrKind(err))
 	}
 }
 
@@ -205,7 +219,7 @@ func TestStudyPDF_FileModeRejectsPathEscape(t *testing.T) {
 	dir := t.TempDir()
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
@@ -215,14 +229,15 @@ func TestStudyPDF_FileModeRejectsPathEscape(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
 func TestStudyRelPath_KeepsSubdirRejectsEscape(t *testing.T) {
+	want := filepath.Join("folder", "report.pdf")
 	got, ok := studyRelPath(`folder/report.pdf`)
-	if !ok || got != filepath.Join("folder", "report.pdf") {
-		t.Fatalf("subdir path got=%q ok=%v", got, ok)
+	if !ok || got != want {
+		t.Fatalf("subdir_rel ok=%t match=%t", ok, got == want)
 	}
 	if _, ok := studyRelPath(`../secret.pdf`); ok {
 		t.Fatal("parent escape must fail")
@@ -242,18 +257,18 @@ func TestStudyPDF_FileModeUsesExactRelativePath(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "folder")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_mkdir")
 	}
 	// Same base name in root must not be preferred over the MIS relative path.
 	if err := os.WriteFile(filepath.Join(dir, "report.pdf"), []byte("%PDF-1.4\nwrong"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_write")
 	}
 	if err := os.WriteFile(filepath.Join(sub, "report.pdf"), []byte("%PDF-1.4\nok"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_write")
 	}
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
@@ -263,7 +278,7 @@ func TestStudyPDF_FileModeUsesExactRelativePath(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	got, err := r.StudyPDF(context.Background(), 7, 4)
 	if err != nil || string(got) != "%PDF-1.4\nok" {
-		t.Fatalf("got %q err %v", got, err)
+		t.Fatalf("pdf_ok=%t kind=%s", err == nil && string(got) == "%PDF-1.4\nok", studyErrKind(err))
 	}
 }
 
@@ -271,14 +286,14 @@ func TestStudyPDF_FileModeReadsFolderJoinedWindowsRelativePath(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "2026-06", "1587578")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_mkdir")
 	}
 	if err := os.WriteFile(filepath.Join(sub, "report.pdf"), []byte("%PDF-1.4\nok"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_write")
 	}
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	// Meta returns FOLDER + FileName the way Medialog stores it (backslash separators).
@@ -289,7 +304,7 @@ func TestStudyPDF_FileModeReadsFolderJoinedWindowsRelativePath(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{2: dir}}
 	got, err := r.StudyPDF(context.Background(), 1587578, 4)
 	if err != nil || string(got) != "%PDF-1.4\nok" {
-		t.Fatalf("got %q err %v", got, err)
+		t.Fatalf("pdf_ok=%t kind=%s", err == nil && string(got) == "%PDF-1.4\nok", studyErrKind(err))
 	}
 }
 
@@ -298,7 +313,7 @@ func TestStudyPDF_FileModeRejectsSymlinkEscape(t *testing.T) {
 	outside := t.TempDir()
 	target := filepath.Join(outside, "secret.pdf")
 	if err := os.WriteFile(target, []byte("%PDF-1.4\nleak"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_write")
 	}
 	link := filepath.Join(dir, "link.pdf")
 	if err := os.Symlink(target, link); err != nil {
@@ -306,7 +321,7 @@ func TestStudyPDF_FileModeRejectsSymlinkEscape(t *testing.T) {
 	}
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
@@ -316,7 +331,7 @@ func TestStudyPDF_FileModeRejectsSymlinkEscape(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyNotFound) && !errors.Is(err, ErrStudyUnavailable) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
@@ -326,11 +341,11 @@ func TestStudyPDF_FileModeRejectsOversized(t *testing.T) {
 	// Header plus just over the cap.
 	body := append([]byte("%PDF-1.4\n"), make([]byte, studyPDFMaxBytes)...)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_write")
 	}
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
@@ -340,18 +355,18 @@ func TestStudyPDF_FileModeRejectsOversized(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyNotFound) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
 func TestStudyPDF_FileModeRejectsDirectory(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "nested.pdf"), 0o700); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture_mkdir")
 	}
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(
@@ -361,7 +376,7 @@ func TestStudyPDF_FileModeRejectsDirectory(t *testing.T) {
 	r := &MeRepo{db: db, diskRoots: map[int64]string{12: dir}}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyNotFound) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
@@ -396,7 +411,7 @@ func TestStudyPDF_BlobOwnerAndMagic(t *testing.T) {
 
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(
@@ -405,7 +420,7 @@ func TestStudyPDF_BlobOwnerAndMagic(t *testing.T) {
 	r := &MeRepo{db: db}
 	got, err := r.StudyPDF(context.Background(), 7, 4)
 	if err != nil || string(got) != "%PDF-1.4\nok" {
-		t.Fatalf("got %q err %v", got, err)
+		t.Fatalf("pdf_ok=%t kind=%s", err == nil && string(got) == "%PDF-1.4\nok", studyErrKind(err))
 	}
 }
 
@@ -418,49 +433,50 @@ func TestStudyPDF_BlobEmptyIsNotFound(t *testing.T) {
 
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnRows(sqlmock.NewRows([]string{"IMAGE"}).AddRow([]byte{}))
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
 	if !errors.Is(err, ErrStudyNotFound) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
 func TestStudyPDF_ForeignMissing(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnError(sql.ErrNoRows)
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 99)
 	if !errors.Is(err, ErrStudyNotFound) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("kind=%s", studyErrKind(err))
 	}
 }
 
 func TestStudyPDF_DBError(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("mock_init")
 	}
 	defer db.Close()
 	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES`).WillReturnError(errors.New("driver boom"))
 	r := &MeRepo{db: db}
 	_, err = r.StudyPDF(context.Background(), 7, 4)
-	if err == nil || errors.Is(err, ErrStudyNotFound) || !strings.Contains(err.Error(), "visit study pdf") {
-		t.Fatalf("err=%v", err)
+	wrapped := err != nil && !errors.Is(err, ErrStudyNotFound) && strings.Contains(err.Error(), "visit study pdf")
+	if err == nil || !wrapped {
+		t.Fatalf("kind=%s wrapped=%t", studyErrKind(err), wrapped)
 	}
 }
 
 func TestStudiesSQL_BindsPatient(t *testing.T) {
 	src, err := os.ReadFile("me_study.go")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("read_source")
 	}
 	body := string(src)
 	if strings.Count(body, "PATIENTS_ID = @pid") < 2 {
@@ -486,7 +502,7 @@ func TestStudiesSQL_BindsPatient(t *testing.T) {
 func TestParseVirtualDiskRoots(t *testing.T) {
 	got := ParseVirtualDiskRoots("12:/data/disk12, 0:/x, bad, 15:/data/disk15")
 	if len(got) != 2 || got[12] == "" || got[15] == "" {
-		t.Fatalf("%+v", got)
+		t.Fatalf("roots_n=%d id12=%t id15=%t", len(got), got[12] != "", got[15] != "")
 	}
 	if ParseVirtualDiskRoots("") != nil && len(ParseVirtualDiskRoots("")) != 0 {
 		t.Fatal("empty allowlist")
@@ -840,9 +856,10 @@ func TestAssembleVisitSections_SkipsEmpty(t *testing.T) {
 		FollowUp:      "через 2 недели",
 	})
 	if len(got) != 3 {
-		t.Fatalf("%+v", got)
+		t.Fatalf("sections_n=%d", len(got))
 	}
-	if got[0].Key != "complaints" || got[1].Key != "treatment_plan" || got[2].Key != "follow_up" {
-		t.Fatalf("%+v", got)
+	keysOK := got[0].Key == "complaints" && got[1].Key == "treatment_plan" && got[2].Key == "follow_up"
+	if !keysOK {
+		t.Fatalf("keys_ok=%t", keysOK)
 	}
 }

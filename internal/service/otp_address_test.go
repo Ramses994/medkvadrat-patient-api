@@ -175,7 +175,7 @@ func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"])
 	if err != nil {
@@ -212,11 +212,11 @@ func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
 	lite.SetMaxOpenConns(1)
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if verified.Access != "" || len(verified.Candidates) != 2 || tokenCount(t, lite) != 0 {
 		t.Fatal("verify should offer both profiles and issue no token")
@@ -246,7 +246,7 @@ func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
 	}
 	wg.Wait()
 	if okN != 1 || invalidN != 7 || len(other) != 0 || tokenCount(t, lite) != 1 {
-		t.Fatalf("ok=%d invalid=%d other=%v tokens=%d", okN, invalidN, other, tokenCount(t, lite))
+		t.Fatalf("ok=%d invalid=%d other_n=%d tokens=%d", okN, invalidN, len(other), tokenCount(t, lite))
 	}
 }
 
@@ -255,20 +255,20 @@ func TestOTP_PilotWhitelistUsesThePilotCode(t *testing.T) {
 	pilotMode(s)
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if len(sent) != 0 {
 		t.Fatalf("sent=%d", len(sent))
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, "000000"); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("fixed code err=%v", err)
+		t.Fatalf("fixed_code class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("fixed code issued a token")
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode)
 	if err != nil || verified.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 }
 
@@ -301,7 +301,7 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 		func(_, _ string) error { return nil },
 	)))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	t.Cleanup(func() { _ = mssql.Close() })
 	if rows != nil {
@@ -323,11 +323,11 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 
 	lite, err := sql.Open("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	t.Cleanup(func() { _ = lite.Close() })
 	if err := store.Migrate(context.Background(), lite); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	sent := map[string]string{}
 	var sentMu sync.Mutex
@@ -368,7 +368,7 @@ func TestOTP_ChartMailboxIsUsedWhenLegacyIsEmpty(t *testing.T) {
 	s, _, sent := otpService(t, []otpRow{{id: 11, pochta: "card@example.test"}})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if res.Delivery != "email" || sent["card@example.test"] == "" {
 		t.Fatal("a chart mailbox must receive the code when the legacy column is empty")

@@ -38,7 +38,7 @@ func TestStopOTPMail_WaitsInFlightCleanupBeforeReturn(t *testing.T) {
 		recipients: []otpMailRecipient{{email: "a@example.com", code: "111111"}},
 		expiresAt:  time.Now().Add(time.Hour),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 
 	// Wait until the worker has claimed cleanup and is blocked before Delete.
@@ -70,14 +70,14 @@ func TestStopOTPMail_WaitsInFlightCleanupBeforeReturn(t *testing.T) {
 	// Worker-wait window expires while Delete/Release are still gated — Stop must not return.
 	select {
 	case err := <-stopDone:
-		t.Fatalf("StopOTPMail returned too early (cleanup still gated): %v", err)
+		t.Fatalf("stop_early class=%s", otpErrClass(err))
 	case <-time.After(80 * time.Millisecond):
 	}
 
 	close(deleteGate)
 	select {
 	case err := <-stopDone:
-		t.Fatalf("StopOTPMail returned before Release finished: %v", err)
+		t.Fatalf("stop_before_release class=%s", otpErrClass(err))
 	case <-time.After(40 * time.Millisecond):
 	}
 	close(releaseGate)
@@ -85,7 +85,7 @@ func TestStopOTPMail_WaitsInFlightCleanupBeforeReturn(t *testing.T) {
 	select {
 	case err := <-stopDone:
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err=%v", err)
+			t.Fatalf("class=%s", otpErrClass(err))
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("StopOTPMail did not return after cleanup finished")
@@ -95,7 +95,7 @@ func TestStopOTPMail_WaitsInFlightCleanupBeforeReturn(t *testing.T) {
 		t.Fatalf("cleanup incomplete before Stop return: otp=%d res=%d", countOTP(t, s, id), countRes(t, s, resID))
 	}
 	if err := lite.Close(); err != nil {
-		t.Fatalf("sqlite close after Stop: %v", err)
+		t.Fatalf("sqlite_close class=%s", otpErrClass(err))
 	}
 }
 
@@ -105,11 +105,11 @@ func seedMailJob(t *testing.T, s *Services, phone string) (string, int64) {
 		CodeHash: "h",
 	}}, time.Now().Add(time.Hour), false, "email")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	id, ok, err := ratelimit.NewStore(s.SQLite).Reserve(context.Background(), "otp_phone", phone, 15*time.Minute, 5, time.Now())
 	if err != nil || !ok {
-		t.Fatalf("reserve ok=%v err=%v", ok, err)
+		t.Fatalf("reserve ok=%t class=%s", ok, otpErrClass(err))
 	}
 	return reqID, id
 }
@@ -118,7 +118,7 @@ func countOTP(t *testing.T, s *Services, reqID string) int {
 	t.Helper()
 	var n int
 	if err := s.SQLite.QueryRow(`SELECT COUNT(*) FROM otp_requests WHERE request_id=?`, reqID).Scan(&n); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	return n
 }
@@ -127,7 +127,7 @@ func countRes(t *testing.T, s *Services, id int64) int {
 	t.Helper()
 	var n int
 	if err := s.SQLite.QueryRow(`SELECT COUNT(*) FROM rate_limit_reservations WHERE id=?`, id).Scan(&n); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	return n
 }
@@ -154,14 +154,14 @@ func TestStopOTPMail_DeadlineCleansUndelivered(t *testing.T) {
 		recipients: []otpMailRecipient{{email: "a@example.com", code: "111111"}},
 		expiresAt:  time.Now().Add(time.Hour),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if err := s.enqueueOTPMail(otpMailJob{
 		requestID: id2, reservationID: res2,
 		recipients: []otpMailRecipient{{email: "b@example.com", code: "222222"}},
 		expiresAt:  time.Now().Add(time.Hour),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	select {
 	case <-entered:
@@ -171,7 +171,7 @@ func TestStopOTPMail_DeadlineCleansUndelivered(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	if err := s.StopOTPMail(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if countOTP(t, s, id1) != 0 || countOTP(t, s, id2) != 0 {
 		t.Fatalf("otp left %d %d", countOTP(t, s, id1), countOTP(t, s, id2))
@@ -202,7 +202,7 @@ func TestStopOTPMail_PartialSuccessKeepsReservation(t *testing.T) {
 		},
 		expiresAt: time.Now().Add(time.Hour),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	select {
 	case <-second:
@@ -212,7 +212,7 @@ func TestStopOTPMail_PartialSuccessKeepsReservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	if err := s.StopOTPMail(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if countOTP(t, s, id) != 1 || countRes(t, s, res) != 1 {
 		t.Fatalf("partial delivery must keep otp=%d res=%d", countOTP(t, s, id), countRes(t, s, res))
@@ -241,7 +241,7 @@ func TestOTPMail_ExpiryBetweenRecipientsFirstFails(t *testing.T) {
 		},
 		expiresAt: start.Add(time.Minute),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if calls != 1 {
@@ -274,7 +274,7 @@ func TestOTPMail_ExpiryBetweenRecipientsFirstOK(t *testing.T) {
 		},
 		expiresAt: start.Add(time.Minute),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if calls != 1 {

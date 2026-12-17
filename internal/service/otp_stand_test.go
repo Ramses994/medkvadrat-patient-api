@@ -23,11 +23,11 @@ func TestOTP_PilotRequestExpiresAfterSwitchToProd(t *testing.T) {
 	pilotMode(s)
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	s.Config.Auth.Mode = "prod"
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 0 {
 		t.Fatalf("tokens=%d", n)
@@ -39,18 +39,18 @@ func TestOTP_PilotSelectExpiresAfterSwitchToProd(t *testing.T) {
 	pilotMode(s)
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode)
 	if err != nil || len(verified.Candidates) != 2 {
-		t.Fatalf("verify err=%v candidates=%d", err, len(verified.Candidates))
+		t.Fatalf("verify class=%s candidates=%d", otpErrClass(err), len(verified.Candidates))
 	}
 	s.Config.Auth.Mode = "prod"
 	if verified.SelectToken == "" {
 		t.Fatal("missing select_token")
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("select err=%v", err)
+		t.Fatalf("select class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 0 {
 		t.Fatalf("tokens=%d", n)
@@ -62,10 +62,10 @@ func TestOTP_PilotWithoutPilotCodeIssuesNothing(t *testing.T) {
 	pilotMode(s)
 	s.Config.Auth.PilotCode = "000000"
 	if _, err := requestOTP(s); !isCode(err, 500, "INTERNAL") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("medialog queried: %v", err)
+		t.Fatalf("medialog_queried class=%s", otpErrClass(err))
 	}
 	if len(sent) != 0 || otpRowCount(t, lite) != 0 {
 		t.Fatalf("mails=%d rows=%d", len(sent), otpRowCount(t, lite))
@@ -141,7 +141,7 @@ func TestOTPRequest_ProdAnswersAlike(t *testing.T) {
 				}
 				if c.name == "unknown" {
 					if _, err := s.OTPVerify(context.Background(), id, "123456"); !isCode(err, 401, "OTP_INVALID") {
-						t.Fatalf("verify err=%v", err)
+						t.Fatalf("verify class=%s", otpErrClass(err))
 					}
 				}
 			})
@@ -177,15 +177,15 @@ func TestOTP_PilotWhitelistAnswersAlike(t *testing.T) {
 			switch name {
 			case "one address":
 				if err != nil || tokenCount(t, lite) != 1 {
-					t.Fatalf("verify err=%v", err)
+					t.Fatalf("verify class=%s", otpErrClass(err))
 				}
 			case "no card":
 				if !isCode(err, 401, "OTP_INVALID") || tokenCount(t, lite) != 0 {
-					t.Fatalf("verify err=%v tokens=%d", err, tokenCount(t, lite))
+					t.Fatalf("verify class=%s tokens=%d", otpErrClass(err), tokenCount(t, lite))
 				}
 			case "several addresses":
 				if err != nil || verified.SelectToken == "" || len(verified.Candidates) != 2 || tokenCount(t, lite) != 0 {
-					t.Fatalf("verify err=%v candidates=%d tokens=%d", err, len(verified.Candidates), tokenCount(t, lite))
+					t.Fatalf("verify class=%s candidates=%d tokens=%d", otpErrClass(err), len(verified.Candidates), tokenCount(t, lite))
 				}
 			default:
 				t.Fatalf("unexpected case %q", name)
@@ -212,7 +212,7 @@ func postOTPRequest(t *testing.T, s *Services) (int, string, string) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || env.Data.RequestID == "" {
-		t.Fatalf("status=%d request_id missing: %v", w.Code, err)
+		t.Fatalf("status=%d json_err=%t", w.Code, err != nil)
 	}
 	return w.Code, strings.Replace(w.Body.String(), env.Data.RequestID, "REQUEST_ID", 1), env.Data.RequestID
 }
@@ -226,7 +226,7 @@ func TestOTP_SMTPErrorLogHasNoAddress(t *testing.T) {
 	}
 
 	if _, err := requestOTP(s); !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	log := out.String()
 	if strings.Contains(log, "@") || strings.Contains(log, "private.example") || strings.Contains(log, "mailbox") {
@@ -254,7 +254,7 @@ func TestOTP_LastAttemptIsComparedOnce(t *testing.T) {
 		IssuedMode:     "prod",
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 
 	start := make(chan struct{})
@@ -285,10 +285,10 @@ func TestOTP_LastAttemptIsComparedOnce(t *testing.T) {
 
 	row, err := otp.NewRepo(lite).Get(context.Background(), "last")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if compared != 1 || exceeded != 7 || len(other) != 0 || row.Attempts != 3 || tokenCount(t, lite) != 0 {
-		t.Fatalf("compared=%d exceeded=%d other=%v attempts=%d", compared, exceeded, other, row.Attempts)
+		t.Fatalf("compared=%d exceeded=%d other_n=%d attempts=%d", compared, exceeded, len(other), row.Attempts)
 	}
 }
 
@@ -296,13 +296,13 @@ func TestOTP_RightCodeSpendsAnAttempt(t *testing.T) {
 	s, lite, sent := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"]); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	row, err := otp.NewRepo(lite).Get(context.Background(), res.RequestID)
 	if err != nil || row.Attempts != 1 {
-		t.Fatalf("attempts=%d err=%v", row.Attempts, err)
+		t.Fatalf("attempts=%d scan_err=%t", row.Attempts, err != nil)
 	}
 }
