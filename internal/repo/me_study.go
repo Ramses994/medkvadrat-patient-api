@@ -651,8 +651,11 @@ func collectCatalogStudyHits(name string) []studyClassHit {
 	if n == "" {
 		return nil
 	}
+	toks := studyNameTokens(n)
 	var cats []studyClassHit
-	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "кдл") {
+	// Russian cues plus latin RUBRICS labels (lab / kdl) as whole tokens.
+	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "кдл") ||
+		hasStudyToken(toks, "lab") || hasStudyToken(toks, "kdl") {
 		cats = append(cats, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if strings.Contains(n, "ультраз") {
@@ -783,8 +786,17 @@ func imagesHasRubricsCatalog(ctx context.Context, db *sql.DB, cols map[string]st
 	if _, ok := cols["RUBRICS_ID"]; !ok || db == nil {
 		return false
 	}
+	// Require dbo.RUBRICS with join key + Name (catalog label) before enabling the JOIN plan.
 	var n int
-	err := db.QueryRowContext(ctx, `SELECT CASE WHEN OBJECT_ID(N'dbo.RUBRICS') IS NULL THEN 0 ELSE 1 END`).Scan(&n)
+	err := db.QueryRowContext(ctx, `
+SELECT CASE WHEN EXISTS (
+  SELECT 1
+  FROM sys.columns c
+  WHERE c.object_id = OBJECT_ID(N'dbo.RUBRICS')
+    AND UPPER(c.name) IN (N'RUBRICS_ID', N'NAME')
+  GROUP BY c.object_id
+  HAVING COUNT(DISTINCT UPPER(c.name)) = 2
+) THEN 1 ELSE 0 END`).Scan(&n)
 	return err == nil && n == 1
 }
 

@@ -341,7 +341,9 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		return handler.OTPRequestResult{}, err
 	}
 
-	// Independent confirmation per MAX user_id: unique code + that recipient's cards only.
+	// Freeze recipient count before delivery: every confirmed binding, including later failures.
+	recipientCount := len(bindings)
+	// Independent confirmation per MAX user_id: unique code + that recipient's confirmed cards only.
 	final := make([]otp.AddressGroup, 0, len(bindings))
 	takenCodes := make([]string, 0, len(bindings))
 	var primaryPatient int64
@@ -366,29 +368,17 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 			deliverFailures++
 			continue
 		}
-		bindingIDs := delivered.PatientIDs
-		if len(bindingIDs) == 0 && delivered.PatientID > 0 {
-			bindingIDs = []int64{delivered.PatientID}
-		}
-		allowedSet := map[int64]struct{}{}
+		// Candidates stay binding-scoped (confirmed PatientIDs ∩ adult phone cards). Never expand to
+		// other adults that merely share the phone without a confirmed right for this recipient.
+		cands := make([]otp.CandidatesItem, 0, len(b.PatientIDs))
 		for _, id := range b.PatientIDs {
-			allowedSet[id] = struct{}{}
-		}
-		cands := make([]otp.CandidatesItem, 0, len(bindingIDs))
-		mismatch := false
-		for _, id := range bindingIDs {
-			if _, ok := allowedSet[id]; !ok {
-				mismatch = true
-				break
-			}
 			p, ok := byID[id]
 			if !ok {
-				mismatch = true
-				break
+				continue
 			}
 			cands = append(cands, otpCandidateFromPatient(p))
 		}
-		if mismatch || len(cands) == 0 {
+		if len(cands) == 0 {
 			deliverFailures++
 			continue
 		}
@@ -403,10 +393,10 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	if len(final) == 0 {
 		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		if deliverFailures > 0 {
-			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
+			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "recipients", recipientCount, "deliver_failures", deliverFailures)
 			return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 		}
-		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
+		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked", "recipients", recipientCount)
 		return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
 	}
 
@@ -417,7 +407,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
-	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", primaryPatient, "recipients", len(final), "deliver_failures", deliverFailures)
+	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", primaryPatient, "recipients", recipientCount, "delivered", len(final), "deliver_failures", deliverFailures)
 
 	return handler.OTPRequestResult{
 		RequestID: reqID,
@@ -991,14 +981,7 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
 		return handler.OTPVerifyResult{}, err
 	}
-	// Web + sole MAX address group: expand chooser to every adult card on the phone.
-	// Multiple independent MAX recipients keep binding-scoped candidates (mutual forbid).
-	// Mobile one-shot stays on the confirmed binding only.
-	if client == auth.ClientWeb {
-		if expanded, ok := s.expandSoleMaxWebCandidates(ctx, requestID, phone, cands); ok {
-			cands = expanded
-		}
-	}
+	// Candidates stay as locked at LockAddress (binding-scoped). No phone-wide expand.
 	// Mobile keeps one-shot tokens for a single candidate. Web always uses a one-time
 	// select_token so verify never Set-Cookie; cookie is issued only from select-patient.
 	if len(cands) == 1 && client != auth.ClientWeb {
@@ -1055,58 +1038,6 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 		})
 	}
 	return handler.OTPVerifyResult{SelectToken: plain, Candidates: out}, nil
-}
-
-// expandSoleMaxWebCandidates rewrites a sole MAX address group to every adult card on the phone
-// and persists it so select-patient ACL matches the chooser. Returns ok=false when expand does not apply.
-func (s *Services) expandSoleMaxWebCandidates(ctx context.Context, requestID, phone string, cands []otp.CandidatesItem) ([]otp.CandidatesItem, bool) {
-	otpRepo := otp.NewRepo(s.SQLite)
-	row, err := otpRepo.Get(ctx, requestID)
-	if err != nil || !strings.EqualFold(strings.TrimSpace(row.IssuedDelivery), "max") {
-		return nil, false
-	}
-	groups, err := otp.DecodeAddresses(row)
-	if err != nil || len(groups) != 1 {
-		return nil, false
-	}
-	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
-	if err != nil {
-		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", otpChannelMax)
-		return nil, false
-	}
-	pats = repo.FilterAdultOTPPatients(pats, time.Now())
-	if len(pats) == 0 {
-		return nil, false
-	}
-	expanded := make([]otp.CandidatesItem, 0, len(pats))
-	for _, p := range pats {
-		expanded = append(expanded, otpCandidateFromPatient(p))
-	}
-	// Same adults already listed — nothing to rewrite.
-	if len(expanded) == len(cands) {
-		same := true
-		have := map[int64]struct{}{}
-		for _, c := range cands {
-			have[c.PatientID] = struct{}{}
-		}
-		for _, c := range expanded {
-			if _, ok := have[c.PatientID]; !ok {
-				same = false
-				break
-			}
-		}
-		if same {
-			return expanded, true
-		}
-	}
-	groups[0].Candidates = expanded
-	candJSON, merr := json.Marshal(groups)
-	hashJSON, herr := json.Marshal(codeHashes(groups))
-	if merr != nil || herr != nil || otpRepo.SetCandidates(ctx, requestID, string(hashJSON), string(candJSON)) != nil {
-		s.Logger.Error("otp request expand failed", "request_id", requestID, "channel", otpChannelMax, "class", "otp_store")
-		return nil, false
-	}
-	return expanded, true
 }
 
 func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requestID string, patientID int64, phone, previousRefresh, proofHash string) (handler.Tokens, error) {

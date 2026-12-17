@@ -714,6 +714,123 @@ func TestClassifyStudy_EMRCuesAndPathFolder(t *testing.T) {
 	if kind != "uzi" {
 		t.Fatalf("check=7 nonlab_result kind=%s", kind)
 	}
+	// Latin RUBRICS.Name tokens.
+	kind, title = classifyStudy("opaque-guid.pdf", "Lab")
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
+		t.Fatalf("check=8 latin_lab kind=%s", kind)
+	}
+	kind, title = classifyStudy("opaque-guid.pdf", "KDL")
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
+		t.Fatalf("check=9 latin_kdl kind=%s", kind)
+	}
+	// Missing catalog row (LEFT JOIN miss) → empty catalog, opaque stays neutral.
+	kind, title = classifyStudy("opaque-guid.pdf", "")
+	if kind != "study" || title != "Обследование" {
+		t.Fatalf("check=10 missing_catalog kind=%s", kind)
+	}
+	// Titles must stay human labels — no path/file technical fragments.
+	for i, tc := range []struct{ doc, catalog string }{
+		{"ab12cd34.pdf", "Лаборатория"},
+		{"x.y.z", "lab"},
+		{`2024-08\12\file.pdf`, "KDL"},
+	} {
+		_, title = classifyStudy(tc.doc, tc.catalog)
+		if strings.Contains(title, ".pdf") || strings.Contains(title, `\`) || strings.Contains(title, "/") {
+			t.Fatalf("check=11 tech_leak=%d", i+1)
+		}
+	}
+}
+
+func TestImagesHasRubricsCatalog_RequiresNameColumn(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal("mock_init")
+	}
+	defer db.Close()
+	cols := map[string]string{"RUBRICS_ID": "int", "IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar", "PUBLISHED": "bit"}
+
+	mock.ExpectQuery(`(?s)sys\.columns[\s\S]*dbo\.RUBRICS`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
+	if !imagesHasRubricsCatalog(context.Background(), db, cols) {
+		t.Fatal("check=1 complete_rubrics")
+	}
+
+	mock.ExpectQuery(`(?s)sys\.columns[\s\S]*dbo\.RUBRICS`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(0))
+	if imagesHasRubricsCatalog(context.Background(), db, cols) {
+		t.Fatal("check=2 incomplete_rubrics")
+	}
+
+	if imagesHasRubricsCatalog(context.Background(), db, map[string]string{"IMAGES_ID": "int"}) {
+		t.Fatal("check=3 missing_rubrics_id_on_images")
+	}
+	if imagesHasRubricsCatalog(context.Background(), nil, cols) {
+		t.Fatal("check=4 nil_db")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal("check=5 expectations")
+	}
+}
+
+func TestBuildStudySQL_IncompleteRubricsFallsBackToFolder(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal("mock_init")
+	}
+	defer db.Close()
+	mock.ExpectQuery(`(?s)sys\.columns[\s\S]*dbo\.RUBRICS`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(0))
+	plan, ok := buildStudySQL(context.Background(), db, map[string]string{
+		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar", "FOLDER": "varchar",
+		"RUBRICS_ID": "int", "PUBLISHED": "bit", "VIRTUAL_DISKS_ID": "int",
+	})
+	if !ok || plan.mode != studyModeFile {
+		t.Fatal("check=1 plan")
+	}
+	if strings.Contains(plan.list, "RUBRICS") || strings.Contains(plan.list, "r.Name") {
+		t.Fatal("check=2 incomplete_must_skip_join")
+	}
+	if !strings.Contains(plan.list, "FOLDER") {
+		t.Fatal("check=3 folder_fallback")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal("check=4 expectations")
+	}
+}
+
+func TestStudiesByPatient_CatalogLabNoTechInLabels(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatal("mock_init")
+	}
+	defer db.Close()
+	day := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	mock.ExpectQuery(`(?s)FROM dbo\.IMAGES[\s\S]*PATIENTS_ID = @pid`).WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "EXT", "DISK", "CONSULT", "CREATED", "FOLDER"}).
+		AddRow(int64(21), "opaque-a.pdf", "pdf", int64(12), day, nil, "Лаборатория").
+		AddRow(int64(22), "opaque-b.pdf", "pdf", int64(12), day, nil, "lab").
+		AddRow(int64(23), "opaque-c.pdf", "pdf", int64(12), day, nil, ""))
+	r := &MeRepo{db: db, diskRoots: map[int64]string{12: root}}
+	got, err := r.StudiesByPatient(context.Background(), 7)
+	if err != nil {
+		t.Fatal("study_read")
+	}
+	if len(got) != 3 {
+		t.Fatalf("n=%d", len(got))
+	}
+	if got[0].Kind != "lab" || got[1].Kind != "lab" || got[2].Kind != "study" {
+		t.Fatalf("kinds=%s/%s/%s", got[0].Kind, got[1].Kind, got[2].Kind)
+	}
+	// Two same-kind lab rows same day → ordinal on the second; no technical fragments in labels.
+	if strings.Contains(got[0].Description, " · ") {
+		t.Fatal("first_lab_base")
+	}
+	if !strings.HasSuffix(got[1].Description, " · 2") {
+		t.Fatal("second_lab_ordinal")
+	}
+	for i, s := range got {
+		if strings.Contains(s.Title, ".pdf") || strings.Contains(s.Description, ".pdf") ||
+			strings.Contains(s.Title, "opaque") || strings.Contains(s.Description, "opaque") {
+			t.Fatalf("tech_in_label=%d", i+1)
+		}
+	}
 }
 
 func TestAssembleVisitSections_SkipsEmpty(t *testing.T) {

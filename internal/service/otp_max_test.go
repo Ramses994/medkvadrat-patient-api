@@ -279,42 +279,42 @@ func TestOTP_Max_PatientIsolation(t *testing.T) {
 	}
 }
 
-func TestOTP_Max_SoleBindingExpandsAdultChooser(t *testing.T) {
-	// One MAX recipient on the phone: web chooser lists every adult card, not only the linked id.
+func TestOTP_Max_SoleBindingUnboundSiblingForbidden(t *testing.T) {
+	// One MAX recipient linked to card 11 only: phone-sibling 22 stays out of candidates.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 2)
+	// Extra PATIENTS mocks cover any incidental card re-reads during verify/select.
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 3)
 	mock := &mockMaxOTP{result: maxbot.DeliverResult{PatientID: 11, UserID: 7}}
 	s.MaxOTP = mock
 	s.Config.Auth.Mode = "prod"
 
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
-		t.Fatal("otp_request")
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
 	codes := mock.snapshotCodes()
 	if len(codes) != 1 {
-		t.Fatalf("codes_n=%d", len(codes))
+		t.Fatalf("check=2 codes_n=%d", len(codes))
 	}
 	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
 	if err != nil {
-		t.Fatal("otp_verify")
+		t.Fatalf("check=3 class=%s", otpErrClass(err))
 	}
-	if verified.SelectToken == "" || len(verified.Candidates) != 2 {
-		t.Fatalf("web_chooser check=1 n=%d", len(verified.Candidates))
-	}
-	ids := map[int64]bool{}
-	for _, c := range verified.Candidates {
-		ids[c.PatientID] = true
-	}
-	if !ids[11] || !ids[22] {
-		t.Fatalf("check=2 expand_ids n=%d", len(ids))
+	if verified.SelectToken == "" || len(verified.Candidates) != 1 || verified.Candidates[0].PatientID != 11 {
+		t.Fatalf("check=4 chooser_n=%d", len(verified.Candidates))
 	}
 	if tokenCount(t, lite) != 0 {
-		t.Fatal("token_before_select")
+		t.Fatal("check=5 token_before_select")
 	}
-	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, "")
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("sibling_select check=3 class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("check=6 unbound_forbid class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=7 no_session_forbidden")
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("check=8 linked_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
 	}
 }
 
@@ -515,7 +515,7 @@ func expectOTPPatients(mock sqlmock.Sqlmock, rows []otpRow) {
 	expectOTPPatientsN(mock, rows, 1)
 }
 
-// expectOTPPatientsN queues n identical PATIENTS lookups (request + web verify expand).
+// expectOTPPatientsN queues n identical PATIENTS lookups (request + incidental re-reads).
 func expectOTPPatientsN(mock sqlmock.Sqlmock, rows []otpRow, n int) {
 	adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < n; i++ {
@@ -530,7 +530,7 @@ func expectOTPPatientsN(mock sqlmock.Sqlmock, rows []otpRow, n int) {
 }
 
 func TestOTP_Max_MultiBindingChooser(t *testing.T) {
-	// Sole MAX recipient with several linked ids → web expand to every adult on the phone.
+	// Sole MAX recipient with confirmed ids 11+22: chooser is binding-scoped; phone-only 33 forbidden.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
 	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}, {id: 33, email: "c@example.com"}}, 3)
 	mock := &mockMaxOTP{result: maxbot.DeliverResult{
@@ -553,30 +553,37 @@ func TestOTP_Max_MultiBindingChooser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check=3 class=%s", otpErrClass(err))
 	}
-	if verified.SelectToken == "" || len(verified.Candidates) != 3 {
+	if verified.SelectToken == "" || len(verified.Candidates) != 2 {
 		t.Fatalf("check=4 chooser_n=%d token_empty=%t", len(verified.Candidates), verified.SelectToken == "")
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
-	// Sole MAX recipient → all adults on the phone (not only currently linked ids).
-	if !ids[11] || !ids[22] || !ids[33] {
-		t.Fatalf("check=5 sole_binding_expand n=%d", len(ids))
+	if !ids[11] || !ids[22] || ids[33] {
+		t.Fatalf("check=5 binding_scope n=%d has33=%t", len(ids), ids[33])
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("check=6 token_before_select")
 	}
-	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 33, "")
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 33 {
-		t.Fatalf("check=7 expanded_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 33, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("check=7 unbound_forbid class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=8 no_session_forbidden")
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
+		t.Fatalf("check=9 linked_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
 	}
 }
 
 func TestOTP_Max_SharedPhoneMutualForbidden(t *testing.T) {
 	// Two users share a phone; one request issues independent codes/confirmations per user_id.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}})
+	rows := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	// Spare PATIENTS rows so verify/select re-reads still succeed under sqlmock.
+	expectOTPPatientsN(sqlMock, rows, 4)
 	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{
 		{UserID: 1, PatientIDs: []int64{11}},
 		{UserID: 2, PatientIDs: []int64{22}},
@@ -606,7 +613,6 @@ func TestOTP_Max_SharedPhoneMutualForbidden(t *testing.T) {
 		t.Fatal("check=6 token_after_forbid")
 	}
 
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}})
 	res2, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
 		t.Fatalf("check=7 class=%s", otpErrClass(err))
@@ -619,12 +625,15 @@ func TestOTP_Max_SharedPhoneMutualForbidden(t *testing.T) {
 	if _, err := s.WebOTPSelectPatient(context.Background(), verified2.SelectToken, 11, ""); !isCode(err, 403, "FORBIDDEN") {
 		t.Fatalf("check=9 mutual_forbid class=%s", otpErrClass(err))
 	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=10 no_session_forbidden")
+	}
 }
 
 func TestOTP_Max_PartialDeliverBindings(t *testing.T) {
 	// One recipient's send failure must not invalidate the other recipient's confirmation.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}})
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 3)
 	mock := &mockMaxOTP{
 		bindings: []maxbot.OTPBinding{
 			{UserID: 1, PatientIDs: []int64{11}},
@@ -652,9 +661,12 @@ func TestOTP_Max_PartialDeliverBindings(t *testing.T) {
 	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
 		t.Fatalf("check=5 failed_sibling class=%s", otpErrClass(err))
 	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=6 no_session_forbidden")
+	}
 	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, "")
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
-		t.Fatalf("check=6 ok_binding class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+		t.Fatalf("check=7 ok_binding class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
 	}
 }
 
