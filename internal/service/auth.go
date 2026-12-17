@@ -306,10 +306,6 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		}, nil
 	}
 
-	code, err := uniqueOTPCode(nil)
-	if err != nil {
-		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
-	}
 	ttl := s.otpTTL()
 	expiresAt := now.Add(time.Duration(ttl) * time.Second)
 
@@ -327,38 +323,93 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		reservationID = id
 	}
 
-	// Create a row before deliver so a cancelled HTTP request still has something to clean up.
-	reqID, err := s.createOTPRequest(ctx, phone, []otp.AddressGroup{{
-		CodeHash: otp.HashCodeHMAC(code, s.otpHMACSecret()),
-	}}, expiresAt, s.Config.Auth.Mode == "pilot", "max")
-	if err != nil {
+	bindings, bindErr := s.listMaxOTPBindings(ctx, phone, allowed)
+	if bindErr != nil {
 		s.releaseReservationBestEffort(ctx, reservationID, otpChannelMax, "")
-		return handler.OTPRequestResult{}, err
-	}
-
-	delivered, deliverErr := s.deliverMaxOTP(ctx, phone, code, ttl, allowed)
-	if deliverErr != nil {
-		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
-		if errors.Is(deliverErr, maxbot.ErrNotLinked) {
+		if errors.Is(bindErr, maxbot.ErrNotLinked) {
 			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
 			return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
 		}
 		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 	}
-	p, ok := byID[delivered.PatientID]
-	if !ok {
-		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
-		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "reason", "patient_mismatch")
-		return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
+
+	// Placeholder row before deliver so a cancelled HTTP request still has something to clean up.
+	reqID, err := s.createOTPRequest(ctx, phone, []otp.AddressGroup{}, expiresAt, s.Config.Auth.Mode == "pilot", "max")
+	if err != nil {
+		s.releaseReservationBestEffort(ctx, reservationID, otpChannelMax, "")
+		return handler.OTPRequestResult{}, err
 	}
 
-	// Candidates are only the confirmed MAX binding(s) returned by deliver — never every
-	// adult card that merely shares the phone. Profile chooser appears only when >1 binding.
-	final := []otp.AddressGroup{{
-		CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
-		Candidates: []otp.CandidatesItem{otpCandidateFromPatient(p)},
-	}}
+	// Independent confirmation per MAX user_id: unique code + that recipient's cards only.
+	final := make([]otp.AddressGroup, 0, len(bindings))
+	takenCodes := make([]string, 0, len(bindings))
+	var primaryPatient int64
+	deliverFailures := 0
+	for _, b := range bindings {
+		if b.UserID <= 0 || len(b.PatientIDs) == 0 {
+			deliverFailures++
+			continue
+		}
+		code, cerr := uniqueOTPCode(takenCodes)
+		if cerr != nil {
+			s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
+			return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		}
+		takenCodes = append(takenCodes, code)
+		delivered, deliverErr := s.deliverMaxOTP(ctx, phone, code, ttl, b.UserID, b.PatientIDs)
+		if deliverErr != nil {
+			deliverFailures++
+			continue
+		}
+		if delivered.UserID != b.UserID {
+			deliverFailures++
+			continue
+		}
+		bindingIDs := delivered.PatientIDs
+		if len(bindingIDs) == 0 && delivered.PatientID > 0 {
+			bindingIDs = []int64{delivered.PatientID}
+		}
+		allowedSet := map[int64]struct{}{}
+		for _, id := range b.PatientIDs {
+			allowedSet[id] = struct{}{}
+		}
+		cands := make([]otp.CandidatesItem, 0, len(bindingIDs))
+		mismatch := false
+		for _, id := range bindingIDs {
+			if _, ok := allowedSet[id]; !ok {
+				mismatch = true
+				break
+			}
+			p, ok := byID[id]
+			if !ok {
+				mismatch = true
+				break
+			}
+			cands = append(cands, otpCandidateFromPatient(p))
+		}
+		if mismatch || len(cands) == 0 {
+			deliverFailures++
+			continue
+		}
+		if primaryPatient == 0 {
+			primaryPatient = cands[0].PatientID
+		}
+		final = append(final, otp.AddressGroup{
+			CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
+			Candidates: cands,
+		})
+	}
+	if len(final) == 0 {
+		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
+		if deliverFailures > 0 {
+			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
+			return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
+		}
+		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
+		return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
+	}
+
 	candJSON, merr := json.Marshal(final)
 	hashJSON, herr := json.Marshal(codeHashes(final))
 	if merr != nil || herr != nil || otp.NewRepo(s.SQLite).SetCandidates(ctx, reqID, string(hashJSON), string(candJSON)) != nil {
@@ -366,7 +417,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
-	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", delivered.PatientID)
+	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", primaryPatient, "recipients", len(final), "deliver_failures", deliverFailures)
 
 	return handler.OTPRequestResult{
 		RequestID: reqID,
@@ -376,11 +427,18 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	}, nil
 }
 
-func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, allowed []int64) (maxbot.DeliverResult, error) {
+func (s *Services) listMaxOTPBindings(ctx context.Context, phone string, allowed []int64) ([]maxbot.OTPBinding, error) {
+	if s.MaxOTP == nil {
+		return nil, maxbot.ErrUnavailable
+	}
+	return s.MaxOTP.ListBindings(ctx, phone, allowed)
+}
+
+func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, userID int64, allowed []int64) (maxbot.DeliverResult, error) {
 	if s.MaxOTP == nil {
 		return maxbot.DeliverResult{}, maxbot.ErrUnavailable
 	}
-	return s.MaxOTP.Deliver(ctx, phone, code, ttl, allowed)
+	return s.MaxOTP.Deliver(ctx, phone, code, ttl, userID, allowed)
 }
 
 func (s *Services) deleteOTPRequestBestEffort(parent context.Context, requestID, channel string) {
