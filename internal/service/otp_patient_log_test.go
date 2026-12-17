@@ -27,16 +27,16 @@ func TestOTP_PatientQueryLogHasNoRaw(t *testing.T) {
 				t.Fatalf("class=%s", otpErrClass(err))
 			}
 			logText := buf.String()
-			for _, leak := range []string{otpStoreMarker, "79991112233", "79990000000", "hidden@example.test", "mssql"} {
+			for i, leak := range []string{otpStoreMarker, "79991112233", "79990000000", "hidden@example.test", "mssql"} {
 				if strings.Contains(logText, leak) {
-					t.Fatalf("leak %q log=%s", leak, logText)
+					t.Fatalf("check=%d class=pii_in_log found=%t", i+1, true)
 				}
 			}
 			if !strings.Contains(logText, "patient_read") {
-				t.Fatalf("log %s", logText)
+				t.Fatal("check=class_missing class=patient_read found=false")
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatalf("class=%s", otpErrClass(err))
+				t.Fatalf("check=expectations class=%s", otpErrClass(err))
 			}
 		})
 	}
@@ -54,13 +54,13 @@ func TestOTP_StoreFailureLogHasNoRaw(t *testing.T) {
 		t.Fatal("expected insert error")
 	}
 	logText := buf.String()
-	for _, leak := range []string{"79990000000", "closed", "sql:"} {
+	for i, leak := range []string{"79990000000", "closed", "sql:"} {
 		if strings.Contains(logText, leak) {
-			t.Fatalf("leak %q log=%s", leak, logText)
+			t.Fatalf("check=%d class=pii_in_log found=%t", i+1, true)
 		}
 	}
 	if !strings.Contains(logText, "otp_store") {
-		t.Fatalf("log %s", logText)
+		t.Fatal("check=class_missing class=otp_store found=false")
 	}
 }
 
@@ -71,11 +71,11 @@ func TestOTP_AttemptFailureLogHasNoRaw(t *testing.T) {
 	s.Logger = slog.New(slog.NewTextHandler(&buf, nil))
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "")
 	if err != nil {
-		t.Fatalf("class=%s", otpErrClass(err))
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
 	code := sent["card@example.test"]
 	if code == "" {
-		t.Fatal("dev channel must capture the code")
+		t.Fatal("check=2 class=dev_code_missing found=true")
 	}
 	prev := spendOTPAttempt
 	spendOTPAttempt = func(*otp.Repo, context.Context, string) (bool, error) {
@@ -84,13 +84,14 @@ func TestOTP_AttemptFailureLogHasNoRaw(t *testing.T) {
 	t.Cleanup(func() { spendOTPAttempt = prev })
 	_, _ = s.OTPVerify(context.Background(), res.RequestID, code)
 	logText := buf.String()
-	for _, leak := range []string{"attempt-marker-9c2e", "654321", "hidden@example.test", code, "card@example.test"} {
+	leaks := []string{"attempt-marker-9c2e", "654321", "hidden@example.test", code, "card@example.test"}
+	for i, leak := range leaks {
 		if leak != "" && strings.Contains(logText, leak) {
-			t.Fatalf("leak %q log=%s", leak, logText)
+			t.Fatalf("check=%d class=pii_in_log found=%t", i+1, true)
 		}
 	}
 	if !strings.Contains(logText, "otp_store") {
-		t.Fatalf("log %s", logText)
+		t.Fatal("check=class_missing class=otp_store found=false")
 	}
 }
 

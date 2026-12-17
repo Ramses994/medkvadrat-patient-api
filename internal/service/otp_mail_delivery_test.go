@@ -16,9 +16,9 @@ import (
 
 func assertLogNoPII(t *testing.T, log string) {
 	t.Helper()
-	for _, bad := range []string{"@", "example.com", "79990000000", "Profile", "123456", "111111", "222222", "PilotCode"} {
+	for i, bad := range []string{"@", "example.com", "79990000000", "Profile", "123456", "111111", "222222", "PilotCode"} {
 		if strings.Contains(log, bad) {
-			t.Fatalf("PII/secret in log (%q):\n%s", bad, log)
+			t.Fatalf("check=%d class=pii_in_log found=%t", i+1, true)
 		}
 	}
 }
