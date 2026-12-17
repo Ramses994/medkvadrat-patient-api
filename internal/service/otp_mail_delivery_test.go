@@ -158,7 +158,7 @@ func TestOTPMail_ExpiredBeforeSendCleans(t *testing.T) {
 	}
 	log := out.String()
 	if !strings.Contains(log, "reason=expired") {
-		t.Fatalf("log:\n%s", log)
+		t.Fatalf("check=1 class=expired_marker found=false")
 	}
 	assertLogNoPII(t, log)
 }
@@ -276,7 +276,7 @@ func TestOTPMail_PartialSuccessKeepsOTPAndReservation(t *testing.T) {
 	}
 	log := out.String()
 	if !strings.Contains(log, "smtp_send") {
-		t.Fatalf("expected smtp failure log:\n%s", log)
+		t.Fatalf("check=1 class=smtp_send_marker found=false")
 	}
 	assertLogNoPII(t, log)
 }

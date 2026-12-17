@@ -43,8 +43,11 @@ func TestOTPMail_QueueFullOnlyLogs(t *testing.T) {
 		t.Fatal("expected queue_full errors")
 	}
 	log := out.String()
-	if !strings.Contains(log, "code=queue_full") || !strings.Contains(log, "request_id=req") || strings.Contains(log, "@") {
-		t.Fatalf("log:\n%s", log)
+	hasQueue := strings.Contains(log, "code=queue_full")
+	hasReq := strings.Contains(log, "request_id=req")
+	addrLeak := strings.Contains(log, "@")
+	if !hasQueue || !hasReq || addrLeak {
+		t.Fatalf("check=1 class=queue_full_log queue=%t req=%t addr_leak=%t", hasQueue, hasReq, addrLeak)
 	}
 }
 
@@ -127,11 +130,15 @@ func TestOTPMail_ExpiredRequestIsNotSent(t *testing.T) {
 		t.Fatalf("sent_n=%d bad_pilot=%t", len(sent), strings.Contains(strings.Join(sent, ","), "333333"))
 	}
 	log := out.String()
-	if !strings.Contains(log, "otp email skipped") || !strings.Contains(log, "reason=expired") || !strings.Contains(log, "request_id=late") {
-		t.Fatalf("log:\n%s", log)
+	hasSkip := strings.Contains(log, "otp email skipped")
+	hasExpired := strings.Contains(log, "reason=expired")
+	hasLate := strings.Contains(log, "request_id=late")
+	if !hasSkip || !hasExpired || !hasLate {
+		t.Fatalf("check=1 class=expired_skip_log skip=%t expired=%t late=%t", hasSkip, hasExpired, hasLate)
 	}
-	if strings.Contains(log, "@") || strings.Contains(log, "333333") {
-		t.Fatalf("address or code in log:\n%s", log)
+	addrOrCodeLeak := strings.Contains(log, "@") || strings.Contains(log, "333333")
+	if addrOrCodeLeak {
+		t.Fatalf("check=2 class=pii_in_log found=%t", true)
 	}
 }
 

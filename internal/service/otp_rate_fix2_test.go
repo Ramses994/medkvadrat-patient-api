@@ -278,8 +278,10 @@ func TestOTP_RateStoreErrorHidesSecrets(t *testing.T) {
 		t.Fatalf("store_err_repeat class=%s", otpErrClass(err))
 	}
 	log := out.String()
-	if strings.Contains(log, "secret.test") || strings.Contains(log, "654321") || !strings.Contains(log, "class=rate_store") {
-		t.Fatalf("log:\n%s", log)
+	secretLeak := strings.Contains(log, "secret.test") || strings.Contains(log, "654321")
+	hasClass := strings.Contains(log, "class=rate_store")
+	if secretLeak || !hasClass {
+		t.Fatalf("check=1 class=rate_store_log secret_leak=%t has_class=%t", secretLeak, hasClass)
 	}
 }
 

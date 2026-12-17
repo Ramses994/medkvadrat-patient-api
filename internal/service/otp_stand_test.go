@@ -229,12 +229,13 @@ func TestOTP_SMTPErrorLogHasNoAddress(t *testing.T) {
 		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	log := out.String()
-	if strings.Contains(log, "@") || strings.Contains(log, "private.example") || strings.Contains(log, "mailbox") {
-		t.Fatalf("log repeats the SMTP text:\n%s", log)
+	smtpLeak := strings.Contains(log, "@") || strings.Contains(log, "private.example") || strings.Contains(log, "mailbox")
+	if smtpLeak {
+		t.Fatalf("check=1 class=smtp_text_leak found=%t", true)
 	}
-	for _, want := range []string{"stage=smtp_send", "code=rejected", "request_id="} {
+	for i, want := range []string{"stage=smtp_send", "code=rejected", "request_id="} {
 		if !strings.Contains(log, want) {
-			t.Fatalf("log has no %s:\n%s", want, log)
+			t.Fatalf("check=%d class=log_marker_missing found=false", i+2)
 		}
 	}
 }
