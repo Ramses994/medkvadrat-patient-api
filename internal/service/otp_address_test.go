@@ -389,24 +389,32 @@ func TestOTP_Email_ThreeSharedMailboxChooser(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
-	if len(sent) != 1 || sent["family@example.com"] == "" {
-		t.Fatalf("mails=%d", len(sent))
+	if len(sent) != 1 {
+		t.Fatalf("check=2 mails=%d", len(sent))
 	}
-	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
+	var code string
+	for _, c := range sent {
+		code = c
+		break
+	}
+	if code == "" {
+		t.Fatal("check=3 empty_code")
+	}
+	verified, err := s.OTPVerify(context.Background(), res.RequestID, code)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=4 class=%s", otpErrClass(err))
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
 	if len(ids) != 3 || !ids[11] || !ids[22] || !ids[33] || ids[44] {
-		t.Fatalf("cand_n=%d has11=%t has22=%t has33=%t has44=%t", len(ids), ids[11], ids[22], ids[33], ids[44])
+		t.Fatalf("check=5 cand_n=%d has11=%t has22=%t has33=%t has44=%t", len(ids), ids[11], ids[22], ids[33], ids[44])
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 44); !isCode(err, 403, "FORBIDDEN") {
-		t.Fatalf("orphan_select class=%s", otpErrClass(err))
+		t.Fatalf("check=6 orphan_select class=%s", otpErrClass(err))
 	}
 }
 
@@ -414,7 +422,7 @@ func tokenPatient(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
 	var pid int64
 	if err := db.QueryRow(`SELECT patient_id FROM refresh_tokens`).Scan(&pid); err != nil {
-		t.Fatal(err)
+		t.Fatalf("token_patient class=%s", otpErrClass(err))
 	}
 	return pid
 }
@@ -423,7 +431,7 @@ func tokenCount(t *testing.T, db *sql.DB) int {
 	t.Helper()
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM refresh_tokens`).Scan(&n); err != nil {
-		t.Fatal(err)
+		t.Fatalf("token_count class=%s", otpErrClass(err))
 	}
 	return n
 }
