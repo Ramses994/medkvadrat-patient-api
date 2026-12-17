@@ -120,14 +120,15 @@ func TestOTP_Email_SelectOutsideMailboxForbidden(t *testing.T) {
 }
 
 func TestOTP_Email_WebSoleMailboxExpandsAdultChooser(t *testing.T) {
-	// Sole deliverable mailbox on the phone: web chooser lists every adult card on the phone.
+	// Sole deliverable mailbox: web chooser lists every MIS card on the phone (email-less + child).
 	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	child := time.Date(2015, 1, 1, 0, 0, 0, 0, time.UTC)
 	rows := []otpRow{
 		{id: 11, email: "family@example.com"},
 		{id: 22, email: ""},
-		{id: 33, email: ""},
+		{id: 33, email: "", birth: child},
 	}
-	expectOTPPatientsN(sqlMock, rows, 2) // request + web verify expand
+	expectOTPPatientsN(sqlMock, rows, 3) // request + expand + select membership
 	s.Config.Auth.Mode = "prod"
 
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
@@ -153,9 +154,34 @@ func TestOTP_Email_WebSoleMailboxExpandsAdultChooser(t *testing.T) {
 	if !ids[11] || !ids[22] || !ids[33] {
 		t.Fatalf("check=5 expand_ids n=%d", len(ids))
 	}
-	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, "")
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("check=6 sibling_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 33, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 33 {
+		t.Fatalf("check=6 child_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Email_WebSelectRejectsStalePhoneMembership(t *testing.T) {
+	// Chooser slot must die when the card no longer matches the OTP phone in MIS.
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "family@example.com"}, {id: 22, email: ""}}
+	expectOTPPatientsN(sqlMock, rows, 2) // request + expand
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "family@example.com"}}, 1) // select: 22 gone
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, sent["family@example.com"], "")
+	if err != nil || len(verified.Candidates) != 2 {
+		t.Fatalf("check=2 class=%s n=%d", otpErrClass(err), len(verified.Candidates))
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("check=3 stale_forbid class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=4 token_after_stale")
 	}
 }
 
