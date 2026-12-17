@@ -256,6 +256,15 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 			return handler.OTPRequestResult{}, err
 		}
 		mailed = true
+		key := ""
+		if len(addresses) == 1 && len(groups) == 1 {
+			key = otp.MailboxRecipientKey(s.otpHMACSecret(), groups[0].email)
+		}
+		if err := s.persistOTPDelivery(ctx, reqID, addresses, len(addresses), nil, key); err != nil {
+			s.cleanupEmailDelivery(ctx, reqID, reservationID)
+			s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelEmail, "class", "otp_store")
+			return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		}
 	}
 
 	res := handler.OTPRequestResult{
@@ -415,6 +424,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		final = append(final, otp.AddressGroup{
 			CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
 			Candidates: cands,
+			UserID:     b.UserID,
 		})
 	}
 	if len(final) == 0 {
@@ -427,9 +437,12 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
 	}
 
-	candJSON, merr := json.Marshal(final)
-	hashJSON, herr := json.Marshal(codeHashes(final))
-	if merr != nil || herr != nil || otp.NewRepo(s.SQLite).SetCandidates(ctx, reqID, string(hashJSON), string(candJSON)) != nil {
+	key := ""
+	if len(final) == 1 {
+		key = otp.MaxRecipientKey(final[0].UserID)
+	}
+	excluded := undeliveredBindingAdults(bindings, byID, final)
+	if err := s.persistOTPDelivery(ctx, reqID, final, recipientCount, excluded, key); err != nil {
 		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
@@ -522,6 +535,74 @@ func (s *Services) createOTPRequest(ctx context.Context, phone string, addresses
 		return "", apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
 	return reqID, nil
+}
+
+// persistOTPDelivery locks scope after MAX or email delivery.
+// One delivered group is family; more than one is direct and must never be flipped later.
+// recipientCount is the pre-delivery recipient total (bindings or mailboxes), including failures.
+// recipientKey is set only for family. excluded lists adults that were in a group but not delivered.
+func (s *Services) persistOTPDelivery(ctx context.Context, requestID string, groups []otp.AddressGroup, recipientCount int, excluded []int64, recipientKey string) error {
+	scope := otp.AccessScopeDirect
+	if len(groups) == 1 {
+		scope = otp.AccessScopeFamily
+	} else {
+		recipientKey = ""
+	}
+	baseline := make([]int64, 0)
+	seen := map[int64]struct{}{}
+	for _, g := range groups {
+		for _, c := range g.Candidates {
+			if _, ok := seen[c.PatientID]; ok {
+				continue
+			}
+			seen[c.PatientID] = struct{}{}
+			baseline = append(baseline, c.PatientID)
+		}
+	}
+	candJSON, err := json.Marshal(groups)
+	if err != nil {
+		return err
+	}
+	hashJSON, err := json.Marshal(codeHashes(groups))
+	if err != nil {
+		return err
+	}
+	return otp.NewRepo(s.SQLite).SetCandidates(ctx, requestID, otp.DeliveryLock{
+		CodeHash:       string(hashJSON),
+		CandidatesJSON: string(candJSON),
+		AccessScope:    scope,
+		RecipientKey:   recipientKey,
+		RecipientCount: recipientCount,
+		BaselineIDs:    baseline,
+		ExcludedIDs:    excluded,
+	})
+}
+
+func undeliveredBindingAdults(bindings []maxbot.OTPBinding, adults map[int64]repo.OTPPatient, delivered []otp.AddressGroup) []int64 {
+	got := map[int64]struct{}{}
+	for _, g := range delivered {
+		for _, c := range g.Candidates {
+			got[c.PatientID] = struct{}{}
+		}
+	}
+	var out []int64
+	seen := map[int64]struct{}{}
+	for _, b := range bindings {
+		for _, id := range b.PatientIDs {
+			if _, adult := adults[id]; !adult {
+				continue
+			}
+			if _, ok := got[id]; ok {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 var spendOTPAttempt = func(r *otp.Repo, ctx context.Context, requestID string) (bool, error) {
@@ -653,10 +734,12 @@ func (s *Services) otpSelectPatient(ctx context.Context, client auth.Client, sel
 	if err != nil {
 		return handler.Tokens{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
 	}
+	// Locked candidates are the post-delivery set (family expand may widen it).
+	// A phone match alone must not admit an id that was excluded or never locked.
 	if !addressHasPatient(groups, patientID) {
 		return handler.Tokens{}, apperr.New(http.StatusForbidden, "FORBIDDEN", "Forbidden")
 	}
-	// Fresh MIS membership: phone change / deleted card must not keep a stale chooser slot.
+	// Fresh MIS membership: phone change, archive, or a deleted card must not keep a stale chooser slot.
 	if err := s.assertPatientOnOTPPhone(ctx, row.Phone, patientID); err != nil {
 		return handler.Tokens{}, err
 	}
@@ -1012,12 +1095,15 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
 		return handler.OTPVerifyResult{}, err
 	}
-	// Web + sole recipient (one MAX binding or one email mailbox on the phone): expand
-	// chooser to every active MIS card on the phone (adults + minors + email-less).
-	// Multiple independent recipients keep binding/mailbox-scoped candidates (mutual forbid).
-	// Mobile stays on the confirmed group.
-	if client == auth.ClientWeb {
-		if expanded, ok := s.expandSoleRecipientWebCandidates(ctx, requestID, phone, cands); ok {
+	// Family scope (one delivered MAX user or mailbox) may widen the web chooser.
+	// A change in recipient_count, or a different sole recipient, is reauth for every client.
+	// Direct scope (mutual forbid) is never flipped to family. Mobile stays on the confirmed group.
+	check, reauthErr := s.loadFamilyExpand(ctx, requestID, phone)
+	if errors.Is(reauthErr, errOTPReauth) {
+		return handler.OTPVerifyResult{}, apperr.New(http.StatusUnauthorized, "OTP_INVALID", "Неверный код")
+	}
+	if client == auth.ClientWeb && check.expand {
+		if expanded, ok := s.writeFamilyExpansion(ctx, check); ok {
 			cands = expanded
 		}
 	}
@@ -1079,35 +1165,48 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	return handler.OTPVerifyResult{SelectToken: plain, Candidates: out}, nil
 }
 
-// expandSoleRecipientWebCandidates rewrites a sole locked address group to every MIS card on the phone
-// (family access) and persists it so select-patient ACL matches the chooser.
-// Returns ok=false when expand does not apply.
-// MAX: sole recipient re-checked via ListBindings among adults (partial-deliver / multi-binding → mutual forbid).
-// Email: sole mailbox re-checked via adult mailbox groups (multi-mailbox → mutual forbid).
-func (s *Services) expandSoleRecipientWebCandidates(ctx context.Context, requestID, phone string, cands []otp.CandidatesItem) ([]otp.CandidatesItem, bool) {
+var errOTPReauth = errors.New("otp recipient changed")
+
+type familyExpand struct {
+	expand   bool
+	request  string
+	delivery string
+	row      otp.RequestRow
+	groups   []otp.AddressGroup
+	allPats  []repo.OTPPatient
+}
+
+// loadFamilyExpand re-checks a family lock. Direct scope returns expand=false without a MIS read
+// so multi-recipient mutual forbid cannot become family.
+// Recipient count or sole-recipient key changes are reauth (verify must fail).
+// A MIS read error does not expand and does not reauth.
+func (s *Services) loadFamilyExpand(ctx context.Context, requestID, phone string) (familyExpand, error) {
+	var zero familyExpand
 	otpRepo := otp.NewRepo(s.SQLite)
 	row, err := otpRepo.Get(ctx, requestID)
 	if err != nil {
-		return nil, false
+		return zero, nil
+	}
+	if row.AccessScope != otp.AccessScopeFamily {
+		return zero, nil
 	}
 	delivery := strings.ToLower(strings.TrimSpace(row.IssuedDelivery))
 	if delivery != "max" && delivery != "email" {
-		return nil, false
+		return zero, nil
 	}
 	groups, err := otp.DecodeAddresses(row)
 	if err != nil || len(groups) != 1 {
-		return nil, false
+		return zero, nil
 	}
 	allPats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
 	if err != nil {
 		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", delivery)
-		return nil, false
+		return zero, nil
 	}
 	if len(allPats) == 0 {
-		return nil, false
+		return zero, nil
 	}
-	now := time.Now()
-	adults := repo.FilterAdultOTPPatients(allPats, now)
+	adults := repo.FilterAdultOTPPatients(allPats, time.Now())
 	switch delivery {
 	case "max":
 		allowed := make([]int64, 0, len(adults))
@@ -1115,44 +1214,138 @@ func (s *Services) expandSoleRecipientWebCandidates(ctx context.Context, request
 			allowed = append(allowed, p.PatientID)
 		}
 		bindings, bindErr := s.listMaxOTPBindings(ctx, phone, allowed)
-		if bindErr != nil || len(bindings) != 1 {
-			return nil, false
+		if bindErr != nil {
+			if errors.Is(bindErr, maxbot.ErrNotLinked) && row.RecipientCount != 0 {
+				s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
+				return zero, errOTPReauth
+			}
+			return zero, nil
+		}
+		if len(bindings) != row.RecipientCount || (len(bindings) == 1 && otp.MaxRecipientKey(bindings[0].UserID) != row.RecipientKey) {
+			s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
+			return zero, errOTPReauth
+		}
+		if len(bindings) != 1 {
+			return zero, nil
 		}
 	case "email":
-		// Independent mailboxes among adult deliverable cards; expand only when exactly one.
-		if len(groupOTPProfiles(adults, false)) != 1 {
-			return nil, false
+		mailGroups := groupOTPProfiles(adults, false)
+		if len(mailGroups) != row.RecipientCount {
+			s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
+			return zero, errOTPReauth
+		}
+		if len(mailGroups) != 1 || otp.MailboxRecipientKey(s.otpHMACSecret(), mailGroups[0].email) != row.RecipientKey {
+			if len(mailGroups) == 1 {
+				s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
+				return zero, errOTPReauth
+			}
+			return zero, nil
 		}
 	default:
+		return zero, nil
+	}
+	return familyExpand{
+		expand:   true,
+		request:  requestID,
+		delivery: delivery,
+		row:      row,
+		groups:   groups,
+		allPats:  allPats,
+	}, nil
+}
+
+// writeFamilyExpansion sets the web chooser to baseline ∪ (active phone cards − excluded).
+// Excluded adults are never restored. access_scope stays family; the version bump is conditional.
+func (s *Services) writeFamilyExpansion(ctx context.Context, check familyExpand) ([]otp.CandidatesItem, bool) {
+	baseline, berr := otp.ParsePatientIDs(check.row.BaselinePatientIDs)
+	excluded, eerr := otp.ParsePatientIDs(check.row.ExcludedPatientIDs)
+	if berr != nil || eerr != nil {
+		s.Logger.Error("otp request expand failed", "request_id", check.request, "channel", check.delivery, "class", "otp_store")
 		return nil, false
 	}
-	expanded := make([]otp.CandidatesItem, 0, len(allPats))
-	for _, p := range allPats {
-		expanded = append(expanded, otpCandidateFromPatient(p))
-	}
-	if len(expanded) == len(cands) {
-		same := true
-		have := map[int64]struct{}{}
-		for _, c := range cands {
-			have[c.PatientID] = struct{}{}
-		}
-		for _, c := range expanded {
-			if _, ok := have[c.PatientID]; !ok {
-				same = false
-				break
-			}
-		}
-		if same {
-			return expanded, true
-		}
-	}
-	groups[0].Candidates = expanded
-	candJSON, merr := json.Marshal(groups)
-	if merr != nil || otpRepo.RewriteLockedCandidates(ctx, requestID, string(candJSON)) != nil {
-		s.Logger.Error("otp request expand failed", "request_id", requestID, "channel", delivery, "class", "otp_store")
+	expanded := buildFamilyExpansion(baseline, excluded, check.allPats, check.groups[0].Candidates)
+	if len(expanded) == 0 {
 		return nil, false
+	}
+	if sameCandidateSet(expanded, check.groups[0].Candidates) {
+		return expanded, true
+	}
+	check.groups[0].Candidates = expanded
+	candJSON, merr := json.Marshal(check.groups)
+	otpRepo := otp.NewRepo(s.SQLite)
+	if merr != nil || otpRepo.RewriteLockedCandidates(ctx, check.request, string(candJSON), check.row.RecipientKey, check.row.CandidatesVersion) != nil {
+		fresh, gerr := otpRepo.Get(ctx, check.request)
+		if gerr != nil || fresh.CandidatesVersion == check.row.CandidatesVersion {
+			s.Logger.Error("otp request expand failed", "request_id", check.request, "channel", check.delivery, "class", "otp_store")
+			return nil, false
+		}
+		decoded, derr := otp.DecodeAddresses(fresh)
+		if derr != nil || len(decoded) != 1 {
+			return nil, false
+		}
+		return decoded[0].Candidates, true
 	}
 	return expanded, true
+}
+
+func buildFamilyExpansion(baseline, excluded []int64, all []repo.OTPPatient, locked []otp.CandidatesItem) []otp.CandidatesItem {
+	excl := map[int64]struct{}{}
+	for _, id := range excluded {
+		excl[id] = struct{}{}
+	}
+	names := map[int64]otp.CandidatesItem{}
+	for _, c := range locked {
+		names[c.PatientID] = c
+	}
+	for _, p := range all {
+		names[p.PatientID] = otpCandidateFromPatient(p)
+	}
+	seen := map[int64]struct{}{}
+	out := make([]otp.CandidatesItem, 0, len(all))
+	add := func(id int64) {
+		if _, skip := excl[id]; skip {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		item, ok := names[id]
+		if !ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, item)
+	}
+	for _, id := range baseline {
+		add(id)
+	}
+	for _, p := range all {
+		add(p.PatientID)
+	}
+	return out
+}
+
+func sameCandidateSet(a, b []otp.CandidatesItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	have := map[int64]int{}
+	for _, c := range a {
+		have[c.PatientID]++
+	}
+	for _, c := range b {
+		n := have[c.PatientID]
+		if n == 0 {
+			return false
+		}
+		have[c.PatientID] = n - 1
+	}
+	for _, n := range have {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // assertPatientOnOTPPhone confirms the selected card still belongs to the OTP phone in MIS.

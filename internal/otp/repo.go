@@ -27,6 +27,12 @@ type RequestRow struct {
 	IssuedDelivery       string // pilot | email | max | none — opaque pilot rows die when SMTP is enabled
 	SelectProofHash      string
 	SelectProofExpiresAt sql.NullTime
+	AccessScope          string // family | direct | empty (legacy / not yet locked)
+	RecipientKey         string // opaque max:<id> or mail:<hmac16>; never a mailbox
+	RecipientCount       int
+	BaselinePatientIDs   string // JSON int64[] locked at delivery
+	ExcludedPatientIDs   string // JSON int64[] adults withheld from family expand
+	CandidatesVersion    int
 }
 
 // FormatAddresses marks a row that stores one code per mailbox. Rows written before it have format 0.
@@ -34,10 +40,12 @@ const FormatAddresses = 2
 
 var ErrOldFormat = errors.New("otp request has the old format")
 
-// AddressGroup is one mailbox: its code hash and the profiles that share it.
+// AddressGroup is one mailbox or one MAX user: its code hash and the profiles that share it.
+// UserID is set for MAX (opaque messenger id). Email groups leave it empty so the mailbox is not stored.
 type AddressGroup struct {
 	CodeHash   string           `json:"code_hash"`
 	Candidates []CandidatesItem `json:"candidates"`
+	UserID     int64            `json:"user_id,omitempty"`
 }
 
 var ErrConsumed = errors.New("otp request already used")
@@ -79,16 +87,51 @@ VALUES(@rid, @phone, @hash, @cand, @att, @exp, @ver, @sel, @wl, @fmt, @mode, @de
 	return nil
 }
 
-// SetCandidates replaces the profiles on a request that was created before delivery.
+// DeliveryLock is the post-delivery snapshot. Scope is family only when exactly one group was delivered.
+// Direct rows must not later be flipped to family. Excluded IDs are adults from the binding or mailbox
+// group that were not delivered; family expand must never restore them.
+type DeliveryLock struct {
+	CodeHash       string
+	CandidatesJSON string
+	AccessScope    string
+	RecipientKey   string
+	RecipientCount int
+	BaselineIDs    []int64
+	ExcludedIDs    []int64
+}
+
+// SetCandidates replaces the profiles on a request that was created before delivery and records scope.
 // Refuses after LockAddress (verified_at set) so rights cannot widen on re-confirm.
-func (r *Repo) SetCandidates(ctx context.Context, requestID, codeHash, candidates string) error {
+func (r *Repo) SetCandidates(ctx context.Context, requestID string, lock DeliveryLock) error {
+	if lock.AccessScope != AccessScopeFamily && lock.AccessScope != AccessScopeDirect {
+		return fmt.Errorf("update otp request: scope")
+	}
+	if lock.AccessScope != AccessScopeFamily {
+		lock.RecipientKey = ""
+	}
+	baseline, err := marshalPatientIDs(lock.BaselineIDs)
+	if err != nil {
+		return fmt.Errorf("update otp request: %w", err)
+	}
+	excluded, err := marshalPatientIDs(lock.ExcludedIDs)
+	if err != nil {
+		return fmt.Errorf("update otp request: %w", err)
+	}
 	res, err := r.db.ExecContext(ctx, `
 UPDATE otp_requests
-SET code_hash = @hash, candidates = @cand
+SET code_hash = @hash, candidates = @cand,
+    access_scope = @scope, recipient_key = @rkey, recipient_count = @rcnt,
+    baseline_patient_ids = @base, excluded_patient_ids = @excl,
+    candidates_version = 0
 WHERE request_id = @rid AND used_at IS NULL AND verified_at IS NULL`,
 		sql.Named("rid", requestID),
-		sql.Named("hash", codeHash),
-		sql.Named("cand", candidates),
+		sql.Named("hash", lock.CodeHash),
+		sql.Named("cand", lock.CandidatesJSON),
+		sql.Named("scope", lock.AccessScope),
+		sql.Named("rkey", lock.RecipientKey),
+		sql.Named("rcnt", lock.RecipientCount),
+		sql.Named("base", baseline),
+		sql.Named("excl", excluded),
 	)
 	if err != nil {
 		return fmt.Errorf("update otp request: %w", err)
@@ -104,18 +147,25 @@ WHERE request_id = @rid AND used_at IS NULL AND verified_at IS NULL`,
 }
 
 // RewriteLockedCandidates updates the locked address-group candidates after LockAddress.
-// Used for sole-recipient web adult expand (MAX or email) so select-patient ACL matches the chooser.
-// Requires verified_at set, unused row, and issued_delivery max|email; does not change code_hash.
-func (r *Repo) RewriteLockedCandidates(ctx context.Context, requestID, candidates string) error {
+// Family web expand only: access_scope must stay family, recipient_key must match, and
+// candidates_version must be the expected value. The version bumps atomically so a concurrent
+// writer cannot apply a stale expansion. Direct scope is never rewritten into family.
+func (r *Repo) RewriteLockedCandidates(ctx context.Context, requestID, candidates, recipientKey string, expectedVersion int) error {
 	res, err := r.db.ExecContext(ctx, `
 UPDATE otp_requests
-SET candidates = @cand
+SET candidates = @cand, candidates_version = candidates_version + 1
 WHERE request_id = @rid
   AND used_at IS NULL
   AND verified_at IS NOT NULL
+  AND access_scope = @scope
+  AND recipient_key = @rkey
+  AND candidates_version = @ver
   AND LOWER(TRIM(COALESCE(issued_delivery,''))) IN ('max', 'email')`,
 		sql.Named("rid", requestID),
 		sql.Named("cand", candidates),
+		sql.Named("scope", AccessScopeFamily),
+		sql.Named("rkey", recipientKey),
+		sql.Named("ver", expectedVersion),
 	)
 	if err != nil {
 		return fmt.Errorf("rewrite locked otp candidates: %w", err)
@@ -150,16 +200,19 @@ WHERE expires_at < @now
 	return n, nil
 }
 
-func (r *Repo) Get(ctx context.Context, requestID string) (RequestRow, error) {
+const requestSelectCols = `request_id, phone, code_hash, candidates, attempts, expires_at, verified_at, selected_patient, whitelisted, created_at, used_at, format, issued_mode,
+       COALESCE(issued_delivery,''), COALESCE(select_proof_hash,''), select_proof_expires_at,
+       COALESCE(access_scope,''), COALESCE(recipient_key,''), COALESCE(recipient_count,0),
+       COALESCE(baseline_patient_ids,'[]'), COALESCE(excluded_patient_ids,'[]'), COALESCE(candidates_version,0)`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRequest(sc rowScanner) (RequestRow, error) {
 	var row RequestRow
 	var wlInt int
-	err := r.db.QueryRowContext(ctx, `
-SELECT request_id, phone, code_hash, candidates, attempts, expires_at, verified_at, selected_patient, whitelisted, created_at, used_at, format, issued_mode,
-       COALESCE(issued_delivery,''), COALESCE(select_proof_hash,''), select_proof_expires_at
-FROM otp_requests
-WHERE request_id = @rid`,
-		sql.Named("rid", requestID),
-	).Scan(
+	err := sc.Scan(
 		&row.RequestID,
 		&row.Phone,
 		&row.CodeHash,
@@ -176,6 +229,12 @@ WHERE request_id = @rid`,
 		&row.IssuedDelivery,
 		&row.SelectProofHash,
 		&row.SelectProofExpiresAt,
+		&row.AccessScope,
+		&row.RecipientKey,
+		&row.RecipientCount,
+		&row.BaselinePatientIDs,
+		&row.ExcludedPatientIDs,
+		&row.CandidatesVersion,
 	)
 	if err != nil {
 		return RequestRow{}, err
@@ -184,43 +243,27 @@ WHERE request_id = @rid`,
 	return row, nil
 }
 
+func (r *Repo) Get(ctx context.Context, requestID string) (RequestRow, error) {
+	return scanRequest(r.db.QueryRowContext(ctx, `
+SELECT `+requestSelectCols+`
+FROM otp_requests
+WHERE request_id = @rid`,
+		sql.Named("rid", requestID),
+	))
+}
+
 // GetBySelectProof finds a verified, unused request by the one-time select proof hash.
 func (r *Repo) GetBySelectProof(ctx context.Context, proofHash string) (RequestRow, error) {
 	proofHash = strings.TrimSpace(proofHash)
 	if proofHash == "" {
 		return RequestRow{}, sql.ErrNoRows
 	}
-	var row RequestRow
-	var wlInt int
-	err := r.db.QueryRowContext(ctx, `
-SELECT request_id, phone, code_hash, candidates, attempts, expires_at, verified_at, selected_patient, whitelisted, created_at, used_at, format, issued_mode,
-       COALESCE(issued_delivery,''), COALESCE(select_proof_hash,''), select_proof_expires_at
+	return scanRequest(r.db.QueryRowContext(ctx, `
+SELECT `+requestSelectCols+`
 FROM otp_requests
 WHERE select_proof_hash = @h AND used_at IS NULL AND verified_at IS NOT NULL`,
 		sql.Named("h", proofHash),
-	).Scan(
-		&row.RequestID,
-		&row.Phone,
-		&row.CodeHash,
-		&row.CandidatesJSON,
-		&row.Attempts,
-		&row.ExpiresAt,
-		&row.VerifiedAt,
-		&row.SelectedPatient,
-		&wlInt,
-		&row.CreatedAt,
-		&row.UsedAt,
-		&row.Format,
-		&row.IssuedMode,
-		&row.IssuedDelivery,
-		&row.SelectProofHash,
-		&row.SelectProofExpiresAt,
-	)
-	if err != nil {
-		return RequestRow{}, err
-	}
-	row.Whitelisted = wlInt != 0
-	return row, nil
+	))
 }
 
 // SetSelectProof stores a one-time profile-selection proof (hash only — never the plaintext token).
@@ -402,4 +445,31 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func marshalPatientIDs(ids []int64) (string, error) {
+	if ids == nil {
+		ids = []int64{}
+	}
+	b, err := json.Marshal(ids)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ParsePatientIDs decodes a JSON int64 array. Empty text is an empty list.
+func ParsePatientIDs(raw string) ([]int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return []int64{}, nil
+	}
+	var ids []int64
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil, err
+	}
+	if ids == nil {
+		return []int64{}, nil
+	}
+	return ids, nil
 }

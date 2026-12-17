@@ -164,7 +164,7 @@ func TestOTP_Email_WebSelectRejectsStalePhoneMembership(t *testing.T) {
 	// Chooser slot must die when the card no longer matches the OTP phone in MIS.
 	s, lite, sent, sqlMock := otpServiceMock(t, nil)
 	rows := []otpRow{{id: 11, email: "family@example.com"}, {id: 22, email: ""}}
-	expectOTPPatientsN(sqlMock, rows, 2) // request + expand
+	expectOTPPatientsN(sqlMock, rows, 2)                                            // request + expand
 	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "family@example.com"}}, 1) // select: 22 gone
 	s.Config.Auth.Mode = "prod"
 
@@ -182,6 +182,26 @@ func TestOTP_Email_WebSelectRejectsStalePhoneMembership(t *testing.T) {
 	}
 	if tokenCount(t, lite) != 0 {
 		t.Fatal("check=4 token_after_stale")
+	}
+}
+
+func TestOTP_Email_MailboxCountChangeRequiresReauth(t *testing.T) {
+	s, _, sent, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}}, 1)
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 1)
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	code := sent["a@example.com"]
+	if code == "" {
+		t.Fatal("check=2 class=no_code")
+	}
+	if _, err := s.WebOTPVerify(context.Background(), res.RequestID, code, ""); !isCode(err, 401, "OTP_INVALID") {
+		t.Fatalf("check=3 count_reauth class=%s", otpErrClass(err))
 	}
 }
 

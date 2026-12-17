@@ -252,6 +252,24 @@ CREATE TABLE IF NOT EXISTS schedule_call_mark_log (
 	if err := ensureColumn(ctx, db, "otp_requests", "issued_delivery", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureColumn(ctx, db, "otp_requests", "access_scope", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "recipient_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "recipient_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "baseline_patient_ids", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "excluded_patient_ids", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, db, "otp_requests", "candidates_version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_otp_select_proof ON otp_requests(select_proof_hash)`); err != nil {
 		return fmt.Errorf("otp select proof index: %w", err)
 	}

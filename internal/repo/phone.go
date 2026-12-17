@@ -82,6 +82,12 @@ func phoneLikeWhere() string {
 		" OR " + phoneDigitsExpr("RAB_TEL") + " LIKE '%' + @phone + '%'"
 }
 
+// patientNotArchivedSQL keeps soft-archived cards out of phone lookups.
+// ARCHIVE is nullable; the branch archive flags are ints. A card is active only when all three are 0.
+func patientNotArchivedSQL() string {
+	return "ISNULL(ARCHIVE,0)=0 AND ISNULL(ARHIV_KASHIRKA,0)=0 AND ISNULL(ARHIV_KURKINO,0)=0"
+}
+
 func phoneTail(normalized string) string {
 	if len(normalized) > 10 {
 		return normalized[len(normalized)-10:]

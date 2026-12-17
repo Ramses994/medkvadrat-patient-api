@@ -11,10 +11,10 @@ import (
 
 // PilotPatientCard is a read-only PATIENTS card for the dashboard pilot tab.
 type PilotPatientCard struct {
-	PatientID   int64
-	FullName    string
-	BirthYear   int
-	BirthDate   string // YYYY-MM-DD when known
+	PatientID int64
+	FullName  string
+	BirthYear int
+	BirthDate string // YYYY-MM-DD when known
 }
 
 // PilotPhoneByPatientID returns normalized mobile/tel for one card (SELECT only).
@@ -79,7 +79,7 @@ SELECT PATIENTS_ID,
   ISNULL(TEL,''),
   ISNULL(RAB_TEL,'')
 FROM PATIENTS
-WHERE ` + phoneLikeWhere() + `
+WHERE (` + phoneLikeWhere() + `) AND ` + patientNotArchivedSQL() + `
 ORDER BY PATIENTS_ID`
 	rows, err := r.db.QueryContext(ctx, query, sql.Named("phone", phoneTail(normalized)))
 	if err != nil {

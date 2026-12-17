@@ -198,7 +198,7 @@ func (m *mockMaxOTP) snapshotCodes() []string {
 
 func TestOTP_Max_DevDeliversCodeThroughChannelOnly(t *testing.T) {
 	s, _, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}}, 2) // request + family recheck
 	mock := &mockMaxOTP{result: maxbot.DeliverResult{PatientID: 11, UserID: 7}}
 	s.MaxOTP = mock
 	s.Config.Auth.Mode = "dev"
@@ -225,8 +225,7 @@ func TestOTP_Max_DevDeliversCodeThroughChannelOnly(t *testing.T) {
 
 func TestOTP_Max_PilotRandomCodesIndependent(t *testing.T) {
 	s, _, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: ""}})
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: ""}})
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: ""}}, 4) // two requests + two family rechecks
 	mock := &mockMaxOTP{}
 	s.MaxOTP = mock
 	s.Config.Auth = config.AuthConfig{
@@ -263,7 +262,7 @@ func TestOTP_Max_PilotRandomCodesIndependent(t *testing.T) {
 
 func TestOTP_Max_PatientIsolation(t *testing.T) {
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}})
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 2)
 	mock := &mockMaxOTP{result: maxbot.DeliverResult{PatientID: 11, UserID: 7}}
 	s.MaxOTP = mock
 	s.Config.Auth.Mode = "prod"
@@ -302,13 +301,19 @@ func TestOTP_Max_PatientIsolation(t *testing.T) {
 }
 
 func TestOTP_Max_DeliverShrinksBindingCandidates(t *testing.T) {
-	// ListBindings reports [11,22]; delivery confirms only 11. Sole MAX recipient on web
-	// still expands to every MIS card on the phone (family access overrides delivery shrink).
+	// Binding lists [11,22]; delivery confirms only 11. 22 is excluded and must not return.
+	// A minor and an email-less card that were not in the excluded set may still be added.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
-	rows := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
-	expectOTPPatientsN(sqlMock, rows, 3) // request + expand + select
+	child := time.Date(2015, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows := []otpRow{
+		{id: 11, email: "a@example.com"},
+		{id: 22, email: "b@example.com"},
+		{id: 33, email: "", birth: child},
+		{id: 44, email: ""},
+	}
+	expectOTPPatientsN(sqlMock, rows, 3) // request + family recheck + select
 	mock := &mockMaxOTP{
-		bindings: []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11, 22}}},
+		bindings:   []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11, 22}}},
 		deliverIDs: map[int64][]int64{7: {11}},
 	}
 	s.MaxOTP = mock
@@ -326,19 +331,76 @@ func TestOTP_Max_DeliverShrinksBindingCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check=3 class=%s", otpErrClass(err))
 	}
-	if verified.SelectToken == "" || len(verified.Candidates) != 2 {
+	if verified.SelectToken == "" || len(verified.Candidates) != 3 {
 		t.Fatalf("check=4 web_family_n=%d", len(verified.Candidates))
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
-	if !ids[11] || !ids[22] {
-		t.Fatalf("check=5 web_expand_ids n=%d", len(ids))
+	if !ids[11] || ids[22] || !ids[33] || !ids[44] {
+		t.Fatalf("check=5 excluded_restored=%t n=%d", ids[22], len(ids))
 	}
-	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, "")
-	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("check=6 family_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, http.StatusForbidden, "FORBIDDEN") {
+		t.Fatalf("check=6 excluded_select class=%s", otpErrClass(err))
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 33, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 33 {
+		t.Fatalf("check=7 minor_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Max_BindingRevokeRequiresReauth(t *testing.T) {
+	s, _, _, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "a@example.com"}}
+	expectOTPPatientsN(sqlMock, rows, 3) // request + web recheck + mobile recheck
+	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11}}}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 1 {
+		t.Fatalf("check=2 codes_n=%d", len(codes))
+	}
+	mock.mu.Lock()
+	mock.listErr = maxbot.ErrNotLinked
+	mock.mu.Unlock()
+	if _, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], ""); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=3 web_reauth class=%s", otpErrClass(err))
+	}
+	if _, err := s.OTPVerify(context.Background(), res.RequestID, codes[0]); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=4 mobile_reauth class=%s", otpErrClass(err))
+	}
+}
+
+func TestOTP_Max_RecipientCountChangeRequiresReauth(t *testing.T) {
+	s, _, _, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	expectOTPPatientsN(sqlMock, rows, 2) // request + web recheck
+	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11}}}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 1 {
+		t.Fatalf("check=2 codes_n=%d", len(codes))
+	}
+	mock.mu.Lock()
+	mock.bindings = []maxbot.OTPBinding{
+		{UserID: 7, PatientIDs: []int64{11}},
+		{UserID: 8, PatientIDs: []int64{22}},
+	}
+	mock.mu.Unlock()
+	if _, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], ""); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=3 count_reauth class=%s", otpErrClass(err))
 	}
 }
 
