@@ -341,7 +341,9 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		return handler.OTPRequestResult{}, err
 	}
 
-	// Independent confirmation per MAX user_id: unique code + that recipient's cards only.
+	// Freeze recipient count before delivery: every confirmed binding, including later failures.
+	recipientCount := len(bindings)
+	// Independent confirmation per MAX user_id: unique code + that recipient's confirmed cards only.
 	final := make([]otp.AddressGroup, 0, len(bindings))
 	takenCodes := make([]string, 0, len(bindings))
 	var primaryPatient int64
@@ -366,29 +368,44 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 			deliverFailures++
 			continue
 		}
-		bindingIDs := delivered.PatientIDs
-		if len(bindingIDs) == 0 && delivered.PatientID > 0 {
-			bindingIDs = []int64{delivered.PatientID}
-		}
-		allowedSet := map[int64]struct{}{}
+		// Candidates = binding ∩ delivery ∩ adult phone cards. Unexpected delivery expansion rejects the group.
+		bindingSet := make(map[int64]struct{}, len(b.PatientIDs))
 		for _, id := range b.PatientIDs {
-			allowedSet[id] = struct{}{}
+			bindingSet[id] = struct{}{}
 		}
-		cands := make([]otp.CandidatesItem, 0, len(bindingIDs))
-		mismatch := false
-		for _, id := range bindingIDs {
-			if _, ok := allowedSet[id]; !ok {
-				mismatch = true
+		deliveredIDs := delivered.PatientIDs
+		if len(deliveredIDs) == 0 && delivered.PatientID > 0 {
+			deliveredIDs = []int64{delivered.PatientID}
+		}
+		if len(deliveredIDs) == 0 {
+			deliverFailures++
+			continue
+		}
+		expanded := false
+		deliveredSet := make(map[int64]struct{}, len(deliveredIDs))
+		for _, id := range deliveredIDs {
+			if _, ok := bindingSet[id]; !ok {
+				expanded = true
 				break
+			}
+			deliveredSet[id] = struct{}{}
+		}
+		if expanded {
+			deliverFailures++
+			continue
+		}
+		cands := make([]otp.CandidatesItem, 0, len(b.PatientIDs))
+		for _, id := range b.PatientIDs {
+			if _, ok := deliveredSet[id]; !ok {
+				continue
 			}
 			p, ok := byID[id]
 			if !ok {
-				mismatch = true
-				break
+				continue
 			}
 			cands = append(cands, otpCandidateFromPatient(p))
 		}
-		if mismatch || len(cands) == 0 {
+		if len(cands) == 0 {
 			deliverFailures++
 			continue
 		}
@@ -403,10 +420,10 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 	if len(final) == 0 {
 		s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 		if deliverFailures > 0 {
-			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed")
+			s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "failed", "recipients", recipientCount, "deliver_failures", deliverFailures)
 			return handler.OTPRequestResult{}, apperr.New(http.StatusServiceUnavailable, "MAX_UNAVAILABLE", "MAX временно недоступен. Получите код на e-mail.")
 		}
-		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked")
+		s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "not_linked", "recipients", recipientCount)
 		return handler.OTPRequestResult{}, apperr.New(http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX. Войдите по e-mail.")
 	}
 
@@ -417,7 +434,7 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		s.Logger.Error("otp request bind failed", "request_id", reqID, "channel", otpChannelMax, "class", "otp_store")
 		return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 	}
-	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", primaryPatient, "recipients", len(final), "deliver_failures", deliverFailures)
+	s.Logger.Info("otp.send.audit", "channel", "max", "outcome", "sent", "patient_id", primaryPatient, "recipients", recipientCount, "delivered", len(final), "deliver_failures", deliverFailures)
 
 	return handler.OTPRequestResult{
 		RequestID: reqID,
@@ -991,6 +1008,7 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
 		return handler.OTPVerifyResult{}, err
 	}
+	// Candidates stay as locked at LockAddress (binding-scoped). No phone-wide expand.
 	// Mobile keeps one-shot tokens for a single candidate. Web always uses a one-time
 	// select_token so verify never Set-Cookie; cookie is issued only from select-patient.
 	if len(cands) == 1 && client != auth.ClientWeb {

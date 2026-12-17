@@ -15,7 +15,7 @@ func TestOTP_Pilot_WithoutSMTP_UsesPilotDelivery(t *testing.T) {
 	s.Config.SMTP.Host = ""
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if res.Delivery != "pilot" {
@@ -25,7 +25,7 @@ func TestOTP_Pilot_WithoutSMTP_UsesPilotDelivery(t *testing.T) {
 		t.Fatalf("mails=%d", len(sent))
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode); err != nil {
-		t.Fatalf("verify pilot code: %v", err)
+		t.Fatalf("verify_pilot class=%s", otpErrClass(err))
 	}
 }
 
@@ -37,7 +37,7 @@ func TestOTP_Pilot_WithSMTP_SendsUniqueCode(t *testing.T) {
 	s.Config.SMTP.TLSMode = "none"
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	waitOTPMail(s)
 	if res.Delivery != "email" {
@@ -45,11 +45,11 @@ func TestOTP_Pilot_WithSMTP_SendsUniqueCode(t *testing.T) {
 	}
 	code := sent["a@example.com"]
 	if code == "" || code == testPilotCode {
-		t.Fatalf("expected unique mailed code, got empty_or_pilot=%v", code == testPilotCode)
+		t.Fatalf("mailed_code_unique empty_or_pilot=%t", code == testPilotCode)
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, code)
 	if err != nil || verified.Access == "" {
-		t.Fatalf("verify mailed code err=%v access_empty=%v", err, verified.Access == "")
+		t.Fatalf("verify_mailed class=%s access_empty=%t", otpErrClass(err), verified.Access == "")
 	}
 }
 
@@ -148,7 +148,7 @@ func TestOTP_Max_NoAdultCard_DeliveryNone(t *testing.T) {
 	s, _, _ := otpService(t, []otpRow{})
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if res.Delivery != otpDeliveryNone {
 		t.Fatalf("delivery=%q", res.Delivery)
@@ -164,7 +164,7 @@ func TestOTP_Email_NoCard_WithSMTP_DeliveryNone(t *testing.T) {
 	s.Config.SMTP.TLSMode = "none"
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if res.Delivery != otpDeliveryNone {
 		t.Fatalf("delivery=%q", res.Delivery)
@@ -176,6 +176,6 @@ func TestOTP_Max_NotLinked_StillEmailHint(t *testing.T) {
 	s.MaxOTP = &mockMaxOTP{err: maxbot.ErrNotLinked}
 	_, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
 	if !isCode(err, http.StatusNotFound, "MAX_NOT_LINKED") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 }

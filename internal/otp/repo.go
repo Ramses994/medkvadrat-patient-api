@@ -80,11 +80,12 @@ VALUES(@rid, @phone, @hash, @cand, @att, @exp, @ver, @sel, @wl, @fmt, @mode, @de
 }
 
 // SetCandidates replaces the profiles on a request that was created before delivery.
+// Refuses after LockAddress (verified_at set) so rights cannot widen on re-confirm.
 func (r *Repo) SetCandidates(ctx context.Context, requestID, codeHash, candidates string) error {
 	res, err := r.db.ExecContext(ctx, `
 UPDATE otp_requests
 SET code_hash = @hash, candidates = @cand
-WHERE request_id = @rid AND used_at IS NULL`,
+WHERE request_id = @rid AND used_at IS NULL AND verified_at IS NULL`,
 		sql.Named("rid", requestID),
 		sql.Named("hash", codeHash),
 		sql.Named("cand", candidates),

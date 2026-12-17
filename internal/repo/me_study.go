@@ -29,29 +29,57 @@ const studyPDFMaxBytes = 12 << 20
 // Date_Consultation is the consultation/study date; KRN_CREATE_DATE is the fallback.
 const studyListSQLFile = `
 SELECT TOP 100
-  Images_ID,
-  ISNULL(CAST(FileName AS varchar(200)), ''),
+  im.Images_ID,
+  ISNULL(CAST(im.FileName AS varchar(200)), ''),
   CASE
-    WHEN LOWER(ISNULL(FileName, '')) LIKE '%.pdf' THEN 'pdf'
-    WHEN CHARINDEX('.', ISNULL(FileName, '')) = 0 AND LEN(LTRIM(RTRIM(ISNULL(FileName, '')))) > 0 THEN 'pdf'
+    WHEN LOWER(ISNULL(im.FileName, '')) LIKE '%.pdf' THEN 'pdf'
+    WHEN CHARINDEX('.', ISNULL(im.FileName, '')) = 0 AND LEN(LTRIM(RTRIM(ISNULL(im.FileName, '')))) > 0 THEN 'pdf'
     ELSE ''
   END,
-  ISNULL(VIRTUAL_DISKS_ID, 0),
-  Date_Consultation,
-  KRN_CREATE_DATE,
-  ISNULL(CAST(FOLDER AS varchar(400)), '')
-FROM dbo.IMAGES
-WHERE PATIENTS_ID = @pid
-  AND ISNULL(PUBLISHED, 0) = 1
-  AND ISNULL(ExternalFile, 0) = 0
+  ISNULL(im.VIRTUAL_DISKS_ID, 0),
+  im.Date_Consultation,
+  im.KRN_CREATE_DATE,
+  ISNULL(CAST(im.FOLDER AS varchar(400)), '')
+FROM dbo.IMAGES im
+WHERE im.PATIENTS_ID = @pid
+  AND ISNULL(im.PUBLISHED, 0) = 1
+  AND ISNULL(im.ExternalFile, 0) = 0
   AND (
-    LOWER(ISNULL(FileName, '')) LIKE '%.pdf'
+    LOWER(ISNULL(im.FileName, '')) LIKE '%.pdf'
     OR (
-      CHARINDEX('.', ISNULL(FileName, '')) = 0
-      AND LEN(LTRIM(RTRIM(ISNULL(FileName, '')))) > 0
+      CHARINDEX('.', ISNULL(im.FileName, '')) = 0
+      AND LEN(LTRIM(RTRIM(ISNULL(im.FileName, '')))) > 0
     )
   )
-ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC`
+ORDER BY COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) DESC, im.Images_ID DESC`
+
+// studyListSQLFileRubric uses RUBRICS.Name as the EMR catalog label (FOLDER stays path-only for open).
+const studyListSQLFileRubric = `
+SELECT TOP 100
+  im.Images_ID,
+  ISNULL(CAST(im.FileName AS varchar(200)), ''),
+  CASE
+    WHEN LOWER(ISNULL(im.FileName, '')) LIKE '%.pdf' THEN 'pdf'
+    WHEN CHARINDEX('.', ISNULL(im.FileName, '')) = 0 AND LEN(LTRIM(RTRIM(ISNULL(im.FileName, '')))) > 0 THEN 'pdf'
+    ELSE ''
+  END,
+  ISNULL(im.VIRTUAL_DISKS_ID, 0),
+  im.Date_Consultation,
+  im.KRN_CREATE_DATE,
+  ISNULL(CAST(r.Name AS varchar(400)), '')
+FROM dbo.IMAGES im
+LEFT JOIN dbo.RUBRICS r ON r.Rubrics_ID = im.Rubrics_ID
+WHERE im.PATIENTS_ID = @pid
+  AND ISNULL(im.PUBLISHED, 0) = 1
+  AND ISNULL(im.ExternalFile, 0) = 0
+  AND (
+    LOWER(ISNULL(im.FileName, '')) LIKE '%.pdf'
+    OR (
+      CHARINDEX('.', ISNULL(im.FileName, '')) = 0
+      AND LEN(LTRIM(RTRIM(ISNULL(im.FileName, '')))) > 0
+    )
+  )
+ORDER BY COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) DESC, im.Images_ID DESC`
 
 const studyMetaSQLFile = `
 SELECT
@@ -623,8 +651,11 @@ func collectCatalogStudyHits(name string) []studyClassHit {
 	if n == "" {
 		return nil
 	}
+	toks := studyNameTokens(n)
 	var cats []studyClassHit
-	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "кдл") {
+	// Russian cues plus latin RUBRICS labels (lab / kdl) as whole tokens.
+	if strings.Contains(n, "лаб") || strings.Contains(n, "анализ") || strings.Contains(n, "кдл") ||
+		hasStudyToken(toks, "lab") || hasStudyToken(toks, "kdl") {
 		cats = append(cats, studyClassHit{"lab", "КДЛ (Результат исследования)"})
 	}
 	if strings.Contains(n, "ультраз") {
@@ -744,14 +775,32 @@ WHERE c.object_id = OBJECT_ID(N'dbo.IMAGES')`)
 	if err := rows.Err(); err != nil {
 		return unavailableStudySQL(), false
 	}
-	plan, ok := buildStudySQL(cols)
+	plan, ok := buildStudySQL(ctx, db, cols)
 	if !ok {
 		return unavailableStudySQL(), true
 	}
 	return plan, true
 }
 
-func buildStudySQL(cols map[string]string) (studySQL, bool) {
+func imagesHasRubricsCatalog(ctx context.Context, db *sql.DB, cols map[string]string) bool {
+	if _, ok := cols["RUBRICS_ID"]; !ok || db == nil {
+		return false
+	}
+	// Require dbo.RUBRICS with join key + Name (catalog label) before enabling the JOIN plan.
+	var n int
+	err := db.QueryRowContext(ctx, `
+SELECT CASE WHEN EXISTS (
+  SELECT 1
+  FROM sys.columns c
+  WHERE c.object_id = OBJECT_ID(N'dbo.RUBRICS')
+    AND UPPER(c.name) IN (N'RUBRICS_ID', N'NAME')
+  GROUP BY c.object_id
+  HAVING COUNT(DISTINCT UPPER(c.name)) = 2
+) THEN 1 ELSE 0 END`).Scan(&n)
+	return err == nil && n == 1
+}
+
+func buildStudySQL(ctx context.Context, db *sql.DB, cols map[string]string) (studySQL, bool) {
 	if _, ok := cols["IMAGES_ID"]; !ok {
 		return studySQL{}, false
 	}
@@ -780,43 +829,47 @@ func buildStudySQL(cols map[string]string) (studySQL, bool) {
 
 	// Real Medialog stand: FileName + VIRTUAL_DISKS_ID, no IMAGE blob.
 	if fileNameOK && blob == "" {
+		useRubric := imagesHasRubricsCatalog(ctx, db, cols)
 		list := studyListSQLFile
+		if useRubric {
+			list = studyListSQLFileRubric
+		}
 		meta := studyMetaSQLFile
 		if folderOK {
 			// On-disk layout is FOLDER + FileName (FOLDER already ends with separator).
 			meta = studyMetaSQLFileWithFolder
-		} else {
-			list = strings.ReplaceAll(list, "ISNULL(CAST(FOLDER AS varchar(400)), '')", "CAST('' AS varchar(400))")
+		} else if !useRubric {
+			list = strings.ReplaceAll(list, "ISNULL(CAST(im.FOLDER AS varchar(400)), '')", "CAST('' AS varchar(400))")
 		}
 		if !externalOK {
 			// Same policy for list and meta: do not reference a missing column.
-			list = strings.ReplaceAll(list, "AND ISNULL(ExternalFile, 0) = 0\n", "")
+			list = strings.ReplaceAll(list, "AND ISNULL(im.ExternalFile, 0) = 0\n", "")
 			meta = strings.ReplaceAll(meta, "CAST(ISNULL(ExternalFile, 0) AS int)", "CAST(0 AS int)")
 		}
 		if !diskOK {
-			list = strings.ReplaceAll(list, ",\n  ISNULL(VIRTUAL_DISKS_ID, 0)", ",\n  CAST(0 AS int)")
+			list = strings.ReplaceAll(list, ",\n  ISNULL(im.VIRTUAL_DISKS_ID, 0)", ",\n  CAST(0 AS int)")
 			meta = strings.ReplaceAll(meta, "ISNULL(VIRTUAL_DISKS_ID, 0)", "CAST(0 AS int)")
 		}
 		_, consultOK := cols["DATE_CONSULTATION"]
 		_, createOK := cols["KRN_CREATE_DATE"]
-		consultExpr := "Date_Consultation"
-		createExpr := "KRN_CREATE_DATE"
+		consultExpr := "im.Date_Consultation"
+		createExpr := "im.KRN_CREATE_DATE"
 		if !consultOK {
 			consultExpr = "CAST(NULL AS datetime)"
 		}
 		if !createOK {
 			createExpr = "CAST(NULL AS datetime)"
 		}
-		list = strings.ReplaceAll(list, "Date_Consultation,\n  KRN_CREATE_DATE", consultExpr+",\n  "+createExpr)
+		list = strings.ReplaceAll(list, "im.Date_Consultation,\n  im.KRN_CREATE_DATE", consultExpr+",\n  "+createExpr)
 		if consultOK || createOK {
 			list = strings.ReplaceAll(list,
-				"ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC",
-				"ORDER BY COALESCE("+consultExpr+", "+createExpr+") DESC, Images_ID DESC",
+				"ORDER BY COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) DESC, im.Images_ID DESC",
+				"ORDER BY COALESCE("+consultExpr+", "+createExpr+") DESC, im.Images_ID DESC",
 			)
 		} else {
 			list = strings.ReplaceAll(list,
-				"ORDER BY COALESCE(Date_Consultation, KRN_CREATE_DATE) DESC, Images_ID DESC",
-				"ORDER BY Images_ID DESC",
+				"ORDER BY COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) DESC, im.Images_ID DESC",
+				"ORDER BY im.Images_ID DESC",
 			)
 		}
 		return studySQL{list: list, meta: meta, mode: studyModeFile}, true

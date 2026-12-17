@@ -20,7 +20,7 @@ func TestOTP_OldFormatPendingIsRefused(t *testing.T) {
 
 	_, err := s.OTPVerify(context.Background(), "old-pending", "123456")
 	if !isCode(err, 401, "OTP_EXPIRED") || errMessage(err) != "Код устарел, запросите новый" {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 0 {
 		t.Fatalf("tokens=%d", n)
@@ -35,11 +35,11 @@ func TestOTP_OldFormatSelectedIsRefused(t *testing.T) {
 	for _, id := range []int64{11, 22} {
 		// Old rows have no select_proof — selection by legacy request id is refused.
 		if _, err := s.OTPSelectPatient(context.Background(), "old-selected", id); !isCode(err, 401, "OTP_INVALID") {
-			t.Fatalf("select %d err=%v", id, err)
+			t.Fatalf("select id=%d class=%s", id, otpErrClass(err))
 		}
 	}
 	if _, err := s.OTPVerify(context.Background(), "old-selected", "123456"); !isCode(err, 401, "OTP_EXPIRED") {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	if n := tokenCount(t, lite); n != 0 {
 		t.Fatalf("tokens=%d", n)
@@ -53,7 +53,7 @@ func TestOTP_EmailCaseBeforeAtIsAnotherAddress(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if len(sent) != 2 || sent["Ivan@Mail.ru"] == "" || sent["ivan@mail.ru"] == "" || sent["Ivan@Mail.ru"] == sent["ivan@mail.ru"] {
 		t.Fatalf("mails=%d, each address needs its own code", len(sent))
@@ -77,7 +77,7 @@ func TestOTP_EmailDomainCaseIsSameAddress(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if len(sent) != 1 {
 		t.Fatalf("mails=%d", len(sent))
@@ -88,7 +88,7 @@ func TestOTP_EmailDomainCaseIsSameAddress(t *testing.T) {
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, code)
 	if err != nil || verified.Access != "" || len(verified.Candidates) != 2 || tokenCount(t, lite) != 0 {
-		t.Fatalf("verify err=%v candidates=%d", err, len(verified.Candidates))
+		t.Fatalf("verify class=%s candidates=%d", otpErrClass(err), len(verified.Candidates))
 	}
 }
 
@@ -109,7 +109,7 @@ func TestOTP_CodesInOneRequestDiffer(t *testing.T) {
 
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if sent["a@example.com"] != "111111" || sent["b@example.com"] != "222222" || sent["c@example.com"] != "333333" {
 		t.Fatal("codes in one request must differ")
@@ -129,7 +129,7 @@ func TestOTP_AmbiguousCodeIsRefused(t *testing.T) {
 	}
 	cands, err := json.Marshal(groups)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	err = otp.NewRepo(lite).Create(context.Background(), otp.RequestRow{
 		RequestID:      "twin",
@@ -141,18 +141,18 @@ func TestOTP_AmbiguousCodeIsRefused(t *testing.T) {
 		IssuedMode:     "prod",
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 
 	if _, err := s.OTPVerify(context.Background(), "twin", "123456"); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("verify err=%v", err)
+		t.Fatalf("verify class=%s", otpErrClass(err))
 	}
 	row, err := otp.NewRepo(lite).Get(context.Background(), "twin")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if row.Attempts != 1 || row.VerifiedAt.Valid || tokenCount(t, lite) != 0 {
-		t.Fatalf("attempts=%d verified=%v tokens=%d", row.Attempts, row.VerifiedAt.Valid, tokenCount(t, lite))
+		t.Fatalf("attempts=%d verified=%t tokens=%d", row.Attempts, row.VerifiedAt.Valid, tokenCount(t, lite))
 	}
 }
 
@@ -163,10 +163,10 @@ func TestOTP_PilotOutsideWhitelistIsRefused(t *testing.T) {
 
 	res, err := requestOTP(s)
 	if !isCode(err, 403, "PILOT_ONLY") || errMessage(err) != "Личный кабинет пока недоступен" {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("medialog queried: %v", err)
+		t.Fatalf("medialog_queried class=%s", otpErrClass(err))
 	}
 	if len(sent) != 0 || res.RequestID != "" || otpRowCount(t, lite) != 0 {
 		t.Fatalf("mails=%d rows=%d", len(sent), otpRowCount(t, lite))
@@ -182,25 +182,25 @@ func TestOTP_PilotSeveralAddressesOffersPhoneScopedChooser(t *testing.T) {
 
 	res, err := requestOTP(s)
 	if err != nil || res.RequestID == "" || len(sent) != 0 {
-		t.Fatalf("err=%v mails=%d", err, len(sent))
+		t.Fatalf("class=%s mails=%d", otpErrClass(err), len(sent))
 	}
 	verified, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode)
 	if err != nil || verified.SelectToken == "" || verified.Access != "" {
-		t.Fatalf("verify err=%v access_empty=%v select=%v", err, verified.Access == "", verified.SelectToken != "")
+		t.Fatalf("verify class=%s access_empty=%t select=%t", otpErrClass(err), verified.Access == "", verified.SelectToken != "")
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
 	if len(ids) != 2 || !ids[11] || !ids[22] {
-		t.Fatalf("candidates=%v", ids)
+		t.Fatalf("ids_n=%d has11=%t has22=%t", len(ids), ids[11], ids[22])
 	}
 	if n := tokenCount(t, lite); n != 0 {
 		t.Fatalf("tokens=%d", n)
 	}
 	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
+		t.Fatalf("select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
 	}
 }
 
@@ -208,10 +208,10 @@ func TestOTP_ProdHidesTheCode(t *testing.T) {
 	s, _, sent := otpService(t, []otpRow{{id: 11, email: "a@example.com"}})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if sent["a@example.com"] == "" || res.RequestID == "" {
-		t.Fatalf("prod must deliver through the channel only: mailed=%v", sent["a@example.com"] != "")
+		t.Fatalf("prod_channel_only mailed=%t", sent["a@example.com"] != "")
 	}
 }
 
@@ -220,20 +220,20 @@ func TestOTP_DevDeliversCodeThroughChannelOnly(t *testing.T) {
 	s.Config.Auth.Mode = "dev"
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if sent["a@example.com"] == "" || res.RequestID == "" {
 		t.Fatal("dev mode must still deliver the code through the channel")
 	}
 	body, err := json.Marshal(res)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if strings.Contains(string(body), "dev_code") || strings.Contains(string(body), sent["a@example.com"]) {
-		t.Fatalf("HTTP OTP response must not carry the code: %s", body)
+		t.Fatal("http_body_leaks_code")
 	}
 	if _, err := s.OTPVerify(context.Background(), res.RequestID, sent["a@example.com"]); err != nil {
-		t.Fatalf("verify with channel code: %v", err)
+		t.Fatalf("verify_channel class=%s", otpErrClass(err))
 	}
 }
 
@@ -251,7 +251,7 @@ INSERT INTO otp_requests(request_id, phone, code_hash, candidates, attempts, exp
 VALUES(?, ?, ?, ?, 0, ?, ?, ?)`,
 		id, "79990000000", hash, cands, time.Now().Add(5*time.Minute).UTC(), ver, sel)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 }
 
@@ -259,7 +259,7 @@ func otpRowCount(t *testing.T, db *sql.DB) int {
 	t.Helper()
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM otp_requests`).Scan(&n); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	return n
 }

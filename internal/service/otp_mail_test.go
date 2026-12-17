@@ -43,8 +43,11 @@ func TestOTPMail_QueueFullOnlyLogs(t *testing.T) {
 		t.Fatal("expected queue_full errors")
 	}
 	log := out.String()
-	if !strings.Contains(log, "code=queue_full") || !strings.Contains(log, "request_id=req") || strings.Contains(log, "@") {
-		t.Fatalf("log:\n%s", log)
+	hasQueue := strings.Contains(log, "code=queue_full")
+	hasReq := strings.Contains(log, "request_id=req")
+	addrLeak := strings.Contains(log, "@")
+	if !hasQueue || !hasReq || addrLeak {
+		t.Fatalf("check=1 class=queue_full_log queue=%t req=%t addr_leak=%t", hasQueue, hasReq, addrLeak)
 	}
 }
 
@@ -62,13 +65,13 @@ func TestOTPMail_StopDrainsQueue(t *testing.T) {
 			recipients: []otpMailRecipient{{email: "a@example.com", code: "123456"}},
 			expiresAt:  time.Now().Add(time.Hour),
 		}); err != nil {
-			t.Fatal(err)
+			t.Fatalf("class=%s", otpErrClass(err))
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := s.StopOTPMail(ctx); err != nil || sentN.Load() != 6 {
-		t.Fatalf("err=%v sent=%d", err, sentN.Load())
+		t.Fatalf("class=%s sent=%d", otpErrClass(err), sentN.Load())
 	}
 }
 
@@ -84,12 +87,12 @@ func TestOTPMail_StopGivesUpAtShutdownTimeout(t *testing.T) {
 		recipients: []otpMailRecipient{{email: "a@example.com", code: "123456"}},
 		expiresAt:  time.Now().Add(time.Hour),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if err := s.StopOTPMail(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	close(release)
 }
@@ -124,14 +127,18 @@ func TestOTPMail_ExpiredRequestIsNotSent(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if len(sent) != 2 || strings.Contains(strings.Join(sent, ","), "333333") {
-		t.Fatalf("sent=%v", sent)
+		t.Fatalf("sent_n=%d bad_pilot=%t", len(sent), strings.Contains(strings.Join(sent, ","), "333333"))
 	}
 	log := out.String()
-	if !strings.Contains(log, "otp email skipped") || !strings.Contains(log, "reason=expired") || !strings.Contains(log, "request_id=late") {
-		t.Fatalf("log:\n%s", log)
+	hasSkip := strings.Contains(log, "otp email skipped")
+	hasExpired := strings.Contains(log, "reason=expired")
+	hasLate := strings.Contains(log, "request_id=late")
+	if !hasSkip || !hasExpired || !hasLate {
+		t.Fatalf("check=1 class=expired_skip_log skip=%t expired=%t late=%t", hasSkip, hasExpired, hasLate)
 	}
-	if strings.Contains(log, "@") || strings.Contains(log, "333333") {
-		t.Fatalf("address or code in log:\n%s", log)
+	addrOrCodeLeak := strings.Contains(log, "@") || strings.Contains(log, "333333")
+	if addrOrCodeLeak {
+		t.Fatalf("check=2 class=pii_in_log found=%t", true)
 	}
 }
 
@@ -145,7 +152,7 @@ func TestOTPMail_RequestExpiresAtCodeTTL(t *testing.T) {
 	otpMailNow = func() time.Time { return time.Now().Add(301 * time.Second) }
 	t.Cleanup(func() { otpMailNow = time.Now })
 	if _, err := requestOTP(s); !isCode(err, http.StatusServiceUnavailable, "EMAIL_UNAVAILABLE") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if sentN != 0 {
 		t.Fatalf("letter sent after the code TTL: %d", sentN)
@@ -157,11 +164,11 @@ func TestOTP_SessionEndsWhenModeChanges(t *testing.T) {
 	pilotMode(s)
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	tok, err := s.OTPVerify(context.Background(), res.RequestID, testPilotCode)
 	if err != nil || tok.Access == "" || tok.Refresh == "" {
-		t.Fatalf("login err=%v", err)
+		t.Fatalf("login class=%s", otpErrClass(err))
 	}
 
 	if code := patientStatus(s, "prod", tok.Access); code != http.StatusUnauthorized {
@@ -169,7 +176,7 @@ func TestOTP_SessionEndsWhenModeChanges(t *testing.T) {
 	}
 	s.Config.Auth.Mode = "prod"
 	if _, err := s.Refresh(context.Background(), tok.Refresh); !isCode(err, 401, "UNAUTHORIZED") {
-		t.Fatalf("refresh in prod err=%v", err)
+		t.Fatalf("refresh_prod class=%s", otpErrClass(err))
 	}
 
 	s.Config.Auth.Mode = "pilot"
@@ -177,7 +184,7 @@ func TestOTP_SessionEndsWhenModeChanges(t *testing.T) {
 		t.Fatalf("access in pilot: %d", code)
 	}
 	if _, err := s.Refresh(context.Background(), tok.Refresh); err != nil {
-		t.Fatalf("refresh in pilot err=%v", err)
+		t.Fatalf("refresh_pilot class=%s", otpErrClass(err))
 	}
 }
 
@@ -187,21 +194,21 @@ func TestOTP_TokensWithoutModeAreRefused(t *testing.T) {
 	now := time.Now()
 	access, err := auth.IssueAccess(secret, "test", 11, "", "", time.Hour, now)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if code := patientStatus(s, "prod", access); code != http.StatusUnauthorized {
 		t.Fatalf("access without mode: %d", code)
 	}
 	refresh, err := auth.IssueRefresh(secret, "test", 11, "legacy", time.Hour, now)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if _, err := lite.Exec(`INSERT INTO refresh_tokens(jti, patient_id, token_hash, expires_at) VALUES(?, ?, ?, ?)`,
 		"legacy", 11, auth.HashToken(refresh), now.Add(time.Hour).UTC()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("class=%s", otpErrClass(err))
 	}
 	if _, err := s.Refresh(context.Background(), refresh); !errors.Is(err, apperr.ErrUnauthorized) {
-		t.Fatalf("refresh without mode err=%v", err)
+		t.Fatalf("refresh_nomode class=%s", otpErrClass(err))
 	}
 }
 
