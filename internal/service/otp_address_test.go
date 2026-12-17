@@ -406,20 +406,8 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 	}
 	t.Cleanup(func() { _ = mssql.Close() })
 	if rows != nil {
-		rr := sqlmock.NewRows([]string{
-			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "POCHTA", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
-		})
-		adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
-		for _, row := range rows {
-			birth := any(adultBirth)
-			if row.noDefault {
-				birth = row.birth
-			} else if row.birth != nil {
-				birth = row.birth
-			}
-			rr.AddRow(row.id, "Profile", "", "", row.pochta, row.email, birth, 0, 0, "79990000000", "", "")
-		}
-		mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
+		// Spare identical PATIENTS lookups for request + optional web expand + select membership re-check.
+		expectOTPPatientsN(mock, rows, 8)
 	}
 
 	lite, err := sql.Open("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared")
