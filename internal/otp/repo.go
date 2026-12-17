@@ -103,6 +103,33 @@ WHERE request_id = @rid AND used_at IS NULL AND verified_at IS NULL`,
 	return nil
 }
 
+// RewriteLockedCandidates updates the locked address-group candidates after LockAddress.
+// Used for sole-recipient web adult expand (MAX or email) so select-patient ACL matches the chooser.
+// Requires verified_at set, unused row, and issued_delivery max|email; does not change code_hash.
+func (r *Repo) RewriteLockedCandidates(ctx context.Context, requestID, candidates string) error {
+	res, err := r.db.ExecContext(ctx, `
+UPDATE otp_requests
+SET candidates = @cand
+WHERE request_id = @rid
+  AND used_at IS NULL
+  AND verified_at IS NOT NULL
+  AND LOWER(TRIM(COALESCE(issued_delivery,''))) IN ('max', 'email')`,
+		sql.Named("rid", requestID),
+		sql.Named("cand", candidates),
+	)
+	if err != nil {
+		return fmt.Errorf("rewrite locked otp candidates: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rewrite locked otp candidates: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("rewrite locked otp candidates: missing")
+	}
+	return nil
+}
+
 func (r *Repo) Delete(ctx context.Context, requestID string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM otp_requests WHERE request_id = @rid`, sql.Named("rid", requestID))
 	return err

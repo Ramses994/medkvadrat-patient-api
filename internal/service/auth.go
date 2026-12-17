@@ -1008,7 +1008,14 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
 		return handler.OTPVerifyResult{}, err
 	}
-	// Candidates stay as locked at LockAddress (binding-scoped). No phone-wide expand.
+	// Web + sole recipient (one MAX binding or one email mailbox on the phone): expand
+	// chooser to every adult card on the phone. Multiple independent recipients keep
+	// binding/mailbox-scoped candidates (mutual forbid). Mobile stays on the confirmed group.
+	if client == auth.ClientWeb {
+		if expanded, ok := s.expandSoleRecipientWebCandidates(ctx, requestID, phone, cands); ok {
+			cands = expanded
+		}
+	}
 	// Mobile keeps one-shot tokens for a single candidate. Web always uses a one-time
 	// select_token so verify never Set-Cookie; cookie is issued only from select-patient.
 	if len(cands) == 1 && client != auth.ClientWeb {
@@ -1065,6 +1072,81 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 		})
 	}
 	return handler.OTPVerifyResult{SelectToken: plain, Candidates: out}, nil
+}
+
+// expandSoleRecipientWebCandidates rewrites a sole locked address group to every adult card on the phone
+// and persists it so select-patient ACL matches the chooser. Returns ok=false when expand does not apply.
+// MAX: sole recipient re-checked via ListBindings (partial-deliver survivor among several bindings must not expand).
+// Email: sole mailbox re-checked via groupOTPProfiles (multi-mailbox phones keep mutual forbid).
+func (s *Services) expandSoleRecipientWebCandidates(ctx context.Context, requestID, phone string, cands []otp.CandidatesItem) ([]otp.CandidatesItem, bool) {
+	otpRepo := otp.NewRepo(s.SQLite)
+	row, err := otpRepo.Get(ctx, requestID)
+	if err != nil {
+		return nil, false
+	}
+	delivery := strings.ToLower(strings.TrimSpace(row.IssuedDelivery))
+	if delivery != "max" && delivery != "email" {
+		return nil, false
+	}
+	groups, err := otp.DecodeAddresses(row)
+	if err != nil || len(groups) != 1 {
+		return nil, false
+	}
+	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
+	if err != nil {
+		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", delivery)
+		return nil, false
+	}
+	pats = repo.FilterAdultOTPPatients(pats, time.Now())
+	if len(pats) == 0 {
+		return nil, false
+	}
+	switch delivery {
+	case "max":
+		allowed := make([]int64, 0, len(pats))
+		for _, p := range pats {
+			allowed = append(allowed, p.PatientID)
+		}
+		bindings, bindErr := s.listMaxOTPBindings(ctx, phone, allowed)
+		if bindErr != nil || len(bindings) != 1 {
+			return nil, false
+		}
+	case "email":
+		// Count independent mailboxes on the phone; expand only when exactly one deliverable mailbox exists.
+		if len(groupOTPProfiles(pats, false)) != 1 {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	expanded := make([]otp.CandidatesItem, 0, len(pats))
+	for _, p := range pats {
+		expanded = append(expanded, otpCandidateFromPatient(p))
+	}
+	// Same adults already listed — nothing to rewrite.
+	if len(expanded) == len(cands) {
+		same := true
+		have := map[int64]struct{}{}
+		for _, c := range cands {
+			have[c.PatientID] = struct{}{}
+		}
+		for _, c := range expanded {
+			if _, ok := have[c.PatientID]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			return expanded, true
+		}
+	}
+	groups[0].Candidates = expanded
+	candJSON, merr := json.Marshal(groups)
+	if merr != nil || otpRepo.RewriteLockedCandidates(ctx, requestID, string(candJSON)) != nil {
+		s.Logger.Error("otp request expand failed", "request_id", requestID, "channel", delivery, "class", "otp_store")
+		return nil, false
+	}
+	return expanded, true
 }
 
 func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requestID string, patientID int64, phone, previousRefresh, proofHash string) (handler.Tokens, error) {
