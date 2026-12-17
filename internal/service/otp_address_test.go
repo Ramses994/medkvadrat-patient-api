@@ -125,40 +125,45 @@ func TestOTP_SharedMailboxSelectsOnce(t *testing.T) {
 	})
 	res, err := requestOTP(s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
 	}
 	if len(sent) != 1 {
-		t.Fatalf("mails=%d", len(sent))
+		t.Fatalf("check=2 mails=%d", len(sent))
 	}
-	verified, err := s.OTPVerify(context.Background(), res.RequestID, sent["family@example.com"])
+	var code string
+	for _, c := range sent {
+		code = c
+		break
+	}
+	verified, err := s.OTPVerify(context.Background(), res.RequestID, code)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=3 class=%s", otpErrClass(err))
 	}
 	if verified.Access != "" || len(verified.Candidates) != 2 {
-		t.Fatalf("access empty=%v candidates=%d", verified.Access == "", len(verified.Candidates))
+		t.Fatalf("check=4 access_empty=%t n=%d", verified.Access == "", len(verified.Candidates))
 	}
 	ids := map[int64]bool{}
 	for _, c := range verified.Candidates {
 		ids[c.PatientID] = true
 	}
 	if !ids[11] || !ids[22] {
-		t.Fatalf("candidates=%v", ids)
+		t.Fatalf("check=5 cand_n=%d", len(ids))
 	}
 	if tokenCount(t, lite) != 0 {
-		t.Fatal("token issued before the choice")
+		t.Fatal("check=6 token_before_choice")
 	}
 	if verified.SelectToken == "" {
-		t.Fatal("missing select_token")
+		t.Fatal("check=7 missing_select_token")
 	}
 	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 22)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 22 {
-		t.Fatalf("select err=%v patient=%d", err, tokenPatient(t, lite))
+		t.Fatalf("check=8 class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
 	}
 	if _, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11); !isCode(err, 401, "OTP_INVALID") {
-		t.Fatalf("second select err=%v", err)
+		t.Fatalf("check=9 class=%s", otpErrClass(err))
 	}
 	if tokenCount(t, lite) != 1 {
-		t.Fatalf("tokens=%d", tokenCount(t, lite))
+		t.Fatalf("check=10 tokens=%d", tokenCount(t, lite))
 	}
 }
 

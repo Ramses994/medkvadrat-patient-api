@@ -44,6 +44,7 @@ type deliverBody struct {
 	Phone             string  `json:"phone"`
 	Code              string  `json:"code"`
 	TTLSeconds        int     `json:"ttl_seconds"`
+	UserID            int64   `json:"user_id"`
 	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
 }
 
@@ -150,11 +151,13 @@ func (c *Client) ListBindings(ctx context.Context, phone string, allowedPatientI
 	}
 }
 
-// Deliver sends the OTP to confirmed MAX binding(s) for phone among allowed patients.
-// Callers that need independent confirmations per user_id must pass one recipient's
-// patient IDs and a unique code (see ListBindings).
-func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int, allowedPatientIDs []int64) (DeliverResult, error) {
+// Deliver sends the OTP to one confirmed MAX user among allowed patients.
+// userID is mandatory and must match a verified binding for phone ∩ allowedPatientIDs.
+func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int, userID int64, allowedPatientIDs []int64) (DeliverResult, error) {
 	if c == nil || strings.TrimSpace(c.BaseURL) == "" || strings.TrimSpace(c.Token) == "" {
+		return DeliverResult{}, ErrUnavailable
+	}
+	if userID <= 0 {
 		return DeliverResult{}, ErrUnavailable
 	}
 	httpClient := c.HTTP
@@ -165,6 +168,7 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 		Phone:             phone,
 		Code:              code,
 		TTLSeconds:        ttlSeconds,
+		UserID:            userID,
 		AllowedPatientIDs: allowedPatientIDs,
 	})
 	if err != nil {
@@ -192,6 +196,9 @@ func (c *Client) Deliver(ctx context.Context, phone, code string, ttlSeconds int
 	case http.StatusOK:
 		var env okEnvelope
 		if err := json.Unmarshal(raw, &env); err != nil || !env.Success || env.Data == nil || !env.Data.Delivered || env.Data.PatientID <= 0 {
+			return DeliverResult{}, ErrUnavailable
+		}
+		if env.Data.UserID != userID {
 			return DeliverResult{}, ErrUnavailable
 		}
 		ids := normalizeDeliverPatientIDs(env.Data.PatientID, env.Data.PatientIDs)

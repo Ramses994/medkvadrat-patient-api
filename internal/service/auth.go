@@ -343,16 +343,26 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 
 	// Independent confirmation per MAX user_id: unique code + that recipient's cards only.
 	final := make([]otp.AddressGroup, 0, len(bindings))
+	takenCodes := make([]string, 0, len(bindings))
 	var primaryPatient int64
 	deliverFailures := 0
 	for _, b := range bindings {
-		code, cerr := uniqueOTPCode(nil)
+		if b.UserID <= 0 || len(b.PatientIDs) == 0 {
+			deliverFailures++
+			continue
+		}
+		code, cerr := uniqueOTPCode(takenCodes)
 		if cerr != nil {
 			s.cleanupMaxOTPFailure(ctx, reqID, reservationID)
 			return handler.OTPRequestResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		}
-		delivered, deliverErr := s.deliverMaxOTP(ctx, phone, code, ttl, b.PatientIDs)
+		takenCodes = append(takenCodes, code)
+		delivered, deliverErr := s.deliverMaxOTP(ctx, phone, code, ttl, b.UserID, b.PatientIDs)
 		if deliverErr != nil {
+			deliverFailures++
+			continue
+		}
+		if delivered.UserID != b.UserID {
 			deliverFailures++
 			continue
 		}
@@ -360,15 +370,25 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 		if len(bindingIDs) == 0 && delivered.PatientID > 0 {
 			bindingIDs = []int64{delivered.PatientID}
 		}
+		allowedSet := map[int64]struct{}{}
+		for _, id := range b.PatientIDs {
+			allowedSet[id] = struct{}{}
+		}
 		cands := make([]otp.CandidatesItem, 0, len(bindingIDs))
+		mismatch := false
 		for _, id := range bindingIDs {
+			if _, ok := allowedSet[id]; !ok {
+				mismatch = true
+				break
+			}
 			p, ok := byID[id]
 			if !ok {
-				continue
+				mismatch = true
+				break
 			}
 			cands = append(cands, otpCandidateFromPatient(p))
 		}
-		if len(cands) == 0 {
+		if mismatch || len(cands) == 0 {
 			deliverFailures++
 			continue
 		}
@@ -414,11 +434,11 @@ func (s *Services) listMaxOTPBindings(ctx context.Context, phone string, allowed
 	return s.MaxOTP.ListBindings(ctx, phone, allowed)
 }
 
-func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, allowed []int64) (maxbot.DeliverResult, error) {
+func (s *Services) deliverMaxOTP(ctx context.Context, phone, code string, ttl int, userID int64, allowed []int64) (maxbot.DeliverResult, error) {
 	if s.MaxOTP == nil {
 		return maxbot.DeliverResult{}, maxbot.ErrUnavailable
 	}
-	return s.MaxOTP.Deliver(ctx, phone, code, ttl, allowed)
+	return s.MaxOTP.Deliver(ctx, phone, code, ttl, userID, allowed)
 }
 
 func (s *Services) deleteOTPRequestBestEffort(parent context.Context, requestID, channel string) {

@@ -66,7 +66,7 @@ func (m *mockMaxOTP) ListBindings(_ context.Context, _ string, allowed []int64) 
 	return []maxbot.OTPBinding{{UserID: uid, PatientIDs: ids}}, nil
 }
 
-func (m *mockMaxOTP) Deliver(ctx context.Context, phone, code string, ttl int, allowed []int64) (maxbot.DeliverResult, error) {
+func (m *mockMaxOTP) Deliver(ctx context.Context, phone, code string, ttl int, userID int64, allowed []int64) (maxbot.DeliverResult, error) {
 	m.mu.Lock()
 	m.calls++
 	m.lastPh = phone
@@ -98,14 +98,17 @@ func (m *mockMaxOTP) Deliver(ctx context.Context, phone, code string, ttl int, a
 	if err != nil {
 		return maxbot.DeliverResult{}, err
 	}
-	for _, b := range bindings {
-		if !otpAllowedOverlap(b.PatientIDs, allowed) {
-			continue
+	if userID <= 0 {
+		return maxbot.DeliverResult{}, maxbot.ErrUnavailable
+	}
+	if failUsers != nil {
+		if ferr, ok := failUsers[userID]; ok {
+			return maxbot.DeliverResult{}, ferr
 		}
-		if failUsers != nil {
-			if ferr, ok := failUsers[b.UserID]; ok {
-				return maxbot.DeliverResult{}, ferr
-			}
+	}
+	for _, b := range bindings {
+		if b.UserID != userID || !otpAllowedOverlap(b.PatientIDs, allowed) {
+			continue
 		}
 		ids := otpIntersectIDs(b.PatientIDs, allowed)
 		if len(ids) == 0 {
@@ -113,11 +116,15 @@ func (m *mockMaxOTP) Deliver(ctx context.Context, phone, code string, ttl int, a
 		}
 		return maxbot.DeliverResult{PatientID: ids[0], PatientIDs: ids, UserID: b.UserID}, nil
 	}
+	if res.UserID != 0 && res.UserID != userID {
+		return maxbot.DeliverResult{}, maxbot.ErrNotLinked
+	}
 	if res.PatientID == 0 && len(allowed) > 0 {
 		res.PatientID = allowed[0]
-		if res.UserID == 0 {
-			res.UserID = 1
-		}
+		res.UserID = userID
+	}
+	if res.UserID == 0 {
+		res.UserID = userID
 	}
 	if len(res.PatientIDs) == 0 && res.PatientID > 0 {
 		res.PatientIDs = otpIntersectIDs([]int64{res.PatientID}, allowed)
@@ -640,6 +647,47 @@ func TestOTP_Max_PartialDeliverBindings(t *testing.T) {
 	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, "")
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
 		t.Fatalf("check=6 ok_binding class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Max_TwoUsersSameCard_PartialDeliver(t *testing.T) {
+	// Two MAX users confirmed on the same adult card — independent codes; partial keeps the other.
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{
+		{UserID: 1, PatientIDs: []int64{11}},
+		{UserID: 2, PatientIDs: []int64{11}},
+	}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 2 || codes[0] == codes[1] || mock.callCount() != 2 {
+		t.Fatalf("check=2 codes_n=%d delivers=%d", len(codes), mock.callCount())
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil || len(verified.Candidates) != 1 || verified.Candidates[0].PatientID != 11 {
+		t.Fatalf("check=3 class=%s n=%d", otpErrClass(err), len(verified.Candidates))
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
+		t.Fatalf("check=4 class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+
+	expectOTPPatients(sqlMock, []otpRow{{id: 11, email: "a@example.com"}})
+	mock.failUsers = map[int64]error{2: maxbot.ErrUnavailable}
+	res2, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=5 class=%s", otpErrClass(err))
+	}
+	codes2 := mock.snapshotCodes()
+	verified2, err := s.WebOTPVerify(context.Background(), res2.RequestID, codes2[len(codes2)-2], "")
+	if err != nil || len(verified2.Candidates) != 1 || verified2.Candidates[0].PatientID != 11 {
+		t.Fatalf("check=6 class=%s n=%d", otpErrClass(err), len(verified2.Candidates))
 	}
 }
 
