@@ -21,7 +21,7 @@ func init() {
 }
 
 func TestBuildStudySQL_FileNameSchema(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
+	plan, ok := buildStudySQL(context.Background(), nil, map[string]string{
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar",
 		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
@@ -37,7 +37,7 @@ func TestBuildStudySQL_FileNameSchema(t *testing.T) {
 			t.Fatalf("classic column %q must not appear for the file schema", forbidden)
 		}
 	}
-	if !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") || !strings.Contains(plan.list, "ExternalFile") {
+	if !strings.Contains(plan.list, "ISNULL(im.PUBLISHED, 0) = 1") || !strings.Contains(plan.list, "ExternalFile") {
 		t.Fatal("publication and ExternalFile filters stay")
 	}
 	if !strings.Contains(plan.meta, "FileName") || plan.pdf != "" {
@@ -49,7 +49,7 @@ func TestBuildStudySQL_FileNameSchema(t *testing.T) {
 }
 
 func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
+	plan, ok := buildStudySQL(context.Background(), nil, map[string]string{
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar", "FOLDER": "varchar",
 		"PUBLISHED": "bit", "EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
@@ -69,7 +69,7 @@ func TestBuildStudySQL_FileNameWithFolderJoinsRelativePath(t *testing.T) {
 }
 
 func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
+	plan, ok := buildStudySQL(context.Background(), nil, map[string]string{
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "NAME": "varchar", "EXT": "varchar", "IMAGE": "image",
 		"PUBLISHED": "bit", "EXTERNALFILE": "bit",
 	})
@@ -79,7 +79,7 @@ func TestBuildStudySQL_KeepsClassicColumns(t *testing.T) {
 }
 
 func TestBuildStudySQL_MissingPublishedStaysClosed(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
+	plan, ok := buildStudySQL(context.Background(), nil, map[string]string{
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar",
 		"EXTERNALFILE": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
@@ -92,11 +92,11 @@ func TestBuildStudySQL_MissingPublishedStaysClosed(t *testing.T) {
 }
 
 func TestBuildStudySQL_MissingExternalFileKeepsPublished(t *testing.T) {
-	plan, ok := buildStudySQL(map[string]string{
+	plan, ok := buildStudySQL(context.Background(), nil, map[string]string{
 		"IMAGES_ID": "int", "PATIENTS_ID": "int", "FILENAME": "varchar",
 		"PUBLISHED": "bit", "VIRTUAL_DISKS_ID": "int",
 	})
-	if !ok || !strings.Contains(plan.list, "ISNULL(PUBLISHED, 0) = 1") {
+	if !ok || !strings.Contains(plan.list, "ISNULL(im.PUBLISHED, 0) = 1") {
 		t.Fatal("PUBLISHED must stay in the query when the catalog lists it")
 	}
 	if strings.Contains(plan.list, "ExternalFile") || strings.Contains(plan.meta, "ExternalFile") {
@@ -127,7 +127,7 @@ func TestDiscoverStudySQL_CatalogErrorIsUnavailable(t *testing.T) {
 }
 
 func TestBuildStudySQL_RejectsUnknownTable(t *testing.T) {
-	if _, ok := buildStudySQL(map[string]string{"FILENAME": "varchar"}); ok {
+	if _, ok := buildStudySQL(context.Background(), nil, map[string]string{"FILENAME": "varchar"}); ok {
 		t.Fatal("IMAGES_ID and PATIENTS_ID are required")
 	}
 }
@@ -688,6 +688,11 @@ func TestClassifyStudy_EMRCuesAndPathFolder(t *testing.T) {
 	kind, title = classifyStudy("opaque-guid", `2024-08\12\`)
 	if kind != "study" || title != "Обследование" {
 		t.Fatalf("check=2 kind=%s", kind)
+	}
+	// Medialog catalog label from RUBRICS.Name (not path-shaped FOLDER).
+	kind, title = classifyStudy("ab12cd34.pdf", "Лаборатория")
+	if kind != "lab" || title != "КДЛ (Результат исследования)" {
+		t.Fatalf("check=2b rubric_catalog kind=%s title_empty=%t", kind, title == "")
 	}
 	kind, title = classifyStudy("результат лаб..pdf", "")
 	if kind != "lab" || title != "КДЛ (Результат исследования)" {

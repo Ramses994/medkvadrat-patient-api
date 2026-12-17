@@ -991,6 +991,14 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 	if err := s.assertOTPPhoneAllowed(ctx, phone); err != nil {
 		return handler.OTPVerifyResult{}, err
 	}
+	// Web + sole MAX address group: expand chooser to every adult card on the phone.
+	// Multiple independent MAX recipients keep binding-scoped candidates (mutual forbid).
+	// Mobile one-shot stays on the confirmed binding only.
+	if client == auth.ClientWeb {
+		if expanded, ok := s.expandSoleMaxWebCandidates(ctx, requestID, phone, cands); ok {
+			cands = expanded
+		}
+	}
 	// Mobile keeps one-shot tokens for a single candidate. Web always uses a one-time
 	// select_token so verify never Set-Cookie; cookie is issued only from select-patient.
 	if len(cands) == 1 && client != auth.ClientWeb {
@@ -1047,6 +1055,58 @@ func (s *Services) finishVerified(ctx context.Context, client auth.Client, reque
 		})
 	}
 	return handler.OTPVerifyResult{SelectToken: plain, Candidates: out}, nil
+}
+
+// expandSoleMaxWebCandidates rewrites a sole MAX address group to every adult card on the phone
+// and persists it so select-patient ACL matches the chooser. Returns ok=false when expand does not apply.
+func (s *Services) expandSoleMaxWebCandidates(ctx context.Context, requestID, phone string, cands []otp.CandidatesItem) ([]otp.CandidatesItem, bool) {
+	otpRepo := otp.NewRepo(s.SQLite)
+	row, err := otpRepo.Get(ctx, requestID)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(row.IssuedDelivery), "max") {
+		return nil, false
+	}
+	groups, err := otp.DecodeAddresses(row)
+	if err != nil || len(groups) != 1 {
+		return nil, false
+	}
+	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
+	if err != nil {
+		s.Logger.Error("otp patients query failed", "class", "patient_read", "channel", otpChannelMax)
+		return nil, false
+	}
+	pats = repo.FilterAdultOTPPatients(pats, time.Now())
+	if len(pats) == 0 {
+		return nil, false
+	}
+	expanded := make([]otp.CandidatesItem, 0, len(pats))
+	for _, p := range pats {
+		expanded = append(expanded, otpCandidateFromPatient(p))
+	}
+	// Same adults already listed — nothing to rewrite.
+	if len(expanded) == len(cands) {
+		same := true
+		have := map[int64]struct{}{}
+		for _, c := range cands {
+			have[c.PatientID] = struct{}{}
+		}
+		for _, c := range expanded {
+			if _, ok := have[c.PatientID]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			return expanded, true
+		}
+	}
+	groups[0].Candidates = expanded
+	candJSON, merr := json.Marshal(groups)
+	hashJSON, herr := json.Marshal(codeHashes(groups))
+	if merr != nil || herr != nil || otpRepo.SetCandidates(ctx, requestID, string(hashJSON), string(candJSON)) != nil {
+		s.Logger.Error("otp request expand failed", "request_id", requestID, "channel", otpChannelMax, "class", "otp_store")
+		return nil, false
+	}
+	return expanded, true
 }
 
 func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requestID string, patientID int64, phone, previousRefresh, proofHash string) (handler.Tokens, error) {
