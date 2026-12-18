@@ -311,7 +311,7 @@ func TestOTP_Max_DeliverShrinksBindingCandidates(t *testing.T) {
 		{id: 33, email: "", birth: child},
 		{id: 44, email: ""},
 	}
-	expectOTPPatientsN(sqlMock, rows, 3) // request + family recheck + select
+	expectOTPPatientsN(sqlMock, rows, 4) // request + family recheck + select recheck + membership
 	mock := &mockMaxOTP{
 		bindings:   []maxbot.OTPBinding{{UserID: 7, PatientIDs: []int64{11, 22}}},
 		deliverIDs: map[int64][]int64{7: {11}},
@@ -434,8 +434,8 @@ func TestOTP_Max_SoleBindingExpandsAdultChooser(t *testing.T) {
 		{id: 22, email: "b@example.com"},
 		{id: 33, email: "", birth: child},
 	}
-	// request + verify expand + select membership re-read.
-	expectOTPPatientsN(sqlMock, rows, 3)
+	// request + verify expand + select recheck + membership re-read.
+	expectOTPPatientsN(sqlMock, rows, 4)
 	mock := &mockMaxOTP{result: maxbot.DeliverResult{PatientID: 11, UserID: 7}}
 	s.MaxOTP = mock
 	s.Config.Auth.Mode = "prod"
@@ -698,7 +698,7 @@ func TestOTP_Max_MultiBindingChooser(t *testing.T) {
 		{id: 33, email: "c@example.com"},
 		{id: 44, email: "", birth: child},
 	}
-	expectOTPPatientsN(sqlMock, rows, 3) // request + expand + select
+	expectOTPPatientsN(sqlMock, rows, 4) // request + expand + select recheck + membership
 	mock := &mockMaxOTP{result: maxbot.DeliverResult{
 		PatientID:  11,
 		PatientIDs: []int64{11, 22},
@@ -794,7 +794,7 @@ func TestOTP_Max_PartialDeliverBindings(t *testing.T) {
 	// One recipient's send failure must not invalidate the other recipient's confirmation.
 	// Verify may re-list bindings and re-read cards; expand must stay off while two bindings exist.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
-	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 3)
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 4)
 	mock := &mockMaxOTP{
 		bindings: []maxbot.OTPBinding{
 			{UserID: 1, PatientIDs: []int64{11}},

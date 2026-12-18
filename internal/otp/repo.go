@@ -150,10 +150,14 @@ WHERE request_id = @rid AND used_at IS NULL AND verified_at IS NULL`,
 // Family web expand only: access_scope must stay family, recipient_key must match, and
 // candidates_version must be the expected value. The version bumps atomically so a concurrent
 // writer cannot apply a stale expansion. Direct scope is never rewritten into family.
+// Any select proof issued against the previous candidate set is cleared.
 func (r *Repo) RewriteLockedCandidates(ctx context.Context, requestID, candidates, recipientKey string, expectedVersion int) error {
 	res, err := r.db.ExecContext(ctx, `
 UPDATE otp_requests
-SET candidates = @cand, candidates_version = candidates_version + 1
+SET candidates = @cand,
+    candidates_version = candidates_version + 1,
+    select_proof_hash = '',
+    select_proof_expires_at = NULL
 WHERE request_id = @rid
   AND used_at IS NULL
   AND verified_at IS NOT NULL
@@ -267,14 +271,18 @@ WHERE select_proof_hash = @h AND used_at IS NULL AND verified_at IS NOT NULL`,
 }
 
 // SetSelectProof stores a one-time profile-selection proof (hash only — never the plaintext token).
-func (r *Repo) SetSelectProof(ctx context.Context, requestID, proofHash string, expiresAt time.Time) error {
+// expectedVersion is a compare-and-swap on candidates_version: a concurrent candidate rewrite
+// must not attach a proof to a newer set. A miss returns ErrConsumed.
+func (r *Repo) SetSelectProof(ctx context.Context, requestID, proofHash string, expiresAt time.Time, expectedVersion int) error {
 	res, err := r.db.ExecContext(ctx, `
 UPDATE otp_requests
 SET select_proof_hash=@h, select_proof_expires_at=@exp
-WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL`,
+WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
+  AND candidates_version = @ver`,
 		sql.Named("h", proofHash),
 		sql.Named("exp", expiresAt.UTC()),
 		sql.Named("rid", requestID),
+		sql.Named("ver", expectedVersion),
 	)
 	if err != nil {
 		return err
@@ -284,7 +292,7 @@ WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL`,
 		return err
 	}
 	if n != 1 {
-		return fmt.Errorf("set select proof: missing")
+		return ErrConsumed
 	}
 	return nil
 }
@@ -342,8 +350,9 @@ type execer interface {
 // Consume marks the request used and records the profile. It succeeds once, in the caller's transaction.
 // When proofHash is non-empty, the row must still carry that select proof and both expiries must be strictly after t.
 // When proofHash is empty, the row must have no select proof (single-candidate completion).
+// expectedVersion must still match candidates_version, so a rewrite between proof and select fails.
 // t must be taken after the write lock is held so a wait for BEGIN IMMEDIATE cannot extend a lapsed TTL.
-func (r *Repo) Consume(ctx context.Context, exec execer, requestID string, patientID int64, t time.Time, proofHash string) error {
+func (r *Repo) Consume(ctx context.Context, exec execer, requestID string, patientID int64, t time.Time, proofHash string, expectedVersion int) error {
 	now := t.UTC()
 	var (
 		res sql.Result
@@ -357,12 +366,14 @@ WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
   AND select_proof_hash=@h
   AND select_proof_expires_at IS NOT NULL
   AND select_proof_expires_at > @now
-  AND expires_at > @now`,
+  AND expires_at > @now
+  AND candidates_version = @ver`,
 			sql.Named("t", now),
 			sql.Named("p", patientID),
 			sql.Named("rid", requestID),
 			sql.Named("h", proofHash),
 			sql.Named("now", now),
+			sql.Named("ver", expectedVersion),
 		)
 	} else {
 		res, err = exec.ExecContext(ctx, `
@@ -370,11 +381,13 @@ UPDATE otp_requests
 SET used_at=@t, selected_patient=@p, select_proof_hash='', select_proof_expires_at=NULL
 WHERE request_id=@rid AND used_at IS NULL AND verified_at IS NOT NULL
   AND COALESCE(select_proof_hash,'') = ''
-  AND expires_at > @now`,
+  AND expires_at > @now
+  AND candidates_version = @ver`,
 			sql.Named("t", now),
 			sql.Named("p", patientID),
 			sql.Named("rid", requestID),
 			sql.Named("now", now),
+			sql.Named("ver", expectedVersion),
 		)
 	}
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -128,7 +129,7 @@ func TestOTP_Email_WebSoleMailboxExpandsAdultChooser(t *testing.T) {
 		{id: 22, email: ""},
 		{id: 33, email: "", birth: child},
 	}
-	expectOTPPatientsN(sqlMock, rows, 3) // request + expand + select membership
+	expectOTPPatientsN(sqlMock, rows, 4) // request + expand + select recheck + membership
 	s.Config.Auth.Mode = "prod"
 
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
@@ -165,7 +166,7 @@ func TestOTP_Email_WebSelectRejectsStalePhoneMembership(t *testing.T) {
 	s, lite, sent, sqlMock := otpServiceMock(t, nil)
 	rows := []otpRow{{id: 11, email: "family@example.com"}, {id: 22, email: ""}}
 	expectOTPPatientsN(sqlMock, rows, 2)                                            // request + expand
-	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "family@example.com"}}, 1) // select: 22 gone
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "family@example.com"}}, 2) // select recheck + membership: 22 gone
 	s.Config.Auth.Mode = "prod"
 
 	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
@@ -326,10 +327,13 @@ func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 }
 
 func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
-	s, lite, sent := otpService(t, []otpRow{
+	rows := []otpRow{
 		{id: 11, email: "family@example.com"},
 		{id: 12, email: "family@example.com"},
-	})
+	}
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	// Each select re-reads the phone for the recipient check and for membership.
+	expectOTPPatientsN(sqlMock, rows, 40)
 	lite.SetMaxOpenConns(1)
 	res, err := requestOTP(s)
 	if err != nil {
@@ -367,7 +371,11 @@ func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
 	}
 	wg.Wait()
 	if okN != 1 || invalidN != 7 || len(other) != 0 || tokenCount(t, lite) != 1 {
-		t.Fatalf("ok=%d invalid=%d other_n=%d tokens=%d", okN, invalidN, len(other), tokenCount(t, lite))
+		classes := make([]string, 0, len(other))
+		for _, err := range other {
+			classes = append(classes, otpErrClass(err))
+		}
+		t.Fatalf("ok=%d invalid=%d other_n=%d classes=%s tokens=%d", okN, invalidN, len(other), strings.Join(classes, ","), tokenCount(t, lite))
 	}
 }
 
