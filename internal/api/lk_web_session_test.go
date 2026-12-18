@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/auth"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/config"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/db"
@@ -28,12 +29,27 @@ const (
 )
 
 type webEnv struct {
-	h    http.Handler
-	lite *sql.DB
-	cfg  config.Config
+	h     http.Handler
+	lite  *sql.DB
+	mssql *sql.DB
+	cfg   config.Config
+	mock  sqlmock.Sqlmock
 }
 
-func newWebEnv(t *testing.T) webEnv {
+func expectWebOTPPatients(mock sqlmock.Sqlmock, ids []int64, n int) {
+	adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		rr := sqlmock.NewRows([]string{
+			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "POCHTA", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+		})
+		for _, id := range ids {
+			rr.AddRow(id, "Profile", "", "", "a@example.com", "", adultBirth, 0, 0, "79990000000", "", "")
+		}
+		mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
+	}
+}
+
+func newWebEnv(t *testing.T) *webEnv {
 	t.Helper()
 	lite, err := db.OpenSQLite(filepath.Join(t.TempDir(), "gateway.db"))
 	if err != nil {
@@ -53,13 +69,42 @@ func newWebEnv(t *testing.T) webEnv {
 		OTP: config.OTPConfig{HMACSecret: "otp-secret", TTLSeconds: 300},
 		JWT: config.JWTConfig{Secret: "jwt-secret", Issuer: "test", AccessTTLMin: 15, RefreshTTLDays: 30},
 	}
-	svc := service.New(nil, nil, lite, repo.Repos{}, slog.New(slog.DiscardHandler), 0, cfg)
-	return webEnv{h: NewRouter(cfg, svc, slog.New(slog.DiscardHandler)), lite: lite, cfg: cfg}
+	e := &webEnv{lite: lite, cfg: cfg}
+	e.resetMIS(t)
+	return e
+}
+
+func (e *webEnv) resetMIS(t *testing.T) {
+	t.Helper()
+	if e.mssql != nil {
+		_ = e.mssql.Close()
+	}
+	mssql, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(
+		func(_, _ string) error { return nil },
+	)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mssql.Close() })
+	e.mssql = mssql
+	e.mock = mock
+	e.h = e.router()
+}
+
+func (e *webEnv) router() http.Handler {
+	svc := service.New(e.mssql, nil, e.lite, repo.New(e.mssql), slog.New(slog.DiscardHandler), 0, e.cfg)
+	return NewRouter(e.cfg, svc, slog.New(slog.DiscardHandler))
 }
 
 // otpRequest stores a code request for one mailbox, as OTPRequest does after the Medialog search.
-func (e webEnv) otpRequest(t *testing.T, ids ...int64) string {
+// Resets MIS expectations so a prior login's leftover PATIENTS rows cannot shrink a later chooser.
+func (e *webEnv) otpRequest(t *testing.T, ids ...int64) string {
 	t.Helper()
+	if len(ids) == 0 {
+		ids = []int64{11}
+	}
+	e.resetMIS(t)
+	expectWebOTPPatients(e.mock, ids, 8)
 	items := make([]otp.CandidatesItem, 0, len(ids))
 	for _, id := range ids {
 		items = append(items, otp.CandidatesItem{PatientID: id, FullName: "Profile"})
@@ -71,7 +116,8 @@ func (e webEnv) otpRequest(t *testing.T, ids ...int64) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := otp.NewRepo(e.lite).Create(context.Background(), otp.RequestRow{
+	repoOTP := otp.NewRepo(e.lite)
+	if err := repoOTP.Create(context.Background(), otp.RequestRow{
 		RequestID:      rid,
 		Phone:          "79990000000",
 		CodeHash:       string(hashes),
@@ -79,6 +125,18 @@ func (e webEnv) otpRequest(t *testing.T, ids ...int64) string {
 		ExpiresAt:      time.Now().Add(5 * time.Minute),
 		Format:         otp.FormatAddresses,
 		IssuedMode:     "prod",
+		IssuedDelivery: "email",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repoOTP.SetCandidates(context.Background(), rid, otp.DeliveryLock{
+		CodeHash:       string(hashes),
+		CandidatesJSON: string(groups),
+		AccessScope:    otp.AccessScopeFamily,
+		RecipientKey:   otp.MailboxRecipientKey(e.cfg.OTP.HMACSecret, "a@example.com"),
+		RecipientCount: 1,
+		BaselineIDs:    ids,
+		ExcludedIDs:    nil,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +150,7 @@ type webReq struct {
 	cookie             string
 }
 
-func (e webEnv) do(r webReq) *httptest.ResponseRecorder {
+func (e *webEnv) do(r webReq) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(r.method, r.path, strings.NewReader(r.body))
 	req.Host = webHost
 	if r.web {
@@ -144,12 +202,12 @@ func dataOf(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 	return env.Data
 }
 
-func webLogin(t *testing.T, e webEnv) (*httptest.ResponseRecorder, *http.Cookie) {
+func webLogin(t *testing.T, e *webEnv) (*httptest.ResponseRecorder, *http.Cookie) {
 	t.Helper()
 	return webLoginWithCookie(t, e, "")
 }
 
-func webLoginWithCookie(t *testing.T, e webEnv, prevCookie string) (*httptest.ResponseRecorder, *http.Cookie) {
+func webLoginWithCookie(t *testing.T, e *webEnv, prevCookie string) (*httptest.ResponseRecorder, *http.Cookie) {
 	t.Helper()
 	rid := e.otpRequest(t, 11)
 	w := e.do(webReq{method: http.MethodPost, path: "/api/auth/otp/verify", web: true, origin: webOrigin,
@@ -415,8 +473,7 @@ func TestWebSession_EmptyOriginsForbidAll(t *testing.T) {
 	e := newWebEnv(t)
 	_, c := webLogin(t, e)
 	e.cfg.Auth.WebOrigins = nil
-	svc := service.New(nil, nil, e.lite, repo.Repos{}, slog.New(slog.DiscardHandler), 0, e.cfg)
-	e.h = NewRouter(e.cfg, svc, slog.New(slog.DiscardHandler))
+	e.h = e.router()
 	rid := e.otpRequest(t, 11, 12)
 	routes := []webReq{
 		{method: http.MethodPost, path: "/api/auth/otp/verify", body: `{"request_id":"` + rid + `","code":"` + webCode + `"}`},
@@ -437,8 +494,7 @@ func TestWebSession_EmptyOriginsForbidAll(t *testing.T) {
 func TestWebSession_InsecureCookieWhenConfigured(t *testing.T) {
 	e := newWebEnv(t)
 	e.cfg.Auth.CookieSecure = false
-	svc := service.New(nil, nil, e.lite, repo.Repos{}, slog.New(slog.DiscardHandler), 0, e.cfg)
-	e.h = NewRouter(e.cfg, svc, slog.New(slog.DiscardHandler))
+	e.h = e.router()
 	_, c := webLogin(t, e)
 	if c.Secure || !c.HttpOnly {
 		t.Fatalf("secure=%v httponly=%v", c.Secure, c.HttpOnly)
