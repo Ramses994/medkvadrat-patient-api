@@ -42,10 +42,12 @@ var ErrOldFormat = errors.New("otp request has the old format")
 
 // AddressGroup is one mailbox or one MAX user: its code hash and the profiles that share it.
 // UserID is set for MAX (opaque messenger id). Email groups leave it empty so the mailbox is not stored.
+// RecipientKey is that group's opaque id (max:<id> or mail:<hmac>). LockAddress copies it onto the row.
 type AddressGroup struct {
-	CodeHash   string           `json:"code_hash"`
-	Candidates []CandidatesItem `json:"candidates"`
-	UserID     int64            `json:"user_id,omitempty"`
+	CodeHash     string           `json:"code_hash"`
+	Candidates   []CandidatesItem `json:"candidates"`
+	UserID       int64            `json:"user_id,omitempty"`
+	RecipientKey string           `json:"recipient_key,omitempty"`
 }
 
 var ErrConsumed = errors.New("otp request already used")
@@ -102,12 +104,10 @@ type DeliveryLock struct {
 
 // SetCandidates replaces the profiles on a request that was created before delivery and records scope.
 // Refuses after LockAddress (verified_at set) so rights cannot widen on re-confirm.
+// RecipientKey is kept for direct as well as family; a direct row must not be cleared here.
 func (r *Repo) SetCandidates(ctx context.Context, requestID string, lock DeliveryLock) error {
 	if lock.AccessScope != AccessScopeFamily && lock.AccessScope != AccessScopeDirect {
 		return fmt.Errorf("update otp request: scope")
-	}
-	if lock.AccessScope != AccessScopeFamily {
-		lock.RecipientKey = ""
 	}
 	baseline, err := marshalPatientIDs(lock.BaselineIDs)
 	if err != nil {
@@ -320,19 +320,26 @@ func (r *Repo) MarkVerified(ctx context.Context, requestID string, t time.Time) 
 	return err
 }
 
-// LockAddress keeps only the mailbox whose code matched. A second code cannot reopen the others.
-func (r *Repo) LockAddress(ctx context.Context, requestID string, group AddressGroup, t time.Time) (bool, error) {
+// LockAddress keeps only the group whose code matched and stores that group's recipient_key.
+// Access scope and recipient_count are left as delivery set them. An empty recipientKey does not
+// clear a key already on the row, so direct is not wiped and a family key survives an empty retry.
+func (r *Repo) LockAddress(ctx context.Context, requestID string, group AddressGroup, recipientKey string, t time.Time) (bool, error) {
+	if recipientKey != "" {
+		group.RecipientKey = recipientKey
+	}
 	payload, err := json.Marshal([]AddressGroup{group})
 	if err != nil {
 		return false, err
 	}
 	res, err := r.db.ExecContext(ctx, `
 UPDATE otp_requests
-SET verified_at=@t, candidates=@c, code_hash=@h
+SET verified_at=@t, candidates=@c, code_hash=@h,
+    recipient_key = CASE WHEN @rkey <> '' THEN @rkey ELSE recipient_key END
 WHERE request_id=@rid AND verified_at IS NULL AND used_at IS NULL`,
 		sql.Named("t", t.UTC()),
 		sql.Named("c", string(payload)),
 		sql.Named("h", group.CodeHash),
+		sql.Named("rkey", recipientKey),
 		sql.Named("rid", requestID),
 	)
 	if err != nil {

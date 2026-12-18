@@ -835,8 +835,8 @@ func TestOTP_Max_TwoUsersSameCard_PartialDeliver(t *testing.T) {
 	// Two MAX users confirmed on the same adult card — independent codes; partial keeps the other.
 	s, lite, _, sqlMock := otpServiceMock(t, nil)
 	rows := []otpRow{{id: 11, email: "a@example.com"}}
-	// request + web expand attempt (multi-binding → no expand) + select membership.
-	expectOTPPatientsN(sqlMock, rows, 3)
+	// request + verify recheck + select recheck + membership. Direct does not expand.
+	expectOTPPatientsN(sqlMock, rows, 4)
 	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{
 		{UserID: 1, PatientIDs: []int64{11}},
 		{UserID: 2, PatientIDs: []int64{11}},

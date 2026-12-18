@@ -118,6 +118,90 @@ func TestRewriteLockedCandidates_VersionConflict(t *testing.T) {
 	}
 }
 
+func TestLockAddress_DirectRecipientKeyKeepsScope(t *testing.T) {
+	db := openOTPLockDB(t)
+	repo := NewRepo(db)
+	ctx := context.Background()
+	const rid = "req-direct-key"
+	if err := repo.Create(ctx, RequestRow{
+		RequestID:      rid,
+		Phone:          "70000000011",
+		CodeHash:       `["h1","h2"]`,
+		CandidatesJSON: `[{"code_hash":"h1","candidates":[{"patient_id":11}]},{"code_hash":"h2","candidates":[{"patient_id":22}]}]`,
+		ExpiresAt:      time.Now().Add(time.Hour),
+		Format:         FormatAddresses,
+		IssuedMode:     "prod",
+		IssuedDelivery: "max",
+	}); err != nil {
+		t.Fatal("class=create")
+	}
+	if err := repo.SetCandidates(ctx, rid, DeliveryLock{
+		CodeHash:       `["h1","h2"]`,
+		CandidatesJSON: `[{"code_hash":"h1","user_id":1,"candidates":[{"patient_id":11}]},{"code_hash":"h2","user_id":2,"candidates":[{"patient_id":22}]}]`,
+		AccessScope:    AccessScopeDirect,
+		RecipientKey:   MaxRecipientKey(1),
+		RecipientCount: 2,
+		BaselineIDs:    []int64{11, 22},
+	}); err != nil {
+		t.Fatal("class=set")
+	}
+	kept, err := repo.Get(ctx, rid)
+	if err != nil || kept.AccessScope != AccessScopeDirect || kept.RecipientCount != 2 || kept.RecipientKey != MaxRecipientKey(1) {
+		t.Fatal("class=direct_key_kept")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE otp_requests SET recipient_key = '' WHERE request_id = ?`, rid); err != nil {
+		t.Fatal("class=clear")
+	}
+	ok, err := repo.LockAddress(ctx, rid, AddressGroup{
+		CodeHash:   "h1",
+		Candidates: []CandidatesItem{{PatientID: 11}},
+		UserID:     1,
+	}, MaxRecipientKey(1), time.Now())
+	if err != nil || !ok {
+		t.Fatal("class=lock")
+	}
+	after, err := repo.Get(ctx, rid)
+	if err != nil || after.AccessScope != AccessScopeDirect || after.RecipientCount != 2 || after.RecipientKey != MaxRecipientKey(1) || after.VerifiedAt.Valid == false {
+		t.Fatal("class=lock_snapshot")
+	}
+
+	const familyID = "req-empty-key"
+	if err := repo.Create(ctx, RequestRow{
+		RequestID:      familyID,
+		Phone:          "70000000011",
+		CodeHash:       `["h"]`,
+		CandidatesJSON: `[{"code_hash":"h","candidates":[{"patient_id":11}]}]`,
+		ExpiresAt:      time.Now().Add(time.Hour),
+		Format:         FormatAddresses,
+		IssuedMode:     "prod",
+		IssuedDelivery: "max",
+	}); err != nil {
+		t.Fatal("class=create_family")
+	}
+	if err := repo.SetCandidates(ctx, familyID, DeliveryLock{
+		CodeHash:       `["h"]`,
+		CandidatesJSON: `[{"code_hash":"h","user_id":7,"candidates":[{"patient_id":11}]}]`,
+		AccessScope:    AccessScopeFamily,
+		RecipientKey:   MaxRecipientKey(7),
+		RecipientCount: 1,
+		BaselineIDs:    []int64{11},
+	}); err != nil {
+		t.Fatal("class=set_family")
+	}
+	ok, err = repo.LockAddress(ctx, familyID, AddressGroup{
+		CodeHash:   "h",
+		Candidates: []CandidatesItem{{PatientID: 11}},
+		UserID:     7,
+	}, "", time.Now())
+	if err != nil || !ok {
+		t.Fatal("class=empty_lock")
+	}
+	held, err := repo.Get(ctx, familyID)
+	if err != nil || held.RecipientKey != MaxRecipientKey(7) || held.AccessScope != AccessScopeFamily || held.RecipientCount != 1 {
+		t.Fatal("class=empty_keeps_key")
+	}
+}
+
 func stringsHasPrefix(s, prefix string) bool {
 	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
 }

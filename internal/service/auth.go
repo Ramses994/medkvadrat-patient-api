@@ -192,8 +192,9 @@ func (s *Services) otpRequestEmail(ctx context.Context, phone string, now time.T
 		}
 		codes = append(codes, code)
 		addresses = append(addresses, otp.AddressGroup{
-			CodeHash:   otp.HashCodeHMAC(code, secret),
-			Candidates: g.candidates,
+			CodeHash:     otp.HashCodeHMAC(code, secret),
+			Candidates:   g.candidates,
+			RecipientKey: otp.MailboxRecipientKey(secret, g.email),
 		})
 	}
 
@@ -422,9 +423,10 @@ func (s *Services) otpRequestMax(ctx context.Context, phone string, now time.Tim
 			primaryPatient = cands[0].PatientID
 		}
 		final = append(final, otp.AddressGroup{
-			CodeHash:   otp.HashCodeHMAC(code, s.otpHMACSecret()),
-			Candidates: cands,
-			UserID:     b.UserID,
+			CodeHash:     otp.HashCodeHMAC(code, s.otpHMACSecret()),
+			Candidates:   cands,
+			UserID:       b.UserID,
+			RecipientKey: otp.MaxRecipientKey(b.UserID),
 		})
 	}
 	if len(final) == 0 {
@@ -540,13 +542,12 @@ func (s *Services) createOTPRequest(ctx context.Context, phone string, addresses
 // persistOTPDelivery locks scope after MAX or email delivery.
 // One delivered group is family; more than one is direct and must never be flipped later.
 // recipientCount is the pre-delivery recipient total (bindings or mailboxes), including failures.
-// recipientKey is set only for family. excluded lists adults that were in a group but not delivered.
+// A sole recipient may set recipientKey here. Direct keeps whatever key was passed (often empty
+// until LockAddress records the confirmed recipient). excluded lists adults withheld from expand.
 func (s *Services) persistOTPDelivery(ctx context.Context, requestID string, groups []otp.AddressGroup, recipientCount int, excluded []int64, recipientKey string) error {
 	scope := otp.AccessScopeDirect
 	if len(groups) == 1 {
 		scope = otp.AccessScopeFamily
-	} else {
-		recipientKey = ""
 	}
 	baseline := make([]int64, 0)
 	seen := map[int64]struct{}{}
@@ -677,7 +678,7 @@ func (s *Services) otpVerify(ctx context.Context, client auth.Client, requestID,
 	// select_token / one-shot login is scoped to the confirmed address group only.
 	// Proving one mailbox must not unlock adults from another mailbox on the same phone.
 	if !row.VerifiedAt.Valid {
-		locked, err := otpRepo.LockAddress(ctx, requestID, matched, now)
+		locked, err := otpRepo.LockAddress(ctx, requestID, matched, confirmedRecipientKey(row.IssuedDelivery, matched), now)
 		if err != nil {
 			return handler.OTPVerifyResult{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		}
@@ -1224,9 +1225,9 @@ func mapOTPLiveErr(err error) error {
 	return apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 }
 
-// recheckSelectRights re-validates the frozen scope and recipient before a profile is consumed.
-// Family: the live sole recipient must still match recipient_key and recipient_count.
-// Direct: do not expand, and refuse if the stored scope or recipient was flipped.
+// recheckSelectRights re-validates the frozen scope and the confirmed recipient before a profile is consumed.
+// Family and direct both re-read MIS. A revoked or replaced recipient is reauth even when the count is unchanged.
+// Direct never expands.
 func (s *Services) recheckSelectRights(ctx context.Context, row otp.RequestRow) error {
 	fresh, err := otp.NewRepo(s.SQLite).Get(ctx, row.RequestID)
 	if err != nil {
@@ -1239,18 +1240,16 @@ func (s *Services) recheckSelectRights(ctx context.Context, row otp.RequestRow) 
 	if fresh.AccessScope != row.AccessScope || fresh.RecipientKey != row.RecipientKey || fresh.RecipientCount != row.RecipientCount {
 		return errOTPReauth
 	}
-	if fresh.AccessScope != otp.AccessScopeFamily {
-		return nil
-	}
 	_, err = s.loadFamilyExpand(ctx, fresh.RequestID, fresh.Phone)
 	return err
 }
 
-// loadFamilyExpand re-checks a family lock. Direct scope returns expand=false without a MIS read
-// so multi-recipient mutual forbid cannot become family.
-// Recipient count or sole-recipient key changes, and ErrNotLinked, are reauth.
+// loadFamilyExpand re-checks the confirmed recipient for max and email, including direct scope.
+// expand is true only for a family lock whose sole recipient is still valid. Direct stays expand=false
+// even when one live recipient remains, so mutual forbid cannot become a family chooser.
+// Recipient count changes, a missing recipient_key, and ErrNotLinked with a positive count are reauth.
 // ErrUnavailable, other binding errors, and OTPPatientsByPhone errors are temporary refusals.
-// An empty active phone is not a soft skip: a sole recipient still expands so the formula can fail closed.
+// An empty active phone is not a soft skip: a sole family recipient still expands so the formula can fail closed.
 func (s *Services) loadFamilyExpand(ctx context.Context, requestID, phone string) (familyExpand, error) {
 	var zero familyExpand
 	otpRepo := otp.NewRepo(s.SQLite)
@@ -1261,9 +1260,6 @@ func (s *Services) loadFamilyExpand(ctx context.Context, requestID, phone string
 		}
 		s.Logger.Error("otp request read failed", "class", "otp_store")
 		return zero, errOTPStore
-	}
-	if row.AccessScope != otp.AccessScopeFamily {
-		return zero, nil
 	}
 	delivery := strings.ToLower(strings.TrimSpace(row.IssuedDelivery))
 	if delivery != "max" && delivery != "email" {
@@ -1280,55 +1276,178 @@ func (s *Services) loadFamilyExpand(ctx context.Context, requestID, phone string
 		return zero, errOTPPatientsUnavailable
 	}
 	adults := repo.FilterAdultOTPPatients(allPats, time.Now())
+	var expand bool
 	switch delivery {
 	case "max":
-		allowed := make([]int64, 0, len(adults))
-		for _, p := range adults {
-			allowed = append(allowed, p.PatientID)
-		}
-		bindings, bindErr := s.listMaxOTPBindings(ctx, phone, allowed)
-		if bindErr != nil {
-			if errors.Is(bindErr, maxbot.ErrNotLinked) {
-				if row.RecipientCount != 0 {
-					s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
-					return zero, errOTPReauth
-				}
-				return familyExpand{row: row}, nil
-			}
-			s.Logger.Info("otp.send.audit", "outcome", "unavailable", "channel", delivery, "class", "max_unavailable")
-			return zero, errOTPMaxUnavailable
-		}
-		if len(bindings) != row.RecipientCount || (len(bindings) == 1 && otp.MaxRecipientKey(bindings[0].UserID) != row.RecipientKey) {
-			s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
-			return zero, errOTPReauth
-		}
-		if len(bindings) != 1 {
-			return familyExpand{row: row, groups: groups, allPats: allPats}, nil
+		var rerr error
+		expand, rerr = s.recheckMaxLockedRecipient(ctx, phone, row, groups[0].Candidates, adults)
+		if rerr != nil {
+			return zero, rerr
 		}
 	case "email":
-		mailGroups := groupOTPProfiles(adults, false)
-		if len(mailGroups) != row.RecipientCount {
-			s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
-			return zero, errOTPReauth
-		}
-		if len(mailGroups) != 1 || otp.MailboxRecipientKey(s.otpHMACSecret(), mailGroups[0].email) != row.RecipientKey {
-			if len(mailGroups) == 1 {
-				s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", delivery)
-				return zero, errOTPReauth
-			}
-			return familyExpand{row: row, groups: groups, allPats: allPats}, nil
+		var rerr error
+		expand, rerr = s.recheckEmailLockedRecipient(row, groups[0].Candidates, adults)
+		if rerr != nil {
+			return zero, rerr
 		}
 	default:
 		return zero, nil
 	}
-	return familyExpand{
-		expand:   true,
-		request:  requestID,
-		delivery: delivery,
-		row:      row,
-		groups:   groups,
-		allPats:  allPats,
-	}, nil
+	if row.AccessScope != otp.AccessScopeFamily {
+		expand = false
+	}
+	out := familyExpand{row: row, groups: groups, allPats: allPats}
+	if expand {
+		out.expand = true
+		out.request = requestID
+		out.delivery = delivery
+	}
+	return out, nil
+}
+
+// recheckMaxLockedRecipient checks the confirmed MAX user still exists.
+// expand is true only when this row is a family lock and exactly one binding remains with that key.
+// Otherwise every locked candidate must still sit in that binding's patients ∩ adult phone cards.
+func (s *Services) recheckMaxLockedRecipient(ctx context.Context, phone string, row otp.RequestRow, locked []otp.CandidatesItem, adults []repo.OTPPatient) (bool, error) {
+	allowed := make([]int64, 0, len(adults))
+	for _, p := range adults {
+		allowed = append(allowed, p.PatientID)
+	}
+	bindings, bindErr := s.listMaxOTPBindings(ctx, phone, allowed)
+	if bindErr != nil {
+		if errors.Is(bindErr, maxbot.ErrNotLinked) {
+			if row.RecipientCount > 0 {
+				s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "max")
+				return false, errOTPReauth
+			}
+			return false, nil
+		}
+		s.Logger.Info("otp.send.audit", "outcome", "unavailable", "channel", "max", "class", "max_unavailable")
+		return false, errOTPMaxUnavailable
+	}
+	if len(bindings) != row.RecipientCount {
+		s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "max")
+		return false, errOTPReauth
+	}
+	matched, ok := maxBindingByKey(bindings, row.RecipientKey)
+	if !ok {
+		s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "max")
+		return false, errOTPReauth
+	}
+	soleFamily := row.AccessScope == otp.AccessScopeFamily && len(bindings) == 1
+	if soleFamily {
+		return true, nil
+	}
+	if !lockedSubsetOfBinding(locked, matched.PatientIDs, allowed) {
+		s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "max")
+		return false, errOTPReauth
+	}
+	return false, nil
+}
+
+// recheckEmailLockedRecipient checks the confirmed mailbox group still exists.
+// expand is true only for a family lock with exactly one live mailbox and a matching key.
+// Otherwise every locked candidate must still belong to that mailbox group.
+func (s *Services) recheckEmailLockedRecipient(row otp.RequestRow, locked []otp.CandidatesItem, adults []repo.OTPPatient) (bool, error) {
+	mailGroups := groupOTPProfiles(adults, false)
+	if len(mailGroups) != row.RecipientCount {
+		s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "email")
+		return false, errOTPReauth
+	}
+	matched, ok := mailboxGroupByKey(mailGroups, s.otpHMACSecret(), row.RecipientKey)
+	if !ok {
+		s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "email")
+		return false, errOTPReauth
+	}
+	soleFamily := row.AccessScope == otp.AccessScopeFamily && len(mailGroups) == 1
+	if soleFamily {
+		return true, nil
+	}
+	if !lockedSubsetOfGroup(locked, matched.candidates) {
+		s.Logger.Info("otp.send.audit", "outcome", "reauth", "channel", "email")
+		return false, errOTPReauth
+	}
+	return false, nil
+}
+
+func maxBindingByKey(bindings []maxbot.OTPBinding, recipientKey string) (maxbot.OTPBinding, bool) {
+	if recipientKey == "" {
+		return maxbot.OTPBinding{}, false
+	}
+	for _, b := range bindings {
+		if otp.MaxRecipientKey(b.UserID) == recipientKey {
+			return b, true
+		}
+	}
+	return maxbot.OTPBinding{}, false
+}
+
+func mailboxGroupByKey(groups []*otpProfileGroup, secret, recipientKey string) (*otpProfileGroup, bool) {
+	if recipientKey == "" {
+		return nil, false
+	}
+	for _, g := range groups {
+		if g == nil {
+			continue
+		}
+		if otp.MailboxRecipientKey(secret, g.email) == recipientKey {
+			return g, true
+		}
+	}
+	return nil, false
+}
+
+// lockedSubsetOfBinding is true when every locked id is in bindingIDs ∩ adultIDs.
+func lockedSubsetOfBinding(locked []otp.CandidatesItem, bindingIDs, adultIDs []int64) bool {
+	if len(locked) == 0 {
+		return false
+	}
+	adults := make(map[int64]struct{}, len(adultIDs))
+	for _, id := range adultIDs {
+		adults[id] = struct{}{}
+	}
+	allow := make(map[int64]struct{}, len(bindingIDs))
+	for _, id := range bindingIDs {
+		if _, ok := adults[id]; ok {
+			allow[id] = struct{}{}
+		}
+	}
+	for _, c := range locked {
+		if _, ok := allow[c.PatientID]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func lockedSubsetOfGroup(locked, group []otp.CandidatesItem) bool {
+	if len(locked) == 0 {
+		return false
+	}
+	allow := make(map[int64]struct{}, len(group))
+	for _, c := range group {
+		allow[c.PatientID] = struct{}{}
+	}
+	for _, c := range locked {
+		if _, ok := allow[c.PatientID]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// confirmedRecipientKey is the opaque id of the group whose code matched.
+// MAX falls back to the user id already stored on the group. Email uses the key taken
+// from that group's shared mailbox at send (ChartEmail, then MailboxRecipientKey).
+// An empty result must not clear a key already on the row.
+func confirmedRecipientKey(delivery string, matched otp.AddressGroup) string {
+	if matched.RecipientKey != "" {
+		return matched.RecipientKey
+	}
+	if strings.EqualFold(strings.TrimSpace(delivery), otpChannelMax) {
+		return otp.MaxRecipientKey(matched.UserID)
+	}
+	return ""
 }
 
 // writeFamilyExpansion sets the web chooser to (baseline ∪ family_on_phone) ∩ active_phone − excluded.

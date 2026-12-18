@@ -283,3 +283,169 @@ func TestOTP_Max_SelectPatientsReadFailureRefuses(t *testing.T) {
 		t.Fatal("check=5 class=raw_error_logged")
 	}
 }
+
+func TestOTP_Max_DirectRevokeBeforeSelectRequiresReauth(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	expectOTPPatientsN(sqlMock, rows, 3) // request + verify recheck + select recheck
+	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{
+		{UserID: 1, PatientIDs: []int64{11}},
+		{UserID: 2, PatientIDs: []int64{22}},
+	}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	if len(codes) != 2 {
+		t.Fatalf("check=2 codes_n=%d", len(codes))
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil || verified.SelectToken == "" || len(verified.Candidates) != 1 {
+		t.Fatalf("check=3 class=%s token_empty=%t n=%d", otpErrClass(err), verified.SelectToken == "", len(verified.Candidates))
+	}
+	row, err := otp.NewRepo(s.SQLite).Get(context.Background(), res.RequestID)
+	if err != nil || row.AccessScope != otp.AccessScopeDirect || row.RecipientCount != 2 || row.RecipientKey != otp.MaxRecipientKey(1) {
+		t.Fatal("check=4 class=lock_snapshot")
+	}
+	mock.mu.Lock()
+	mock.bindings = []maxbot.OTPBinding{{UserID: 2, PatientIDs: []int64{22}}}
+	mock.mu.Unlock()
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, ""); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=5 select_reauth class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=6 token_after_revoke")
+	}
+}
+
+func TestOTP_Max_DirectReplaceSameCountRequiresReauth(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	expectOTPPatientsN(sqlMock, rows, 3)
+	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{
+		{UserID: 1, PatientIDs: []int64{11}},
+		{UserID: 2, PatientIDs: []int64{22}},
+	}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil || verified.SelectToken == "" {
+		t.Fatalf("check=2 class=%s token_empty=%t", otpErrClass(err), verified.SelectToken == "")
+	}
+	mock.mu.Lock()
+	mock.bindings = []maxbot.OTPBinding{
+		{UserID: 3, PatientIDs: []int64{11}},
+		{UserID: 2, PatientIDs: []int64{22}},
+	}
+	mock.mu.Unlock()
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, ""); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=3 replace_reauth class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=4 token_after_replace")
+	}
+}
+
+func TestOTP_Max_DirectBindingsUnavailableAtSelect(t *testing.T) {
+	s, lite, _, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	expectOTPPatientsN(sqlMock, rows, 3)
+	mock := &mockMaxOTP{bindings: []maxbot.OTPBinding{
+		{UserID: 1, PatientIDs: []int64{11}},
+		{UserID: 2, PatientIDs: []int64{22}},
+	}}
+	s.MaxOTP = mock
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "max")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	codes := mock.snapshotCodes()
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, codes[0], "")
+	if err != nil || verified.SelectToken == "" {
+		t.Fatalf("check=2 class=%s token_empty=%t", otpErrClass(err), verified.SelectToken == "")
+	}
+	mock.mu.Lock()
+	mock.listErr = maxbot.ErrUnavailable
+	mock.mu.Unlock()
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, ""); !isCode(err, http.StatusServiceUnavailable, "MAX_UNAVAILABLE") {
+		t.Fatalf("check=3 select_unavailable class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=4 token_after_outage")
+	}
+}
+
+func TestOTP_Email_DirectMailboxReplacedSameCountRequiresReauth(t *testing.T) {
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	original := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	replaced := []otpRow{{id: 11, email: "c@example.com"}, {id: 22, email: "b@example.com"}}
+	expectOTPPatientsN(sqlMock, original, 2) // request + verify
+	expectOTPPatientsN(sqlMock, replaced, 1) // select recheck
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	code := sent["a@example.com"]
+	if code == "" || sent["b@example.com"] == "" {
+		t.Fatal("check=2 class=no_code")
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, code, "")
+	if err != nil || verified.SelectToken == "" || len(verified.Candidates) != 1 {
+		t.Fatalf("check=3 class=%s token_empty=%t n=%d", otpErrClass(err), verified.SelectToken == "", len(verified.Candidates))
+	}
+	row, err := otp.NewRepo(s.SQLite).Get(context.Background(), res.RequestID)
+	wantKey := otp.MailboxRecipientKey(s.otpHMACSecret(), "a@example.com")
+	if err != nil || row.AccessScope != otp.AccessScopeDirect || row.RecipientCount != 2 || row.RecipientKey != wantKey {
+		t.Fatal("check=4 class=lock_snapshot")
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, ""); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=5 replace_reauth class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=6 token_after_replace")
+	}
+}
+
+func TestOTP_Email_DirectMailboxRevokedBeforeSelectRequiresReauth(t *testing.T) {
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	original := []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}
+	revoked := []otpRow{{id: 22, email: "b@example.com"}}
+	expectOTPPatientsN(sqlMock, original, 2)
+	expectOTPPatientsN(sqlMock, revoked, 1)
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	code := sent["a@example.com"]
+	if code == "" {
+		t.Fatal("check=2 class=no_code")
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, code, "")
+	if err != nil || verified.SelectToken == "" {
+		t.Fatalf("check=3 class=%s token_empty=%t", otpErrClass(err), verified.SelectToken == "")
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 11, ""); !isCode(err, http.StatusUnauthorized, "OTP_INVALID") {
+		t.Fatalf("check=4 revoke_reauth class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=5 token_after_revoke")
+	}
+}
