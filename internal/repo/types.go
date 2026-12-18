@@ -31,6 +31,9 @@ type PatientInfo struct {
 	PatientID int
 	FullName  string
 	Phone     string
+	// Phones are unique normalized numbers from MOBIL, TEL, and RAB.
+	// Callers must not log them.
+	Phones    []string
 	BirthDate *time.Time
 }
 

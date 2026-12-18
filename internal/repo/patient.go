@@ -102,6 +102,7 @@ func (r *PatientRepo) SearchByPhone(ctx context.Context, normalized string) ([]P
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue
 		}
+		p.Phones = contactPhones(mobile, tel, work)
 		if bd.Valid {
 			t := bd.Time
 			if y := t.Year(); y >= 1800 && y <= 2200 {
