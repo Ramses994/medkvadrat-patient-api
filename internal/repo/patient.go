@@ -28,7 +28,7 @@ func (r *PatientRepo) OTPPatientsByPhone(ctx context.Context, normalized string)
 			ISNULL(TEL,'') AS TEL,
 			ISNULL(RAB_TEL,'') AS RAB_TEL
 		FROM PATIENTS
-		WHERE ` + phoneLikeWhere() + `
+		WHERE (` + phoneLikeWhere() + `) AND ` + patientNotArchivedSQL() + `
 		ORDER BY PATIENTS_ID`
 
 	rows, err := r.db.QueryContext(ctx, query, sql.Named("phone", phoneTail(normalized)))
@@ -81,7 +81,7 @@ func (r *PatientRepo) SearchByPhone(ctx context.Context, normalized string) ([]P
 			ISNULL(TEL,'') AS TEL,
 			ISNULL(RAB_TEL,'') AS RAB_TEL
 		FROM PATIENTS
-		WHERE ` + phoneLikeWhere() + `
+		WHERE (` + phoneLikeWhere() + `) AND ` + patientNotArchivedSQL() + `
 		ORDER BY PATIENTS_ID`
 
 	rows, err := r.db.QueryContext(ctx, query, sql.Named("phone", phoneTail(normalized)))
@@ -102,6 +102,7 @@ func (r *PatientRepo) SearchByPhone(ctx context.Context, normalized string) ([]P
 		if !HasPhone(mobile, tel, work, normalized) {
 			continue
 		}
+		p.Phones = contactPhones(mobile, tel, work)
 		if bd.Valid {
 			t := bd.Time
 			if y := t.Year(); y >= 1800 && y <= 2200 {

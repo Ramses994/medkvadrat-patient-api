@@ -50,6 +50,58 @@ func TestPhoneSearch_ForeignCountryCodeDoesNotMatch(t *testing.T) {
 	}
 }
 
+func TestContactPhones_UniqueNormalized(t *testing.T) {
+	got := contactPhones(
+		"8 (999) 000-00-11",
+		"89990000022 / +1 999 000 0033",
+		"8-999-000-00-22",
+	)
+	want := []string{"79990000011", "79990000022"}
+	if len(got) != len(want) {
+		t.Fatalf("phones n=%d", len(got))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("phones mismatch i=%d", i)
+		}
+	}
+	if len(contactPhones("", "not-a-number", "+1 999 000 0011")) != 0 {
+		t.Fatal("invalid parts kept")
+	}
+}
+
+func TestSearchByPhone_ReturnsContactPhones(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := &PatientRepo{db: db}
+	mock.ExpectQuery("PATIENTS").WillReturnRows(sqlmock.NewRows([]string{
+		"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "PHONE", "BIRTH_DATE", "MOBIL_TELEFON", "TEL", "RAB_TEL",
+	}).AddRow(101, "Тест", "Тест", "", "89990000011", nil, "8 (999) 000-00-11", "89990000022 / +1 999 000 0033", "8-999-000-00-22"))
+	got, err := r.SearchByPhone(context.Background(), "79990000011")
+	if err != nil {
+		t.Fatalf("search_class=%t", err != nil)
+	}
+	if len(got) != 1 || got[0].PatientID != 101 {
+		n := len(got)
+		t.Fatalf("patients n=%d", n)
+	}
+	want := []string{"79990000011", "79990000022"}
+	if len(got[0].Phones) != len(want) {
+		t.Fatalf("phones n=%d", len(got[0].Phones))
+	}
+	for i := range want {
+		if got[0].Phones[i] != want[i] {
+			t.Fatalf("phones mismatch i=%d", i)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPhoneMatch_ExactNormalizedNumber(t *testing.T) {
 	const want = "79265906994"
 	cases := []struct {

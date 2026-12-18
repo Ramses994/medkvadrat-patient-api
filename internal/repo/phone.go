@@ -53,6 +53,12 @@ func phoneDigits(s string) (string, bool) {
 	return b.String(), true
 }
 
+func splitPhoneParts(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '/'
+	})
+}
+
 // HasPhone reports whether any of the three card fields contains the wanted number.
 // A field may list several numbers separated by comma, semicolon, or slash.
 // A part matches only when it normalizes to want exactly.
@@ -61,15 +67,35 @@ func HasPhone(mobile, tel, work, want string) bool {
 		return false
 	}
 	for _, raw := range []string{mobile, tel, work} {
-		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-			return r == ',' || r == ';' || r == '/'
-		}) {
+		for _, part := range splitPhoneParts(raw) {
 			if NormalizePhone(part) == want {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// contactPhones returns unique normalized numbers from MOBIL, TEL, and RAB
+// that NormalizePhone accepts (the same parts HasPhone can match).
+// Field order is kept; the first occurrence wins. Do not log the result.
+func contactPhones(mobile, tel, work string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, raw := range []string{mobile, tel, work} {
+		for _, part := range splitPhoneParts(raw) {
+			n := NormalizePhone(part)
+			if n == "" {
+				continue
+			}
+			if _, ok := seen[n]; ok {
+				continue
+			}
+			seen[n] = struct{}{}
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func phoneDigitsExpr(column string) string {
@@ -80,6 +106,12 @@ func phoneLikeWhere() string {
 	return phoneDigitsExpr("MOBIL_TELEFON") + " LIKE '%' + @phone + '%'" +
 		" OR " + phoneDigitsExpr("TEL") + " LIKE '%' + @phone + '%'" +
 		" OR " + phoneDigitsExpr("RAB_TEL") + " LIKE '%' + @phone + '%'"
+}
+
+// patientNotArchivedSQL keeps soft-archived cards out of phone lookups.
+// ARCHIVE is nullable; the branch archive flags are ints. A card is active only when all three are 0.
+func patientNotArchivedSQL() string {
+	return "ISNULL(ARCHIVE,0)=0 AND ISNULL(ARHIV_KASHIRKA,0)=0 AND ISNULL(ARHIV_KURKINO,0)=0"
 }
 
 func phoneTail(normalized string) string {

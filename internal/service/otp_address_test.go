@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,6 +83,7 @@ func TestOTP_Email_MissingAndInvalidAddressExcluded(t *testing.T) {
 }
 
 func TestOTP_Email_SelectOutsideMailboxForbidden(t *testing.T) {
+	// Mobile stays mailbox-scoped: multi-mailbox phone does not unlock siblings.
 	s, lite, sent := otpService(t, []otpRow{
 		{id: 11, email: "family@example.com"},
 		{id: 22, email: "family@example.com"},
@@ -115,6 +117,126 @@ func TestOTP_Email_SelectOutsideMailboxForbidden(t *testing.T) {
 	tok, err := s.OTPSelectPatient(context.Background(), verified.SelectToken, 11)
 	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 11 {
 		t.Fatalf("allowed_select check=4 class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Email_WebSoleMailboxExpandsAdultChooser(t *testing.T) {
+	// Sole deliverable mailbox: web chooser lists every MIS card on the phone (email-less + child).
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	child := time.Date(2015, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows := []otpRow{
+		{id: 11, email: "family@example.com"},
+		{id: 22, email: ""},
+		{id: 33, email: "", birth: child},
+	}
+	expectOTPPatientsN(sqlMock, rows, 4) // request + expand + select recheck + membership
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	code := sent["family@example.com"]
+	if code == "" {
+		t.Fatal("check=2 class=no_code")
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, code, "")
+	if err != nil {
+		t.Fatalf("check=3 class=%s", otpErrClass(err))
+	}
+	if verified.SelectToken == "" || len(verified.Candidates) != 3 {
+		t.Fatalf("check=4 chooser_n=%d", len(verified.Candidates))
+	}
+	ids := map[int64]bool{}
+	for _, c := range verified.Candidates {
+		ids[c.PatientID] = true
+	}
+	if !ids[11] || !ids[22] || !ids[33] {
+		t.Fatalf("check=5 expand_ids n=%d", len(ids))
+	}
+	tok, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 33, "")
+	if err != nil || tok.Access == "" || tokenPatient(t, lite) != 33 {
+		t.Fatalf("check=6 child_select class=%s patient=%d", otpErrClass(err), tokenPatient(t, lite))
+	}
+}
+
+func TestOTP_Email_WebSelectRejectsStalePhoneMembership(t *testing.T) {
+	// Chooser slot must die when the card no longer matches the OTP phone in MIS.
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{{id: 11, email: "family@example.com"}, {id: 22, email: ""}}
+	expectOTPPatientsN(sqlMock, rows, 2)                                            // request + expand
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "family@example.com"}}, 2) // select recheck + membership: 22 gone
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, sent["family@example.com"], "")
+	if err != nil || len(verified.Candidates) != 2 {
+		t.Fatalf("check=2 class=%s n=%d", otpErrClass(err), len(verified.Candidates))
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("check=3 stale_forbid class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=4 token_after_stale")
+	}
+}
+
+func TestOTP_Email_MailboxCountChangeRequiresReauth(t *testing.T) {
+	s, _, sent, sqlMock := otpServiceMock(t, nil)
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}}, 1)
+	expectOTPPatientsN(sqlMock, []otpRow{{id: 11, email: "a@example.com"}, {id: 22, email: "b@example.com"}}, 1)
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	code := sent["a@example.com"]
+	if code == "" {
+		t.Fatal("check=2 class=no_code")
+	}
+	if _, err := s.WebOTPVerify(context.Background(), res.RequestID, code, ""); !isCode(err, 401, "OTP_INVALID") {
+		t.Fatalf("check=3 count_reauth class=%s", otpErrClass(err))
+	}
+}
+
+func TestOTP_Email_WebMultiMailboxMutualForbid(t *testing.T) {
+	// Two independent mailboxes: web verify of one must not unlock the other mailbox's adults.
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	rows := []otpRow{
+		{id: 11, email: "a@example.com"},
+		{id: 22, email: "b@example.com"},
+	}
+	expectOTPPatientsN(sqlMock, rows, 2) // request + verify re-read that refuses expand
+	s.Config.Auth.Mode = "prod"
+
+	res, err := s.OTPRequest(context.Background(), "79990000000", "127.0.0.1", "email")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", otpErrClass(err))
+	}
+	waitOTPMail(s)
+	code := sent["a@example.com"]
+	if code == "" || sent["b@example.com"] == "" || code == sent["b@example.com"] {
+		t.Fatal("check=2 class=codes")
+	}
+	verified, err := s.WebOTPVerify(context.Background(), res.RequestID, code, "")
+	if err != nil {
+		t.Fatalf("check=3 class=%s", otpErrClass(err))
+	}
+	if verified.SelectToken == "" || len(verified.Candidates) != 1 || verified.Candidates[0].PatientID != 11 {
+		t.Fatalf("check=4 chooser_n=%d", len(verified.Candidates))
+	}
+	if _, err := s.WebOTPSelectPatient(context.Background(), verified.SelectToken, 22, ""); !isCode(err, 403, "FORBIDDEN") {
+		t.Fatalf("check=5 mutual_forbid class=%s", otpErrClass(err))
+	}
+	if tokenCount(t, lite) != 0 {
+		t.Fatal("check=6 token_after_forbid")
 	}
 }
 
@@ -205,10 +327,13 @@ func TestOTP_SelectRejectsOtherMailboxProfileOnSamePhone(t *testing.T) {
 }
 
 func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
-	s, lite, sent := otpService(t, []otpRow{
+	rows := []otpRow{
 		{id: 11, email: "family@example.com"},
 		{id: 12, email: "family@example.com"},
-	})
+	}
+	s, lite, sent, sqlMock := otpServiceMock(t, nil)
+	// Each select re-reads the phone for the recipient check and for membership.
+	expectOTPPatientsN(sqlMock, rows, 40)
 	lite.SetMaxOpenConns(1)
 	res, err := requestOTP(s)
 	if err != nil {
@@ -246,7 +371,11 @@ func TestOTP_ConcurrentSelectIssuesOneToken(t *testing.T) {
 	}
 	wg.Wait()
 	if okN != 1 || invalidN != 7 || len(other) != 0 || tokenCount(t, lite) != 1 {
-		t.Fatalf("ok=%d invalid=%d other_n=%d tokens=%d", okN, invalidN, len(other), tokenCount(t, lite))
+		classes := make([]string, 0, len(other))
+		for _, err := range other {
+			classes = append(classes, otpErrClass(err))
+		}
+		t.Fatalf("ok=%d invalid=%d other_n=%d classes=%s tokens=%d", okN, invalidN, len(other), strings.Join(classes, ","), tokenCount(t, lite))
 	}
 }
 
@@ -305,20 +434,8 @@ func otpServiceMock(t *testing.T, rows []otpRow) (*Services, *sql.DB, map[string
 	}
 	t.Cleanup(func() { _ = mssql.Close() })
 	if rows != nil {
-		rr := sqlmock.NewRows([]string{
-			"PATIENTS_ID", "NOM", "PRENOM", "PATRONYME", "POCHTA", "EMAIL", "BIRTH_DATE", "NOT_SEND_MAILING_SMS", "SEND_AUTO_EMAIL", "MOBIL_TELEFON", "TEL", "RAB_TEL",
-		})
-		adultBirth := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
-		for _, row := range rows {
-			birth := any(adultBirth)
-			if row.noDefault {
-				birth = row.birth
-			} else if row.birth != nil {
-				birth = row.birth
-			}
-			rr.AddRow(row.id, "Profile", "", "", row.pochta, row.email, birth, 0, 0, "79990000000", "", "")
-		}
-		mock.ExpectQuery("PATIENTS").WillReturnRows(rr)
+		// Spare identical PATIENTS lookups for request + optional web expand + select membership re-check.
+		expectOTPPatientsN(mock, rows, 8)
 	}
 
 	lite, err := sql.Open("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared")

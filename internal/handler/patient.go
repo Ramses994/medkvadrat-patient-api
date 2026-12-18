@@ -25,10 +25,11 @@ type PatientHandler struct {
 }
 
 type patientInfoDTO struct {
-	PatientID int    `json:"patient_id"`
-	FullName  string `json:"full_name"`
-	Phone     string `json:"phone"`
-	BirthDate string `json:"birth_date"`
+	PatientID int      `json:"patient_id"`
+	FullName  string   `json:"full_name"`
+	Phone     string   `json:"phone"`
+	Phones    []string `json:"phones,omitempty"`
+	BirthDate string   `json:"birth_date"`
 }
 
 func (h PatientHandler) Search(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +71,7 @@ func (h PatientHandler) Search(w http.ResponseWriter, r *http.Request) {
 			PatientID: p.PatientID,
 			FullName:  p.FullName,
 			Phone:     p.Phone,
+			Phones:    p.Phones,
 		}
 		if p.BirthDate != nil {
 			dto.BirthDate = p.BirthDate.Format("2006-01-02")
