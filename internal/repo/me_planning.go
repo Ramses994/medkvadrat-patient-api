@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// PlanningVisit is one PLANNING row for the patient cabinet (read-only).
+// PlanningVisit is one PLANNING or unlinked MOTCONSU row for the patient cabinet (read-only).
 type PlanningVisit struct {
 	PlanningID   int64
+	MotconsuID   int64
 	StartsAt     string // minute precision, display only
 	StartsAtFull string // DATE_START with seconds: state boundary and ApptVersion
 	DurationMin  int
@@ -118,12 +119,22 @@ func (r *MeRepo) PlanningAppointments(ctx context.Context, patientID int64, now 
 }
 
 // PlanningVisits lists arrivals (PATIENT_ARRIVEE=1) in a DATE_CONS window, newest first.
+// Unlinked EMR charts for the same patient are merged so a second card is not empty
+// when PLANNING rows fail the history visibility gate.
 func (r *MeRepo) PlanningVisits(ctx context.Context, patientID int64, from, to time.Time) ([]PlanningVisit, error) {
-	return scanPlanningVisits(ctx, r.db, planningVisitsSQL(),
+	rows, err := scanPlanningVisits(ctx, r.db, planningVisitsSQL(),
 		sql.Named("pid", patientID),
 		sql.Named("from", from.Format("2006-01-02")),
 		sql.Named("to", to.Format("2006-01-02")),
 	)
+	if err != nil {
+		return nil, err
+	}
+	charts, err := r.chartVisits(ctx, patientID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	return mergeChartVisits(rows, charts), nil
 }
 
 func scanPlanningVisits(ctx context.Context, db *sql.DB, q string, args ...any) ([]PlanningVisit, error) {

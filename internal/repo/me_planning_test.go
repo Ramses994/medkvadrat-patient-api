@@ -188,6 +188,9 @@ func TestPlanningVisits_NullDateStartKeepsList(t *testing.T) {
 			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "", "Терапия").
 		AddRow(int64(11), nil, nil, 20, int64(0), int64(1),
 			int64(106), "К", int64(1), "П", "П", "", int64(1), int64(2), "", "Терапия"))
+	mock.ExpectQuery(`(?s)FROM MOTCONSU m`).WillReturnRows(sqlmock.NewRows([]string{
+		"MOTCONSU_ID", "STARTS_AT", "STARTS_AT_FULL", "MEDECINS_ID", "NOM", "PRENOM", "PATRONYME", "EXAM_NAME", "PLANNING_ID",
+	}))
 	r := &MeRepo{db: db}
 	from := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC)

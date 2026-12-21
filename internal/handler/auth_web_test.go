@@ -49,6 +49,14 @@ func (f *fakeAuth) WebLogout(_ context.Context, refresh, session string) (bool, 
 	f.calls = append(f.calls, "web-logout:"+refresh+":"+session)
 	return true, nil
 }
+func (f *fakeAuth) WebSwitchCard(_ context.Context, current, target int64, refresh string) (Tokens, error) {
+	f.calls = append(f.calls, "web-switch")
+	return Tokens{Access: "acc", Refresh: "webref", AccessExpiresIn: 900, RefreshExpiresIn: 1200, Session: "sid-1"}, nil
+}
+func (f *fakeAuth) WebLinkedCards(_ context.Context, current int64, refresh string) ([]Candidate, error) {
+	f.calls = append(f.calls, "web-cards")
+	return []Candidate{{PatientID: current, Label: "Профиль"}}, nil
+}
 
 // TestAuth_WithoutWebHeaderBytesUnchanged pins the mobile contract: same status, headers and body bytes
 // as before the web session, with or without an unrelated X-LK-Client value.

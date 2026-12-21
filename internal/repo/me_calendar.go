@@ -29,6 +29,9 @@ func (r *MeRepo) HistoryYears(ctx context.Context, patientID int64) ([]int, erro
 	if err := r.collectVisitYears(ctx, patientID, seen); err != nil {
 		return nil, err
 	}
+	if err := r.collectChartYears(ctx, patientID, seen); err != nil {
+		return nil, err
+	}
 	if err := r.collectStudyYears(ctx, patientID, seen); err != nil {
 		return nil, err
 	}
@@ -46,6 +49,16 @@ LEFT JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
 LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
 WHERE p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL() + `
   AND ` + visitCalendarDayExpr + ` IS NOT NULL`
+	return scanYears(ctx, r.db, q, patientID, seen)
+}
+
+func (r *MeRepo) collectChartYears(ctx context.Context, patientID int64, seen map[int]struct{}) error {
+	q := `
+SELECT DISTINCT YEAR(m.DATE_CONSULTATION)
+FROM MOTCONSU m
+WHERE m.PATIENTS_ID = @pid
+  AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')
+  AND m.DATE_CONSULTATION IS NOT NULL`
 	return scanYears(ctx, r.db, q, patientID, seen)
 }
 

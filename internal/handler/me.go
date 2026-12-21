@@ -22,6 +22,8 @@ type MeService interface {
 	MeAppointments(ctx context.Context, patientID int64, now time.Time, kind string) ([]repo.PlanningVisit, error)
 	MeVisits(ctx context.Context, patientID int64, from, to time.Time) ([]repo.PlanningVisit, error)
 	MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error)
+	MeChartResult(ctx context.Context, patientID, motconsuID int64) (repo.VisitResult, error)
+	MeCards(ctx context.Context, patientID int64) ([]Candidate, error)
 	MeStudies(ctx context.Context, patientID int64) ([]repo.Study, error)
 	MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error)
 	MeHistoryYears(ctx context.Context, patientID int64) ([]int, error)
@@ -93,6 +95,7 @@ type meDoctorDTO struct {
 
 type mePlanningDTO struct {
 	PlanningID   int64        `json:"planning_id"`
+	MotconsuID   int64        `json:"motconsu_id,omitempty"`
 	StartsAt     string       `json:"starts_at"`
 	DurationMin  int          `json:"duration_min"`
 	State        string       `json:"state"`
@@ -111,6 +114,7 @@ func planningDTO(v repo.PlanningVisit, now time.Time, forceAttended bool, waitli
 	}
 	dto := mePlanningDTO{
 		PlanningID:   v.PlanningID,
+		MotconsuID:   v.MotconsuID,
 		StartsAt:     v.StartsAt,
 		DurationMin:  v.DurationMin,
 		State:        state,
@@ -178,7 +182,7 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 	out := make([]mePlanningDTO, 0, len(rows))
 	for _, row := range rows {
 		// SQL already drops name-based waitlist; drop configured waitlist exam ids too.
-		if repo.IsWaitlistExam(row.ExamName, row.PlExamID, h.WaitlistExamIDs) {
+		if row.PlanningID > 0 && repo.IsWaitlistExam(row.ExamName, row.PlExamID, h.WaitlistExamIDs) {
 			continue
 		}
 		out = append(out, planningDTO(row, now, true, h.WaitlistExamIDs))
@@ -218,6 +222,7 @@ type meVisitReferralDTO struct {
 
 type meVisitResultDTO struct {
 	PlanningID    int64                `json:"planning_id"`
+	MotconsuID    int64                `json:"motconsu_id,omitempty"`
 	StartsAt      string               `json:"starts_at"`
 	Branch        *meBranchDTO         `json:"branch,omitempty"`
 	Doctor        *meDoctorDTO         `json:"doctor,omitempty"`
@@ -266,6 +271,7 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 	}
 	out := meVisitResultDTO{
 		PlanningID:    row.PlanningID,
+		MotconsuID:    row.MotconsuID,
 		StartsAt:      row.StartsAt,
 		Arrived:       row.Arrived,
 		HasProtocol:   row.HasProtocol,
@@ -331,6 +337,84 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	response.OK(w, out)
+}
+
+func (h MeHandler) ChartResult(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	motconsuID, err := strconv.ParseInt(r.PathValue("motconsu_id"), 10, 64)
+	if err != nil || motconsuID <= 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "motconsu_id")
+		return
+	}
+	row, err := h.Svc.MeChartResult(r.Context(), pid, motconsuID)
+	if err != nil {
+		if errors.Is(err, repo.ErrVisitNotFound) {
+			response.Error(w, http.StatusNotFound, "NOT_FOUND", "Запись не найдена")
+			return
+		}
+		if h.Logger != nil {
+			h.Logger.Error("me chart result failed", "class", "visit_read", "patient_id", pid)
+		}
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	out := meVisitResultDTO{
+		PlanningID:    row.PlanningID,
+		MotconsuID:    row.MotconsuID,
+		StartsAt:      row.StartsAt,
+		Arrived:       row.Arrived,
+		HasProtocol:   row.HasProtocol,
+		ProtocolLabel: row.ProtocolLabel,
+		SummaryText:   row.SummaryText,
+		Services:      []meVisitServiceDTO{},
+		Referrals:     []meVisitReferralDTO{},
+	}
+	if row.DoctorName != "" {
+		out.Doctor = &meDoctorDTO{Name: row.DoctorName}
+	}
+	if row.ExamName != "" {
+		ex := row.ExamName
+		out.ExamName = &ex
+	}
+	if len(row.Sections) > 0 {
+		out.Sections = make([]meVisitSectionDTO, 0, len(row.Sections))
+		for _, section := range row.Sections {
+			text := strings.TrimSpace(section.Text)
+			if text == "" {
+				continue
+			}
+			out.Sections = append(out.Sections, meVisitSectionDTO{Key: section.Key, Title: section.Title, Text: text})
+		}
+	}
+	if !row.HasProtocol || strings.TrimSpace(row.SummaryText) == "" || len(out.Sections) == 0 {
+		out.EmptyMessage = "Результат приёма пока не заполнен в медицинской карте."
+		out.Sections = nil
+	}
+	response.OK(w, out)
+}
+
+func (h MeHandler) Cards(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	rows, err := h.Svc.MeCards(r.Context(), pid)
+	if err != nil {
+		if h.Logger != nil {
+			h.Logger.Error("me cards failed", "class", "card_read", "patient_id", pid)
+		}
+		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	if rows == nil {
+		rows = []Candidate{}
+	}
+	response.OK(w, rows)
 }
 
 type meHistoryListDTO struct {

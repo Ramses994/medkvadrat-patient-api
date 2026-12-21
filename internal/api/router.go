@@ -86,6 +86,8 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.Handle("POST /api/auth/otp/select-patient", webSameOrigin(cfg.Auth.WebOrigins, authH.OTPSelectPatient))
 	mux.Handle("POST /api/auth/refresh", webSameOrigin(cfg.Auth.WebOrigins, authH.Refresh))
 	mux.Handle("POST /api/auth/logout", webSameOrigin(cfg.Auth.WebOrigins, authH.Logout))
+	mux.Handle("POST /api/auth/switch-card", webSameOrigin(cfg.Auth.WebOrigins, authH.SwitchCard))
+	mux.HandleFunc("GET /api/auth/cards", authH.Cards)
 
 	// Protected (step 1: protect all existing /api/* endpoints except /api/health)
 	mux.HandleFunc("/api/schedule/changes", scheduleH.Changes)
@@ -105,9 +107,11 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.HandleFunc("GET /api/catalog/booking-options", bookingH.Options)
 	mux.HandleFunc("GET /api/catalog/slots", bookingH.Slots)
 	mux.HandleFunc("GET /api/me/profile", meH.Profile)
+	mux.HandleFunc("GET /api/me/cards", meH.Cards)
 	mux.HandleFunc("GET /api/me/appointments", meH.Appointments)
 	mux.HandleFunc("GET /api/me/visits", meH.Visits)
 	mux.HandleFunc("GET /api/me/visits/{planning_id}/result", meH.VisitResult)
+	mux.HandleFunc("GET /api/me/charts/{motconsu_id}/result", meH.ChartResult)
 	mux.HandleFunc("GET /api/me/studies", meH.Studies)
 	mux.HandleFunc("GET /api/me/studies/{study_id}/file", meH.StudyFile)
 	bookH := handler.BookingHandler{API: svc, Actor: tokenLabel(cfg.APIToken), LAN: middleware.AllowCIDRs{Nets: cidrNetsOrDefault(cfg)}}
@@ -168,6 +172,10 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	var base http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/dashboard") {
 			dashReady.Wrap(cidr.Wrap(mux)).ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/api/auth/switch-card" || r.URL.Path == "/api/auth/cards" {
+			reqPatient.Wrap(mux).ServeHTTP(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/auth/") || r.URL.Path == "/api/health" {

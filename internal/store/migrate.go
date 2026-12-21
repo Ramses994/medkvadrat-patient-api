@@ -289,6 +289,13 @@ CREATE TABLE IF NOT EXISTS schedule_call_mark_log (
 		return fmt.Errorf("refresh sid index: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS web_session_acl (
+  sid TEXT PRIMARY KEY,
+  patient_ids TEXT NOT NULL
+)`); err != nil {
+		return fmt.Errorf("web session acl: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS staff_admin_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   actor_id INTEGER NOT NULL,

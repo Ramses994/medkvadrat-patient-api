@@ -42,6 +42,14 @@ func (fakeMeSvc) MeVisits(ctx context.Context, patientID int64, from, to time.Ti
 	}}, nil
 }
 
+func (fakeMeSvc) MeChartResult(ctx context.Context, patientID, motconsuID int64) (repo.VisitResult, error) {
+	return repo.VisitResult{}, repo.ErrVisitNotFound
+}
+
+func (fakeMeSvc) MeCards(ctx context.Context, patientID int64) ([]Candidate, error) {
+	return []Candidate{{PatientID: patientID, Label: "Профиль"}}, nil
+}
+
 func (fakeMeSvc) MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error) {
 	if patientID != 1548055 || planningID != 11737097 {
 		return repo.VisitResult{}, repo.ErrVisitNotFound

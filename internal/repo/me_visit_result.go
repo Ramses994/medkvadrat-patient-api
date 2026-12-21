@@ -19,9 +19,10 @@ var ErrVisitSchema = errors.New("visit schema")
 // The visit stays a header without a protocol and without a time fallback.
 var errChartUnavailable = errors.New("visit chart unavailable")
 
-// VisitResult is a patient-safe summary of an EMR visit linked to a PLANNING row.
+// VisitResult is a patient-safe summary of an EMR visit linked to a PLANNING row or chart.
 type VisitResult struct {
 	PlanningID    int64
+	MotconsuID    int64
 	StartsAt      string
 	BranchID      int
 	BranchCode    string
