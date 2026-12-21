@@ -70,12 +70,16 @@ func planningAppointmentsSQL(kind string) (string, error) {
 		window = `p.DATE_START >= CONVERT(datetime, @now, 126) AND p.DATE_START < DATEADD(day, 180, CONVERT(datetime, @now, 126))`
 		order = `ORDER BY p.DATE_START`
 	case "past":
-		window = `p.DATE_START < CONVERT(datetime, @now, 126) AND p.DATE_START >= DATEADD(year, -3, CONVERT(datetime, @now, 126))`
+		window = `p.DATE_START < CONVERT(datetime, @now, 126)`
 		order = `ORDER BY p.DATE_START DESC`
 	default:
 		return "", fmt.Errorf("invalid kind")
 	}
-	return planningVisitSelect(200) + `
+	limit := 200
+	if kind == "past" {
+		limit = 2000
+	}
+	return planningVisitSelect(limit) + `
 WHERE p.PATIENTS_ID = @pid
   AND ISNULL(p.STATUS, 0) = 0
   AND ` + window + `
@@ -96,10 +100,10 @@ func planningHistoryVisibilitySQL() string {
 func planningVisitsSQL() string {
 	// History feed: arrived visits only — no cancelled, no waitlist, doctor assigned.
 	// Diagnostic PDFs stay on GET /api/me/studies, not here.
-	return planningVisitSelect(500) + `
+	return planningVisitSelect(5000) + `
 WHERE p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL() + `
-  AND p.DATE_CONS >= CONVERT(date, @from, 23)
-  AND p.DATE_CONS <= CONVERT(date, @to, 23)
+  AND ` + visitCalendarDayExpr + ` >= CONVERT(date, @from, 23)
+  AND ` + visitCalendarDayExpr + ` <= CONVERT(date, @to, 23)
 ORDER BY ` + visitAnchorExpr + ` DESC`
 }
 

@@ -109,8 +109,8 @@ func TestPlanningSQL_KeepsHeureModuloAndLimits(t *testing.T) {
 		limit string
 	}{
 		{name: "appointments_upcoming", limit: "200"},
-		{name: "appointments_past", limit: "200"},
-		{name: "visits", limit: "500"},
+		{name: "appointments_past", limit: "2000"},
+		{name: "visits", limit: "5000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var q string

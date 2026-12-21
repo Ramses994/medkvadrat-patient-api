@@ -128,6 +128,37 @@ func (s *Services) MeStudies(ctx context.Context, patientID int64) ([]repo.Study
 	return s.Repos.Me.StudiesByPatient(ctx, patientID)
 }
 
+func (s *Services) MeHistoryYears(ctx context.Context, patientID int64) ([]int, error) {
+	return s.Repos.Me.HistoryYears(ctx, patientID)
+}
+
+func (s *Services) MeCalendarMonth(ctx context.Context, patientID int64, year, month int) ([]repo.CalendarDay, error) {
+	return s.Repos.Me.CalendarMonth(ctx, patientID, year, month)
+}
+
+func (s *Services) MeCalendarDate(ctx context.Context, patientID int64, day time.Time) (repo.CalendarDateDetail, error) {
+	detail, err := s.Repos.Me.CalendarDate(ctx, patientID, day)
+	if err != nil {
+		return detail, err
+	}
+	rows, err := s.Repos.Patient.LabPanels(ctx, strconv.FormatInt(patientID, 10), 0)
+	if err != nil {
+		return detail, err
+	}
+	key := day.Format("2006-01-02")
+	panels := repo.BuildLabPanels(rows)
+	for _, p := range panels {
+		stamp := p.ReadyAt
+		if stamp == "" {
+			stamp = p.OrderedAt
+		}
+		if len(stamp) >= 10 && stamp[:10] == key {
+			detail.Analyses = append(detail.Analyses, p)
+		}
+	}
+	return detail, nil
+}
+
 func (s *Services) MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error) {
 	return s.Repos.Me.StudyPDF(ctx, patientID, studyID)
 }
