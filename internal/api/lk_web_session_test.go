@@ -148,6 +148,7 @@ type webReq struct {
 	web                bool
 	origin             string
 	cookie             string
+	access             string
 }
 
 func (e *webEnv) do(r webReq) *httptest.ResponseRecorder {
@@ -161,6 +162,9 @@ func (e *webEnv) do(r webReq) *httptest.ResponseRecorder {
 	}
 	if r.cookie != "" {
 		req.AddCookie(&http.Cookie{Name: "lk_refresh", Value: r.cookie})
+	}
+	if r.access != "" {
+		req.Header.Set("Authorization", "Bearer "+r.access)
 	}
 	w := httptest.NewRecorder()
 	e.h.ServeHTTP(w, req)

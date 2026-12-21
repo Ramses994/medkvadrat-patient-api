@@ -824,6 +824,52 @@ const refreshRaceWindow = 10 * time.Second
 // WebRefresh rotates a web cabinet refresh token. Absolute session TTL is not extended; idle window resets.
 // expectedSession, when set, must match the cookie session or the call returns 409 SESSION_CHANGED.
 // A token rotated less than refreshRaceWindow ago yields 409 REFRESH_RACE without killing the sid.
+// WebSwitchCard reissues the web session for another card on the same phone.
+func (s *Services) WebSwitchCard(ctx context.Context, currentPatientID, targetPatientID int64, refresh string) (handler.Tokens, error) {
+	if currentPatientID <= 0 || targetPatientID <= 0 {
+		return handler.Tokens{}, apperr.New(http.StatusForbidden, "FORBIDDEN", "Forbidden")
+	}
+	row, claims, err := s.liveRefresh(ctx, auth.ClientWeb, refresh)
+	if err != nil {
+		return handler.Tokens{}, err
+	}
+	if row.PatientID != currentPatientID {
+		return handler.Tokens{}, apperr.ErrUnauthorized
+	}
+	cards, err := s.sessionChooserCards(ctx, currentPatientID, refresh)
+	if err != nil {
+		var ae *apperr.AppError
+		if errors.As(err, &ae) {
+			return handler.Tokens{}, ae
+		}
+		return handler.Tokens{}, apperr.New(http.StatusBadGateway, "INTERNAL", "Не получилось связаться с клиникой, попробуйте ещё раз через минуту")
+	}
+	if !switchAllowed(cards, targetPatientID) {
+		return handler.Tokens{}, apperr.New(http.StatusForbidden, "FORBIDDEN", "Forbidden")
+	}
+	now := time.Now()
+	tx, err := s.SQLite.BeginTx(ctx, nil)
+	if err != nil {
+		return handler.Tokens{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	defer tx.Rollback()
+	revoked, err := auth.RevokeOnce(ctx, tx, claims.JTI, now)
+	if err != nil {
+		return handler.Tokens{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	if !revoked {
+		return handler.Tokens{}, apperr.ErrUnauthorized
+	}
+	tok, err := s.issueTokensExec(ctx, tx, auth.ClientWeb, targetPatientID, "", row.Sid, row.SessionExpiresAt)
+	if err != nil {
+		return handler.Tokens{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	if err := tx.Commit(); err != nil {
+		return handler.Tokens{}, apperr.New(http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+	}
+	return tok, nil
+}
+
 func (s *Services) WebRefresh(ctx context.Context, refresh, expectedSession string) (handler.Tokens, error) {
 	row, claims, err := s.liveRefresh(ctx, auth.ClientWeb, refresh)
 	if err != nil {
@@ -1605,6 +1651,16 @@ func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requ
 	if err := s.assertOTPPhoneAllowedOn(ctx, conn, phone); err != nil {
 		return handler.Tokens{}, err
 	}
+	var chooserIDs []int64
+	if client == auth.ClientWeb {
+		chooserIDs, err = lockedChooserIDs(ctx, conn, requestID)
+		if err != nil {
+			return handler.Tokens{}, err
+		}
+		if len(chooserIDs) == 0 {
+			chooserIDs = []int64{patientID}
+		}
+	}
 	if err := otp.NewRepo(s.SQLite).Consume(ctx, conn, requestID, patientID, now, proofHash, candidatesVersion); err != nil {
 		return handler.Tokens{}, err
 	}
@@ -1616,6 +1672,11 @@ func (s *Services) consumeAndIssue(ctx context.Context, client auth.Client, requ
 	tok, err := s.issueTokensExec(ctx, conn, client, patientID, phone, "", time.Time{})
 	if err != nil {
 		return handler.Tokens{}, err
+	}
+	if client == auth.ClientWeb {
+		if err := auth.PutSessionACL(ctx, conn, tok.Session, chooserIDs); err != nil {
+			return handler.Tokens{}, err
+		}
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return handler.Tokens{}, err

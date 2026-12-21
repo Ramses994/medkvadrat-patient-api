@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/apperr"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/middleware"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/response"
 )
 
@@ -23,6 +24,8 @@ type AuthService interface {
 	WebRefresh(ctx context.Context, refresh, expectedSession string) (Tokens, error)
 	// WebLogout revokes the cookie session unless expectedSession is set and differs (then ClearCookie is false).
 	WebLogout(ctx context.Context, refresh, expectedSession string) (clearCookie bool, err error)
+	WebSwitchCard(ctx context.Context, currentPatientID, targetPatientID int64, refresh string) (Tokens, error)
+	WebLinkedCards(ctx context.Context, currentPatientID int64, refresh string) ([]Candidate, error)
 }
 
 type AuthHandler struct {
@@ -201,6 +204,70 @@ func (h AuthHandler) OTPSelectPatient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.OK(w, tok)
+}
+
+func (h AuthHandler) Cards(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	prev := ""
+	if c, cerr := r.Cookie(RefreshCookie); cerr == nil {
+		prev = c.Value
+	}
+	if prev == "" {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	rows, err := h.Svc.WebLinkedCards(r.Context(), pid, prev)
+	if err != nil {
+		var ae *apperr.AppError
+		if errors.As(err, &ae) {
+			response.Error(w, ae.Status, ae.Code, ae.Message)
+			return
+		}
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	if rows == nil {
+		rows = []Candidate{}
+	}
+	response.OK(w, rows)
+}
+
+func (h AuthHandler) SwitchCard(w http.ResponseWriter, r *http.Request) {
+	pid, ok := middleware.PatientIDFromContext(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	var body struct {
+		PatientID int64 `json:"patient_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PatientID <= 0 {
+		response.Error(w, http.StatusBadRequest, "VALIDATION", "patient_id обязателен")
+		return
+	}
+	prev := ""
+	if c, cerr := r.Cookie(RefreshCookie); cerr == nil {
+		prev = c.Value
+	}
+	if prev == "" {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	tok, err := h.Svc.WebSwitchCard(r.Context(), pid, body.PatientID, prev)
+	if err != nil {
+		var ae *apperr.AppError
+		if errors.As(err, &ae) {
+			response.Error(w, ae.Status, ae.Code, ae.Message)
+			return
+		}
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	h.writeWebTokens(w, tok)
 }
 
 func (h AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {

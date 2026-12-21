@@ -13,6 +13,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/apperr"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/config"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/confirmations"
+	"github.com/medkvadrat/medkvadrat-patient-api/internal/handler"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/health"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/maxbot"
 	"github.com/medkvadrat/medkvadrat-patient-api/internal/medialogwrite"
@@ -122,6 +123,41 @@ func (s *Services) MeVisits(ctx context.Context, patientID int64, from, to time.
 
 func (s *Services) MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error) {
 	return s.Repos.Me.VisitResultByPlanningID(ctx, patientID, planningID)
+}
+
+func (s *Services) MeChartResult(ctx context.Context, patientID, motconsuID int64) (repo.VisitResult, error) {
+	return s.Repos.Me.VisitResultByMotconsuID(ctx, patientID, motconsuID)
+}
+
+func (s *Services) MeCards(ctx context.Context, patientID int64) ([]handler.Candidate, error) {
+	// JWT alone cannot prove the login chooser. Cookie-backed GET /api/auth/cards is the session list.
+	return []handler.Candidate{{PatientID: patientID, Label: "Профиль"}}, nil
+}
+
+func (s *Services) linkedCards(ctx context.Context, patientID int64) ([]repo.OTPPatient, error) {
+	prof, err := s.Repos.Me.Profile(ctx, patientID)
+	if err != nil {
+		return nil, err
+	}
+	phone := repo.NormalizePhone(prof.Phone)
+	if phone == "" {
+		return []repo.OTPPatient{{PatientID: patientID}}, nil
+	}
+	pats, err := s.Repos.Patient.OTPPatientsByPhone(ctx, phone)
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for _, p := range pats {
+		if p.PatientID == patientID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return []repo.OTPPatient{{PatientID: patientID, LastName: "", FirstName: ""}}, nil
+	}
+	return pats, nil
 }
 
 func (s *Services) MeStudies(ctx context.Context, patientID int64) ([]repo.Study, error) {
