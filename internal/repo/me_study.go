@@ -28,7 +28,7 @@ const studyPDFMaxBytes = 12 << 20
 // File-based Medialog IMAGES (FileName + VIRTUAL_DISKS_ID), no IMAGE/NAME/EXT columns.
 // Date_Consultation is the consultation/study date; KRN_CREATE_DATE is the fallback.
 const studyListSQLFile = `
-SELECT TOP 100
+SELECT TOP 2000
   im.Images_ID,
   ISNULL(CAST(im.FileName AS varchar(200)), ''),
   CASE
@@ -55,7 +55,7 @@ ORDER BY COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) DESC, im.Images_ID D
 
 // studyListSQLFileRubric uses RUBRICS.Name as the EMR catalog label (FOLDER stays path-only for open).
 const studyListSQLFileRubric = `
-SELECT TOP 100
+SELECT TOP 2000
   im.Images_ID,
   ISNULL(CAST(im.FileName AS varchar(200)), ''),
   CASE
@@ -105,7 +105,7 @@ WHERE Images_ID = @id
 
 // Classic blob schema kept for older catalogs that still expose IMAGE/NAME/EXT.
 const studyListSQLBlob = `
-SELECT TOP 100
+SELECT TOP 2000
   IMAGES_ID,
   ISNULL(CAST(NAME AS varchar(200)), ''),
   CASE
@@ -911,7 +911,7 @@ func buildStudySQL(ctx context.Context, db *sql.DB, cols map[string]string) (stu
 	if externalOK {
 		where += " AND ISNULL(ExternalFile, 0) = 0"
 	}
-	list := "SELECT TOP 100 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int), CAST(NULL AS datetime), CAST(NULL AS datetime) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
+	list := "SELECT TOP 2000 IMAGES_ID, " + nameExpr + ", " + extExpr + ", CAST(0 AS int), CAST(NULL AS datetime), CAST(NULL AS datetime) FROM dbo.IMAGES WHERE " + where + " ORDER BY IMAGES_ID DESC"
 	if blob != "" {
 		pdf := "SELECT CASE WHEN DATALENGTH(" + blob + ") BETWEEN 1 AND @max THEN " + blob + " ELSE NULL END FROM dbo.IMAGES WHERE IMAGES_ID = @id AND " + where
 		return studySQL{list: list, pdf: pdf, mode: studyModeBlob}, true

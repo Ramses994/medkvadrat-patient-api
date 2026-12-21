@@ -116,6 +116,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	mux.HandleFunc("GET /api/internal/write-ops", bookH.List)
 	mux.HandleFunc("POST /api/internal/write-ops/{op_id}/resolve", bookH.Resolve)
 	mux.HandleFunc("GET /api/me/lab-panels", meH.LabPanels)
+	mux.HandleFunc("GET /api/calendar", meH.Calendar)
 
 	// Server-to-server (API_TOKEN), same as /api/reminders/due.
 	mux.HandleFunc("POST /api/internal/confirmations", confirmationsH.Upsert)
@@ -173,7 +174,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 			mux.ServeHTTP(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/me/") || strings.HasPrefix(r.URL.Path, "/api/catalog/") {
+		if strings.HasPrefix(r.URL.Path, "/api/me/") || strings.HasPrefix(r.URL.Path, "/api/catalog/") || r.URL.Path == "/api/calendar" {
 			reqPatient.Wrap(mux).ServeHTTP(w, r)
 			return
 		}

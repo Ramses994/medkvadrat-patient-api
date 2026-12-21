@@ -118,6 +118,27 @@ func (fakeMeSvc) LabPanels(ctx context.Context, patientID string, daysBack int) 
 	}, nil
 }
 
+func (fakeMeSvc) MeHistoryYears(ctx context.Context, patientID int64) ([]int, error) {
+	return []int{2026}, nil
+}
+
+func (fakeMeSvc) MeCalendarMonth(ctx context.Context, patientID int64, year, month int) ([]repo.CalendarDay, error) {
+	if patientID != 1548055 {
+		return []repo.CalendarDay{}, nil
+	}
+	return []repo.CalendarDay{{Date: "2026-06-26", Types: []string{"visit"}, Count: 1}}, nil
+}
+
+func (fakeMeSvc) MeCalendarDate(ctx context.Context, patientID int64, day time.Time) (repo.CalendarDateDetail, error) {
+	return repo.CalendarDateDetail{
+		Date:         day.Format("2006-01-02"),
+		Appointments: []repo.PlanningVisit{},
+		Visits:       []repo.PlanningVisit{},
+		Analyses:     []repo.LabPanel{},
+		Studies:      []repo.Study{},
+	}, nil
+}
+
 func TestGolden_Me_Profile_OK(t *testing.T) {
 	h := MeHandler{Svc: fakeMeSvc{}}
 	r := httptest.NewRequest(http.MethodGet, "/api/me/profile", nil)

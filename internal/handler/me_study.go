@@ -35,7 +35,17 @@ func (h MeHandler) Studies(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
+	yearFilter := 0
+	if y := strings.TrimSpace(r.URL.Query().Get("year")); y != "" {
+		n, nerr := strconv.Atoi(y)
+		if nerr != nil || n < 1900 || n > 2100 {
+			response.Error(w, http.StatusBadRequest, "VALIDATION", "year: формат YYYY")
+			return
+		}
+		yearFilter = n
+	}
 	out := make([]meStudyDTO, 0, len(rows))
+	seen := map[int]struct{}{}
 	for _, row := range rows {
 		title := studyTitle(row.Kind, row.Title)
 		desc := row.Description
@@ -48,16 +58,29 @@ func (h MeHandler) Studies(w http.ResponseWriter, r *http.Request) {
 		default:
 			avail = repo.StudyUnknown
 		}
-		out = append(out, meStudyDTO{
+		dto := meStudyDTO{
 			ID:           row.ID,
 			Kind:         studyKind(row.Kind),
 			Title:        title,
 			StudyDate:    formatStudyDate(row.StudyDate),
 			Description:  desc,
 			Availability: avail,
-		})
+		}
+		if dto.StudyDate != nil {
+			if y := yearFromStamp(*dto.StudyDate); y > 0 {
+				seen[y] = struct{}{}
+				if yearFilter != 0 && y != yearFilter {
+					continue
+				}
+			} else if yearFilter != 0 {
+				continue
+			}
+		} else if yearFilter != 0 {
+			continue
+		}
+		out = append(out, dto)
 	}
-	response.OK(w, out)
+	response.OK(w, meHistoryListDTO{Items: out, AvailableYears: sortedYears(seen)})
 }
 
 func formatStudyDate(t *time.Time) *string {

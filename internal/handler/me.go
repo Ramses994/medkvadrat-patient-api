@@ -24,6 +24,9 @@ type MeService interface {
 	MeVisitResult(ctx context.Context, patientID, planningID int64) (repo.VisitResult, error)
 	MeStudies(ctx context.Context, patientID int64) ([]repo.Study, error)
 	MeStudyPDF(ctx context.Context, patientID, studyID int64) ([]byte, error)
+	MeHistoryYears(ctx context.Context, patientID int64) ([]int, error)
+	MeCalendarMonth(ctx context.Context, patientID int64, year, month int) ([]repo.CalendarDay, error)
+	MeCalendarDate(ctx context.Context, patientID int64, day time.Time) (repo.CalendarDateDetail, error)
 	LabPanels(ctx context.Context, patientID string, daysBack int) ([]repo.LabPanel, error)
 }
 
@@ -161,7 +164,7 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	from, to, err := parseVisitWindow(r.URL.Query().Get("from"), r.URL.Query().Get("to"), now)
+	from, to, err := parseVisitWindow(r.URL.Query().Get("from"), r.URL.Query().Get("to"), r.URL.Query().Get("year"), now)
 	if err != nil {
 		response.Error(w, http.StatusBadRequest, "VALIDATION", err.Error())
 		return
@@ -180,7 +183,11 @@ func (h MeHandler) Visits(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, planningDTO(row, now, true, h.WaitlistExamIDs))
 	}
-	response.OK(w, out)
+	years, yerr := h.Svc.MeHistoryYears(r.Context(), pid)
+	if yerr != nil {
+		years = yearsFromVisitDTOs(out)
+	}
+	response.OK(w, meHistoryListDTO{Items: out, AvailableYears: years})
 }
 
 type meVisitSectionDTO struct {
@@ -326,14 +333,28 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, out)
 }
 
-func parseVisitWindow(fromRaw, toRaw string, now time.Time) (time.Time, time.Time, error) {
+type meHistoryListDTO struct {
+	Items          any   `json:"items"`
+	AvailableYears []int `json:"available_years"`
+}
+
+func parseVisitWindow(fromRaw, toRaw, yearRaw string, now time.Time) (time.Time, time.Time, error) {
 	loc, err := time.LoadLocation("Europe/Moscow")
 	if err != nil {
 		loc = time.FixedZone("MSK", 3*3600)
 	}
 	today := now.In(loc)
 	to := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, loc)
-	from := to.AddDate(-1, 0, 0)
+	from := time.Date(1900, 1, 1, 0, 0, 0, 0, loc)
+	if y := strings.TrimSpace(yearRaw); y != "" {
+		n, nerr := strconv.Atoi(y)
+		if nerr != nil || n < 1900 || n > 2100 {
+			return time.Time{}, time.Time{}, fmt.Errorf("year: формат YYYY")
+		}
+		from = time.Date(n, 1, 1, 0, 0, 0, 0, loc)
+		to = time.Date(n, 12, 31, 0, 0, 0, 0, loc)
+		return from, to, nil
+	}
 	if strings.TrimSpace(fromRaw) != "" {
 		from, err = time.ParseInLocation("2006-01-02", fromRaw, loc)
 		if err != nil {
@@ -349,10 +370,34 @@ func parseVisitWindow(fromRaw, toRaw string, now time.Time) (time.Time, time.Tim
 	if to.Before(from) {
 		return time.Time{}, time.Time{}, fmt.Errorf("to раньше from")
 	}
-	if from.Before(to.AddDate(-3, 0, 0)) {
-		return time.Time{}, time.Time{}, fmt.Errorf("окно не больше 3 лет")
-	}
 	return from, to, nil
+}
+
+func yearsFromVisitDTOs(items []mePlanningDTO) []int {
+	seen := map[int]struct{}{}
+	for _, it := range items {
+		if len(it.StartsAt) >= 4 {
+			if y, err := strconv.Atoi(it.StartsAt[:4]); err == nil && y >= 1900 {
+				seen[y] = struct{}{}
+			}
+		}
+	}
+	return sortedYears(seen)
+}
+
+func sortedYears(seen map[int]struct{}) []int {
+	out := make([]int, 0, len(seen))
+	for y := range seen {
+		out = append(out, y)
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j] > out[i] {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
 }
 
 func (h MeHandler) LabPanels(w http.ResponseWriter, r *http.Request) {
@@ -361,11 +406,11 @@ func (h MeHandler) LabPanels(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
 		return
 	}
-	daysBack := 90
+	daysBack := 0
 	if s := r.URL.Query().Get("days_back"); s != "" {
 		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 || n > 3650 {
-			response.Error(w, http.StatusBadRequest, "VALIDATION", "days_back должен быть числом 0..3650")
+		if err != nil || n < 0 || n > 36500 {
+			response.Error(w, http.StatusBadRequest, "VALIDATION", "days_back должен быть числом 0..36500")
 			return
 		}
 		daysBack = n
@@ -376,5 +421,40 @@ func (h MeHandler) LabPanels(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
-	response.OK(w, rows)
+	yearFilter := 0
+	if y := strings.TrimSpace(r.URL.Query().Get("year")); y != "" {
+		n, nerr := strconv.Atoi(y)
+		if nerr != nil || n < 1900 || n > 2100 {
+			response.Error(w, http.StatusBadRequest, "VALIDATION", "year: формат YYYY")
+			return
+		}
+		yearFilter = n
+	}
+	seen := map[int]struct{}{}
+	filtered := make([]repo.LabPanel, 0, len(rows))
+	for _, row := range rows {
+		y := yearFromStamp(row.ReadyAt)
+		if y == 0 {
+			y = yearFromStamp(row.OrderedAt)
+		}
+		if y > 0 {
+			seen[y] = struct{}{}
+		}
+		if yearFilter == 0 || y == yearFilter {
+			filtered = append(filtered, row)
+		}
+	}
+	response.OK(w, meHistoryListDTO{Items: filtered, AvailableYears: sortedYears(seen)})
+}
+
+func yearFromStamp(s string) int {
+	s = strings.TrimSpace(s)
+	if len(s) < 4 {
+		return 0
+	}
+	n, err := strconv.Atoi(s[:4])
+	if err != nil {
+		return 0
+	}
+	return n
 }
