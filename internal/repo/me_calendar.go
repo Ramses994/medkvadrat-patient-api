@@ -265,8 +265,8 @@ SELECT
 FROM LAB_ANT_RESULTS r
 LEFT JOIN PATDIREC p ON p.PATDIREC_ID = r.PATDIREC_ID AND p.PATIENTS_ID = r.PATIENTS_ID
 WHERE r.PATIENTS_ID = @pid
-  AND r.KRN_CREATE_DATE >= CONVERT(datetime, @from, 23)
-  AND r.KRN_CREATE_DATE < CONVERT(datetime, @to, 23)
+  AND r.KRN_CREATE_DATE >= CONVERT(date, @from, 23)
+  AND r.KRN_CREATE_DATE < CONVERT(date, @to, 23)
 ORDER BY r.PATDIREC_ID DESC, r.GROUP_NAME, r.NAME`,
 		sql.Named("pid", patientID),
 		sql.Named("from", from.Format("2006-01-02")),
@@ -308,8 +308,8 @@ func (r *MeRepo) labDays(ctx context.Context, patientID int64, from, toExclusive
 SELECT DISTINCT CONVERT(varchar(10), r.KRN_CREATE_DATE, 23)
 FROM LAB_ANT_RESULTS r
 WHERE r.PATIENTS_ID = @pid
-  AND r.KRN_CREATE_DATE >= CONVERT(datetime, @from, 23)
-  AND r.KRN_CREATE_DATE < CONVERT(datetime, @to, 23)`,
+  AND r.KRN_CREATE_DATE >= CONVERT(date, @from, 23)
+  AND r.KRN_CREATE_DATE < CONVERT(date, @to, 23)`,
 		sql.Named("pid", patientID),
 		sql.Named("from", from.Format("2006-01-02")),
 		sql.Named("to", toExclusive.Format("2006-01-02")),

@@ -32,8 +32,8 @@ LEFT JOIN MODELS md ON md.Models_ID = m.MODELS_ID
 WHERE m.PATIENTS_ID = @pid
   AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')
   AND m.DATE_CONSULTATION IS NOT NULL
-  AND m.DATE_CONSULTATION >= CONVERT(datetime, @from, 23)
-  AND m.DATE_CONSULTATION < DATEADD(day, 1, CONVERT(datetime, @to, 23))
+  AND m.DATE_CONSULTATION >= CONVERT(date, @from, 23)
+  AND m.DATE_CONSULTATION < DATEADD(day, 1, CONVERT(date, @to, 23))
 ` + chartPublicationSQL + labModelExcludeSQL() + `
 ORDER BY m.DATE_CONSULTATION DESC`
 }

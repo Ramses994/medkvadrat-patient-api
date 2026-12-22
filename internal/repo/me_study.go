@@ -196,8 +196,8 @@ func studyListRangeSQL(list string) string {
 		}
 	}
 	clause := `
-  AND ` + expr + ` >= CONVERT(datetime, @from, 23)
-  AND ` + expr + ` < CONVERT(datetime, @to, 23)
+  AND ` + expr + ` >= CONVERT(date, @from, 23)
+  AND ` + expr + ` < CONVERT(date, @to, 23)
 `
 	if strings.Contains(list, "FROM dbo.IMAGES im") {
 		return strings.Replace(list, "ORDER BY", clause+"ORDER BY", 1)
