@@ -26,6 +26,9 @@ func init() {
 	planningDayUnique = func(context.Context, *sql.DB, int64, int64, sql.NullTime) (bool, error) {
 		return false, nil
 	}
+	loadChartStudyForms = func(context.Context, *sql.DB, int64, int64) (chartStudyForms, error) {
+		return chartStudyForms{}, nil
+	}
 }
 
 func TestVisitResultByPlanningID_OwnerMismatch(t *testing.T) {
@@ -532,6 +535,9 @@ func TestVisitResult_PublicationRevokedBetweenReads(t *testing.T) {
 
 func TestVisitText_AcceptsBytes(t *testing.T) {
 	var got textValue
+	if err := got.Scan("осмотр"); err != nil || got.String != "осмотр" {
+		t.Fatalf("scan string: %q %v", got.String, err)
+	}
 	if err := got.Scan([]byte("осмотр")); err != nil || got.String != "осмотр" {
 		t.Fatalf("scan bytes: %q %v", got.String, err)
 	}

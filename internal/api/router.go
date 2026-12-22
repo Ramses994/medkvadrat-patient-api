@@ -204,7 +204,7 @@ func NewRouter(cfg config.Config, svc *service.Services, logger *slog.Logger) ht
 	h = middleware.Logging(logger, h)
 	h = middleware.RequestID(h)
 	h = middleware.CORS(cfg.CORSAllowedOrigins, h)
-	h = middleware.NoStore([]string{"/api/auth/", "/api/me/"}, h)
+	h = middleware.NoStore([]string{"/api/auth/", "/api/me/", "/api/calendar"}, h)
 
 	return h
 }

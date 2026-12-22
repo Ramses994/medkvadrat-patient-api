@@ -12,6 +12,12 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func init() {
+	loadChartStudyForms = func(context.Context, *sql.DB, int64, int64) (chartStudyForms, error) {
+		return chartStudyForms{}, nil
+	}
+}
+
 func TestClassifyServicePayment(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -130,6 +136,8 @@ func TestLoadVisitReferralsDB_BoundAndDateFallback(t *testing.T) {
 		AddRow(int64(100), "ОАК", int64(0), 2, "2026-07-08 10:00:00", "2026-07-09 12:00:00").
 		AddRow(int64(101), "Биохимия", int64(0), 0, "2026-06-23 09:00:00", nil).
 		AddRow(int64(102), "", int64(0), 0, "2026-06-23 09:00:00", nil))
+	mock.ExpectQuery(`(?s)FROM PATDIREC p[\s\S]*MOTCONSU_RESP_ID[\s\S]*DATA209`).
+		WillReturnRows(sqlmock.NewRows([]string{"PATDIREC_ID", "DATA209_ID", "ZAKLYHENIE"}))
 
 	got, err := loadVisitReferralsDB(context.Background(), db, 7, 55, 900, sql.NullTime{}, true)
 	if err != nil {

@@ -558,6 +558,7 @@ func TestNoStore_AuthAndMeIncludingErrors(t *testing.T) {
 		{"auth bad json", httptest.NewRequest(http.MethodPost, "/api/auth/refresh", strings.NewReader(`{`)), http.StatusBadRequest},
 		{"auth unknown", httptest.NewRequest(http.MethodGet, "/api/auth/nope", nil), http.StatusNotFound},
 		{"me no token", httptest.NewRequest(http.MethodGet, "/api/me/profile", nil), http.StatusUnauthorized},
+		{"calendar no token", httptest.NewRequest(http.MethodGet, "/api/calendar?month=2026-10", nil), http.StatusUnauthorized},
 		{"me validation", func() *http.Request {
 			r := httptest.NewRequest(http.MethodGet, "/api/me/appointments?status=bad", nil)
 			r.Header.Set("Authorization", "Bearer "+access)
