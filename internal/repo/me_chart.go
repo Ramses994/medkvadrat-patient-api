@@ -21,15 +21,20 @@ SELECT TOP (2000)
   ISNULL(d.PRENOM,''),
   ISNULL(d.PATRONYME,''),
   ISNULL(md.ModeleName, '') AS EXAM_NAME,
-  ISNULL(m.PLANNING_ID, 0) AS PLANNING_ID
+  ISNULL(m.PLANNING_ID, 0) AS PLANNING_ID,
+  ISNULL(m.MODELS_ID, 0) AS MODELS_ID,
+  ISNULL(m.REC_STATUS, '') AS REC_STATUS,
+  CAST(ISNULL(m.PUBLISHED, 0) AS int) AS PUBLISHED,
+  CAST(ISNULL(md.AUTO_PUBLIC, 0) AS int) AS AUTO_PUBLIC
 FROM MOTCONSU m
 LEFT JOIN MEDECINS d ON d.MEDECINS_ID = m.MEDECINS_ID
 LEFT JOIN MODELS md ON md.Models_ID = m.MODELS_ID
 WHERE m.PATIENTS_ID = @pid
   AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')
   AND m.DATE_CONSULTATION IS NOT NULL
-  AND CAST(m.DATE_CONSULTATION AS date) >= CONVERT(date, @from, 23)
-  AND CAST(m.DATE_CONSULTATION AS date) <= CONVERT(date, @to, 23)
+  AND m.DATE_CONSULTATION >= CONVERT(datetime, @from, 23)
+  AND m.DATE_CONSULTATION < DATEADD(day, 1, CONVERT(datetime, @to, 23))
+` + chartPublicationSQL + labModelExcludeSQL() + `
 ORDER BY m.DATE_CONSULTATION DESC`
 }
 
@@ -49,12 +54,19 @@ func (r *MeRepo) chartVisits(ctx context.Context, patientID int64, from, to time
 	out := make([]PlanningVisit, 0)
 	for rows.Next() {
 		var v PlanningVisit
-		var starts, startsFull, nom, prenom, patronyme, exam sql.NullString
-		var linked sql.NullInt64
-		if err := rows.Scan(&v.MotconsuID, &starts, &startsFull, &v.MedecinsID, &nom, &prenom, &patronyme, &exam, &linked); err != nil {
+		var starts, startsFull, nom, prenom, patronyme, exam, rec sql.NullString
+		var linked, modelsID sql.NullInt64
+		var published, autoPublic bitInt
+		if err := rows.Scan(&v.MotconsuID, &starts, &startsFull, &v.MedecinsID, &nom, &prenom, &patronyme, &exam, &linked, &modelsID, &rec, &published, &autoPublic); err != nil {
 			return nil, fmt.Errorf("scan chart visit: %w", err)
 		}
 		if v.MotconsuID <= 0 {
+			continue
+		}
+		if !chartPublished(rec.String, published == 1, autoPublic == 1) {
+			continue
+		}
+		if isLabChart(modelsID.Int64, exam.String) {
 			continue
 		}
 		if starts.Valid {
@@ -75,21 +87,95 @@ func (r *MeRepo) chartVisits(ctx context.Context, patientID int64, from, to time
 }
 
 func mergeChartVisits(planning, charts []PlanningVisit) []PlanningVisit {
-	seenPlanning := map[int64]struct{}{}
-	for _, row := range planning {
-		if row.PlanningID > 0 {
-			seenPlanning[row.PlanningID] = struct{}{}
-		}
-	}
 	out := make([]PlanningVisit, 0, len(planning)+len(charts))
 	out = append(out, planning...)
+	visible := map[int64]int{}
+	for i, row := range out {
+		if row.PlanningID > 0 {
+			visible[row.PlanningID] = i
+		}
+	}
+
+	usedChart := map[int64]struct{}{}
+	directCount := map[int64]int{}
 	for _, chart := range charts {
 		if chart.PlanningID > 0 {
-			if _, ok := seenPlanning[chart.PlanningID]; ok {
+			if _, ok := visible[chart.PlanningID]; ok {
+				directCount[chart.PlanningID]++
+			}
+		}
+	}
+	for _, chart := range charts {
+		if chart.MotconsuID <= 0 || chart.PlanningID <= 0 {
+			continue
+		}
+		idx, ok := visible[chart.PlanningID]
+		if !ok {
+			continue
+		}
+		// Direct MOTCONSU.PLANNING_ID match: keep the planning row.
+		// Two charts on the same booking are ambiguous and stay unmerged.
+		if directCount[chart.PlanningID] == 1 {
+			out[idx].MotconsuID = chart.MotconsuID
+			usedChart[chart.MotconsuID] = struct{}{}
+		}
+	}
+
+	planHits := map[int][]int{}
+	chartHits := map[int][]int{}
+	for ci, chart := range charts {
+		if chart.MotconsuID <= 0 {
+			continue
+		}
+		if _, used := usedChart[chart.MotconsuID]; used {
+			continue
+		}
+		if chart.PlanningID > 0 {
+			continue
+		}
+		chartAt, chartOK := visitClock(chart)
+		if !chartOK {
+			continue
+		}
+		for pi, plan := range out {
+			if plan.PlanningID <= 0 || plan.MotconsuID > 0 {
 				continue
 			}
-			// Planning row exists but failed the history gate: keep the EMR chart,
-			// without exposing a planning id the result endpoint would refuse.
+			if !sameDoctor(plan, chart) {
+				continue
+			}
+			planAt, planOK := visitClock(plan)
+			if !planOK || !chartInVisitWindow(planAt, chartAt) {
+				continue
+			}
+			planHits[pi] = append(planHits[pi], ci)
+			chartHits[ci] = append(chartHits[ci], pi)
+		}
+	}
+	for pi, chartsIdx := range planHits {
+		if len(chartsIdx) != 1 {
+			continue
+		}
+		ci := chartsIdx[0]
+		if len(chartHits[ci]) != 1 {
+			continue
+		}
+		chart := charts[ci]
+		out[pi].MotconsuID = chart.MotconsuID
+		usedChart[chart.MotconsuID] = struct{}{}
+	}
+
+	for _, chart := range charts {
+		if chart.MotconsuID <= 0 {
+			continue
+		}
+		if _, used := usedChart[chart.MotconsuID]; used {
+			continue
+		}
+		if chart.PlanningID > 0 {
+			// Visible planning stayed unmatched because the direct link was ambiguous,
+			// or the planning row failed the history gate. Keep the EMR chart and
+			// clear the planning id so the result endpoint is not asked for a guess.
 			chart.PlanningID = 0
 		}
 		out = append(out, chart)
@@ -98,6 +184,29 @@ func mergeChartVisits(planning, charts []PlanningVisit) []PlanningVisit {
 		return out[i].StartsAtFull > out[j].StartsAtFull
 	})
 	return out
+}
+
+func visitClock(v PlanningVisit) (time.Time, bool) {
+	raw := strings.TrimSpace(v.StartsAtFull)
+	if raw == "" {
+		raw = strings.TrimSpace(v.StartsAt)
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, raw, time.UTC); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func chartInVisitWindow(planAt, chartAt time.Time) bool {
+	from := planAt.Add(-visitMatchWindow)
+	until := planAt.Add(visitMatchWindow)
+	return !chartAt.Before(from) && chartAt.Before(until)
+}
+
+func sameDoctor(a, b PlanningVisit) bool {
+	return a.MedecinsID.Valid && b.MedecinsID.Valid && a.MedecinsID.Int64 > 0 && a.MedecinsID.Int64 == b.MedecinsID.Int64
 }
 
 // VisitResultByMotconsuID loads an EMR chart owned by patientID.
@@ -200,6 +309,11 @@ WHERE m.MOTCONSU_ID = @mid
 		Epidemic:         extra.Epidemic,
 		Procedures:       extra.Procedures,
 	})
+	forms, err := loadChartStudyForms(ctx, r.db, patientID, motconsuID)
+	if err != nil {
+		return VisitResult{}, err
+	}
+	out.Sections = appendChartStudySections(out.Sections, forms)
 	out.SummaryText = joinSectionText(out.Sections)
 	return withExtras()
 }

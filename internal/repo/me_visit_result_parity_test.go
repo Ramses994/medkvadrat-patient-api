@@ -9,6 +9,12 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func init() {
+	loadChartStudyForms = func(context.Context, *sql.DB, int64, int64) (chartStudyForms, error) {
+		return chartStudyForms{}, nil
+	}
+}
+
 func TestVisitResult_AutoPublicShowsUnsigned(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	if err != nil {

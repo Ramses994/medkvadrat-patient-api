@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -24,61 +25,44 @@ type CalendarDateDetail struct {
 	Studies      []Study
 }
 
+func historyYearsSQL() string {
+	return `
+SELECT DISTINCT y FROM (
+  SELECT YEAR(` + visitCalendarDayExpr + `) AS y
+  FROM PLANNING p
+  LEFT JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
+  LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
+  WHERE p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL() + `
+    AND ` + visitCalendarDayExpr + ` IS NOT NULL
+  UNION
+  SELECT YEAR(m.DATE_CONSULTATION) AS y
+  FROM MOTCONSU m
+  LEFT JOIN MODELS md ON md.Models_ID = m.MODELS_ID
+  WHERE m.PATIENTS_ID = @pid
+    AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')
+    AND m.DATE_CONSULTATION IS NOT NULL
+` + chartPublicationSQL + labModelExcludeSQL() + `
+  UNION
+  SELECT YEAR(COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE)) AS y
+  FROM dbo.IMAGES im
+  WHERE im.PATIENTS_ID = @pid
+    AND ISNULL(im.PUBLISHED, 0) = 1
+    AND COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) IS NOT NULL
+  UNION
+  SELECT YEAR(r.KRN_CREATE_DATE) AS y
+  FROM LAB_ANT_RESULTS r
+  WHERE r.PATIENTS_ID = @pid
+    AND r.KRN_CREATE_DATE IS NOT NULL
+) years
+WHERE y IS NOT NULL`
+}
+
 func (r *MeRepo) HistoryYears(ctx context.Context, patientID int64) ([]int, error) {
 	seen := map[int]struct{}{}
-	if err := r.collectVisitYears(ctx, patientID, seen); err != nil {
-		return nil, err
-	}
-	if err := r.collectChartYears(ctx, patientID, seen); err != nil {
-		return nil, err
-	}
-	if err := r.collectStudyYears(ctx, patientID, seen); err != nil {
-		return nil, err
-	}
-	if err := r.collectLabYears(ctx, patientID, seen); err != nil {
+	if err := scanYears(ctx, r.db, historyYearsSQL(), patientID, seen); err != nil {
 		return nil, err
 	}
 	return yearsDesc(seen), nil
-}
-
-func (r *MeRepo) collectVisitYears(ctx context.Context, patientID int64, seen map[int]struct{}) error {
-	q := `
-SELECT DISTINCT YEAR(` + visitCalendarDayExpr + `)
-FROM PLANNING p
-LEFT JOIN PL_SUBJ ps ON ps.PL_SUBJ_ID = p.PL_SUBJ_ID
-LEFT JOIN PL_EXAM ex ON ex.PL_EXAM_ID = p.PL_EXAM_ID
-WHERE p.PATIENTS_ID = @pid` + planningHistoryVisibilitySQL() + `
-  AND ` + visitCalendarDayExpr + ` IS NOT NULL`
-	return scanYears(ctx, r.db, q, patientID, seen)
-}
-
-func (r *MeRepo) collectChartYears(ctx context.Context, patientID int64, seen map[int]struct{}) error {
-	q := `
-SELECT DISTINCT YEAR(m.DATE_CONSULTATION)
-FROM MOTCONSU m
-WHERE m.PATIENTS_ID = @pid
-  AND ISNULL(m.REC_STATUS,'') NOT IN ('D', 'X')
-  AND m.DATE_CONSULTATION IS NOT NULL`
-	return scanYears(ctx, r.db, q, patientID, seen)
-}
-
-func (r *MeRepo) collectStudyYears(ctx context.Context, patientID int64, seen map[int]struct{}) error {
-	q := `
-SELECT DISTINCT YEAR(COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE))
-FROM dbo.IMAGES im
-WHERE im.PATIENTS_ID = @pid
-  AND ISNULL(im.PUBLISHED, 0) = 1
-  AND COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE) IS NOT NULL`
-	return scanYears(ctx, r.db, q, patientID, seen)
-}
-
-func (r *MeRepo) collectLabYears(ctx context.Context, patientID int64, seen map[int]struct{}) error {
-	q := `
-SELECT DISTINCT YEAR(r.KRN_CREATE_DATE)
-FROM LAB_ANT_RESULTS r
-WHERE r.PATIENTS_ID = @pid
-  AND r.KRN_CREATE_DATE IS NOT NULL`
-	return scanYears(ctx, r.db, q, patientID, seen)
 }
 
 func scanYears(ctx context.Context, db *sql.DB, q string, patientID int64, seen map[int]struct{}) error {
@@ -110,7 +94,8 @@ func yearsDesc(seen map[int]struct{}) []int {
 
 func (r *MeRepo) CalendarMonth(ctx context.Context, patientID int64, year, month int) ([]CalendarDay, error) {
 	from := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
-	to := from.AddDate(0, 1, -1)
+	toExclusive := from.AddDate(0, 1, 0)
+	to := toExclusive.AddDate(0, 0, -1)
 	buckets := map[string]map[string]int{}
 	add := func(day, kind string) {
 		if day == "" {
@@ -122,9 +107,74 @@ func (r *MeRepo) CalendarMonth(ctx context.Context, patientID int64, year, month
 		buckets[day][kind]++
 	}
 
-	appts, err := r.PlanningAppointments(ctx, patientID, time.Now(), "upcoming")
-	if err != nil {
-		return nil, err
+	var (
+		appts   []PlanningVisit
+		visits  []PlanningVisit
+		labs    []string
+		studies []Study
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		errOnce sync.Once
+		first   error
+	)
+	fail := func(err error) {
+		if err != nil {
+			errOnce.Do(func() { first = err })
+		}
+	}
+	sem := make(chan struct{}, 3)
+	run := func(fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fail(fn())
+		}()
+	}
+	run(func() error {
+		rows, err := r.PlanningAppointments(ctx, patientID, time.Now(), "upcoming")
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		appts = rows
+		mu.Unlock()
+		return nil
+	})
+	run(func() error {
+		rows, err := r.PlanningVisits(ctx, patientID, from, to)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		visits = rows
+		mu.Unlock()
+		return nil
+	})
+	run(func() error {
+		rows, err := r.labDays(ctx, patientID, from, toExclusive)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		labs = rows
+		mu.Unlock()
+		return nil
+	})
+	run(func() error {
+		rows, err := r.StudiesByPatientRange(ctx, patientID, from, toExclusive)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		studies = rows
+		mu.Unlock()
+		return nil
+	})
+	wg.Wait()
+	if first != nil {
+		return nil, first
 	}
 	for _, v := range appts {
 		d := dayOfStamp(v.StartsAt)
@@ -132,30 +182,18 @@ func (r *MeRepo) CalendarMonth(ctx context.Context, patientID int64, year, month
 			add(d, "appointment")
 		}
 	}
-	visits, err := r.PlanningVisits(ctx, patientID, from, to)
-	if err != nil {
-		return nil, err
-	}
 	for _, v := range visits {
 		add(dayOfStamp(v.StartsAt), "visit")
 	}
-	labs, err := r.labDays(ctx, patientID, from, to)
-	if err != nil {
-		return nil, err
-	}
 	for _, d := range labs {
 		add(d, "analysis")
-	}
-	studies, err := r.StudiesByPatient(ctx, patientID)
-	if err != nil {
-		return nil, err
 	}
 	for _, s := range studies {
 		if s.StudyDate == nil {
 			continue
 		}
 		d := s.StudyDate.UTC().Format("2006-01-02")
-		if inRange(d, from, to) {
+		if d >= from.Format("2006-01-02") && d < toExclusive.Format("2006-01-02") {
 			add(d, "study")
 		}
 	}
@@ -188,33 +226,93 @@ func (r *MeRepo) CalendarDate(ctx context.Context, patientID int64, day time.Tim
 			out.Appointments = append(out.Appointments, v)
 		}
 	}
+	next := day.AddDate(0, 0, 1)
 	visits, err := r.PlanningVisits(ctx, patientID, day, day)
 	if err != nil {
 		return out, err
 	}
 	out.Visits = visits
-	studies, err := r.StudiesByPatient(ctx, patientID)
+	studies, err := r.StudiesByPatientRange(ctx, patientID, day, next)
 	if err != nil {
 		return out, err
 	}
-	for _, s := range studies {
-		if s.StudyDate != nil && s.StudyDate.UTC().Format("2006-01-02") == key {
-			out.Studies = append(out.Studies, s)
-		}
+	out.Studies = studies
+	panels, err := r.labPanelsOnDay(ctx, patientID, day, next)
+	if err != nil {
+		return out, err
 	}
+	out.Analyses = panels
 	return out, nil
 }
 
-func (r *MeRepo) labDays(ctx context.Context, patientID int64, from, to time.Time) ([]string, error) {
+func (r *MeRepo) labPanelsOnDay(ctx context.Context, patientID int64, from, toExclusive time.Time) ([]LabPanel, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT
+  r.LAB_ANT_RESULTS_ID,
+  ISNULL(r.PATDIREC_ID,0),
+  ISNULL(LEFT(CAST(p.DESCRIPTION AS varchar(500)), 250),''),
+  p.CREATE_DATE_TIME,
+  ISNULL(r.GROUP_NAME,''),
+  ISNULL(r.CODE,''),
+  ISNULL(r.NAME,''),
+  ISNULL(r.VALUE,''),
+  ISNULL(r.UNIT_NAME,''),
+  ISNULL(r.NORMS,''),
+  ISNULL(r.METHOD_NAME,''),
+  ISNULL(r.APPROVING_DOCTOR,''),
+  r.KRN_CREATE_DATE,
+  ISNULL(CAST(r.TEST_COMMENT AS varchar(4000)),'')
+FROM LAB_ANT_RESULTS r
+LEFT JOIN PATDIREC p ON p.PATDIREC_ID = r.PATDIREC_ID AND p.PATIENTS_ID = r.PATIENTS_ID
+WHERE r.PATIENTS_ID = @pid
+  AND r.KRN_CREATE_DATE >= CONVERT(datetime, @from, 23)
+  AND r.KRN_CREATE_DATE < CONVERT(datetime, @to, 23)
+ORDER BY r.PATDIREC_ID DESC, r.GROUP_NAME, r.NAME`,
+		sql.Named("pid", patientID),
+		sql.Named("from", from.Format("2006-01-02")),
+		sql.Named("to", toExclusive.Format("2006-01-02")),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("calendar lab panels: %w", err)
+	}
+	defer rows.Close()
+	var raw []LabPanelRow
+	for rows.Next() {
+		var row LabPanelRow
+		var orderedAt sql.NullTime
+		if err := rows.Scan(
+			&row.ResultID, &row.PatdirecID, &row.PanelName, &orderedAt,
+			&row.GroupName, &row.Code, &row.Name, &row.Value, &row.Unit, &row.Norms,
+			&row.Method, &row.ApprovedBy, &row.ReadyAt, &row.TestComment,
+		); err != nil {
+			return nil, fmt.Errorf("calendar lab panels: %w", err)
+		}
+		if orderedAt.Valid {
+			t := orderedAt.Time
+			row.OrderedAt = &t
+		}
+		raw = append(raw, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("calendar lab panels: %w", err)
+	}
+	panels := BuildLabPanels(raw)
+	if panels == nil {
+		return []LabPanel{}, nil
+	}
+	return panels, nil
+}
+
+func (r *MeRepo) labDays(ctx context.Context, patientID int64, from, toExclusive time.Time) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx, `
 SELECT DISTINCT CONVERT(varchar(10), r.KRN_CREATE_DATE, 23)
 FROM LAB_ANT_RESULTS r
 WHERE r.PATIENTS_ID = @pid
-  AND CAST(r.KRN_CREATE_DATE AS date) >= CONVERT(date, @from, 23)
-  AND CAST(r.KRN_CREATE_DATE AS date) <= CONVERT(date, @to, 23)`,
+  AND r.KRN_CREATE_DATE >= CONVERT(datetime, @from, 23)
+  AND r.KRN_CREATE_DATE < CONVERT(datetime, @to, 23)`,
 		sql.Named("pid", patientID),
 		sql.Named("from", from.Format("2006-01-02")),
-		sql.Named("to", to.Format("2006-01-02")),
+		sql.Named("to", toExclusive.Format("2006-01-02")),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("calendar labs: %w", err)

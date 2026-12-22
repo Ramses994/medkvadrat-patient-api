@@ -288,6 +288,11 @@ WHERE m.PATIENTS_ID = @pid
 		Epidemic:         extra.Epidemic,
 		Procedures:       extra.Procedures,
 	})
+	forms, err := loadChartStudyForms(ctx, r.db, patientID, motID)
+	if err != nil {
+		return VisitResult{}, err
+	}
+	out.Sections = appendChartStudySections(out.Sections, forms)
 	out.SummaryText = joinSectionText(out.Sections)
 	return withExtras()
 }

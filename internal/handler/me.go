@@ -218,6 +218,7 @@ type meVisitReferralDTO struct {
 	StatusLabel string `json:"status_label"`
 	CreatedAt   string `json:"created_at,omitempty"`
 	ReadyAt     string `json:"ready_at,omitempty"`
+	ResultText  string `json:"result_text,omitempty"`
 }
 
 type meVisitResultDTO struct {
@@ -333,6 +334,7 @@ func (h MeHandler) VisitResult(w http.ResponseWriter, r *http.Request) {
 				StatusLabel: ref.StatusLabel,
 				CreatedAt:   ref.CreatedAt,
 				ReadyAt:     ref.ReadyAt,
+				ResultText:  ref.ResultText,
 			})
 		}
 	}

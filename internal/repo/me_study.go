@@ -179,6 +179,33 @@ type Study struct {
 
 // StudiesByPatient lists PDF attachments owned by patientID (read-only).
 func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study, error) {
+	return r.studiesByPatient(ctx, patientID, time.Time{}, time.Time{})
+}
+
+// StudiesByPatientRange lists published PDFs in the half-open interval [from, toExclusive).
+func (r *MeRepo) StudiesByPatientRange(ctx context.Context, patientID int64, from, toExclusive time.Time) ([]Study, error) {
+	return r.studiesByPatient(ctx, patientID, from, toExclusive)
+}
+
+func studyListRangeSQL(list string) string {
+	expr := "COALESCE(im.Date_Consultation, im.KRN_CREATE_DATE)"
+	if i := strings.Index(list, "ORDER BY COALESCE("); i >= 0 {
+		rest := list[i+len("ORDER BY "):]
+		if j := strings.Index(rest, ") DESC"); j >= 0 {
+			expr = rest[:j+1]
+		}
+	}
+	clause := `
+  AND ` + expr + ` >= CONVERT(datetime, @from, 23)
+  AND ` + expr + ` < CONVERT(datetime, @to, 23)
+`
+	if strings.Contains(list, "FROM dbo.IMAGES im") {
+		return strings.Replace(list, "ORDER BY", clause+"ORDER BY", 1)
+	}
+	return list
+}
+
+func (r *MeRepo) studiesByPatient(ctx context.Context, patientID int64, from, toExclusive time.Time) ([]Study, error) {
 	if patientID <= 0 {
 		return nil, ErrStudyNotFound
 	}
@@ -186,7 +213,13 @@ func (r *MeRepo) StudiesByPatient(ctx context.Context, patientID int64) ([]Study
 	if err != nil {
 		return nil, fmt.Errorf("visit studies: %w", err)
 	}
-	rows, err := r.db.QueryContext(ctx, plan.list, sql.Named("pid", patientID))
+	listSQL := plan.list
+	args := []any{sql.Named("pid", patientID)}
+	if !from.IsZero() && !toExclusive.IsZero() && plan.mode == studyModeFile {
+		listSQL = studyListRangeSQL(plan.list)
+		args = append(args, sql.Named("from", from.Format("2006-01-02")), sql.Named("to", toExclusive.Format("2006-01-02")))
+	}
+	rows, err := r.db.QueryContext(ctx, listSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("visit studies: %w", err)
 	}

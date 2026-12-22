@@ -29,6 +29,7 @@ type VisitReferral struct {
 	StatusLabel string
 	CreatedAt   string
 	ReadyAt     string
+	ResultText  string
 }
 
 type servicePayFlags struct {
@@ -332,7 +333,7 @@ ORDER BY p.PATDIREC_ID DESC`,
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("visit referrals: %w", err)
 	}
-	return out, nil
+	return attachReferralConclusions(ctx, db, patientID, out)
 }
 
 // planningDayUnique is replaced in unit tests so existing visit mocks stay closed.
