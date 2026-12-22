@@ -2,6 +2,7 @@ package repo
 
 import (
 	"database/sql"
+	"os"
 	"strings"
 	"testing"
 )
@@ -116,6 +117,29 @@ func TestChartVisitsSQL_DropsDeletedAndUnpublished(t *testing.T) {
 	}
 	if strings.Contains(q, "CONS_STATUS") {
 		t.Fatal("chart list must not publish by CONS_STATUS")
+	}
+}
+
+func TestHistoryRangeSQL_UsesDateStyleSupportedByStand(t *testing.T) {
+	q := chartVisitsSQL()
+	if strings.Contains(q, "CONVERT(datetime, @from, 23)") || strings.Contains(q, "CONVERT(datetime, @to, 23)") {
+		t.Fatal("chart window must not convert yyyy-mm-dd through datetime style 23")
+	}
+	if !containsAll(q, "CONVERT(date, @from, 23)", "CONVERT(date, @to, 23)") {
+		t.Fatal("chart window must convert yyyy-mm-dd as date")
+	}
+	for _, name := range []string{"me_calendar.go", "me_study.go"} {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(src)
+		if strings.Contains(text, "CONVERT(datetime, @from, 23)") || strings.Contains(text, "CONVERT(datetime, @to, 23)") {
+			t.Fatalf("%s must not convert yyyy-mm-dd through datetime style 23", name)
+		}
+		if !strings.Contains(text, "CONVERT(date, @from, 23)") || !strings.Contains(text, "CONVERT(date, @to, 23)") {
+			t.Fatalf("%s must convert yyyy-mm-dd as date", name)
+		}
 	}
 }
 
